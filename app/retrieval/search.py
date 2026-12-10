@@ -1,0 +1,545 @@
+"""Search backends: SearXNG (primary) and DDGS (news dates and news fallback)."""
+
+import asyncio
+from collections import defaultdict
+from contextlib import AsyncExitStack
+from datetime import datetime, timezone
+import re
+
+import httpx
+from ddgs import DDGS
+from ddgs.engines import ENGINES
+from ddgs.exceptions import RatelimitException, TimeoutException
+
+from . import content
+from .config import Settings
+from .urls import URLRejected, host_of, normalize
+
+TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
+# Upstream families: pairing engines from distinct families gives independent indices per query.
+ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
+# Relative per-engine spacing multipliers on Settings.search_interval (0 in tests stays 0).
+ENGINE_PACE_SCALE = {"brave": 4.0, "duckduckgo": 3.0}
+SITE_OP = re.compile(r"\b(?:site|inurl|intitle|filetype):", re.I)
+CODE_QUERY = re.compile(r"(?:traceback|::|=>|\{[^{}]*;)", re.I)
+WORD_TOKEN = re.compile(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", re.U)
+# duckduckgo web's d.js parser breaks on site: queries; skip it for those rather than benching it.
+SITE_UNSUPPORTED = frozenset(("duckduckgo web",))
+REFUSAL_ERR = re.compile(r"too many requests|captcha|access denied|suspended|403|429", re.I)
+CLAUSE_SPLIT = re.compile(
+    r"(?:,\s+and\s+|\s+and\s+(?:whose|who|which|her|his|its|the\s+(?:same|second|first|last))"
+    r"|\s+(?:prior\s+to|before|after|when|where|during|whose)\s+|[;.?]\s+)",
+    re.I,
+)
+QUESTION_FILLER = frozenset((
+    "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+    "name", "tell", "give", "find", "list", "please", "according", "based",
+    "would", "could", "should", "future", "called", "known",
+))
+
+
+class SearchError(Exception):
+    def __init__(self, message: str, kind: str = "backend_error"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def iso_date(value) -> str | None:
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+    text = str(value).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat(timespec="seconds")
+    except ValueError:
+        return text[:40]
+
+
+def result(url: str, title: str, snippet: str, backend: str, engines: list[str], published, publisher: str | None = None) -> dict | None:
+    try:
+        canon = normalize(url)
+    except URLRejected:
+        return None
+    return {
+        **({"publisher": publisher} if publisher else {}),
+        "url": url,
+        "canonical_url": canon,
+        "title": (title or "").strip(),
+        "snippet": (snippet or "").strip(),
+        "source": host_of(canon).removeprefix("www."),
+        "published_at": iso_date(published),
+        "backend": backend,
+        "engines": engines,
+    }
+
+
+def _keywords(text: str, limit: int = 9) -> str:
+    """Distill a verbose natural-language sentence into compact search keywords across any script,
+    keeping proper nouns, quoted phrases, numbers and rare words."""
+    quoted = re.findall(r'"([^"]{2,60})"', text)
+    words = WORD_TOKEN.findall(text)
+    keep: list[str] = []
+    seen: set[str] = set()
+    for q in quoted:
+        ql = q.lower()
+        if ql not in seen:
+            seen.add(ql)
+            keep.append(f'"{q}"')
+    # Prefer proper nouns / numbers / rare longer words in original order.
+    scored = []
+    for idx, w in enumerate(words):
+        wl = w.lower().strip("'’-")
+        if not wl or len(wl) < 2 or wl in content.STOP or wl in QUESTION_FILLER:
+            continue
+        if wl in seen:
+            continue
+        seen.add(wl)
+        salience = 2 if (w[0].isupper() and idx > 0) or any(c.isdigit() for c in w) else (1 if len(wl) >= 6 else 0)
+        scored.append((salience, idx, w))
+    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[: max(1, limit - len(keep))], key=lambda x: x[1])
+    keep.extend(w for _, _, w in chosen)
+    return " ".join(keep)
+
+
+def distill_queries(query: str) -> list[str]:
+    """For long natural-language or multi-clause questions (>10 words), return 1-2 compact backup
+    keyword queries. Short, operator (site:/inurl:/filetype:) and code/stack-trace queries return []."""
+    if SITE_OP.search(query) or CODE_QUERY.search(query):
+        return []
+    words = query.split()
+    if len(words) <= 10:
+        return []
+    extras: list[str] = []
+    seen = {" ".join(query.lower().split())}
+    if len(words) >= 12:
+        clauses = [c.strip() for c in CLAUSE_SPLIT.split(query) if len(c.strip().split()) >= 3]
+        if len(clauses) >= 2:
+            for c in clauses[:2]:
+                kw = _keywords(c, limit=8)
+                kwn = kw.lower()
+                if len(kw.split()) >= 2 and kwn not in seen:
+                    seen.add(kwn)
+                    extras.append(kw)
+    if not extras:
+        kw = _keywords(query, limit=9)
+        if len(kw.split()) >= 3 and kw.lower() not in seen:
+            extras.append(kw)
+    return extras[:2]
+
+
+def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None) -> list[dict]:
+    """Merge and rank results across engines with Reciprocal Rank Fusion + optional lexical
+    query-term coverage boost.
+
+    URLs corroborated by multiple independent engines rise to the top while single-engine
+    ordering is preserved verbatim when `query` is omitted.
+    """
+    if len(rows) <= 1:
+        return rows
+    per_engine_rank: defaultdict[str, int] = defaultdict(int)
+    scores: defaultdict[str, float] = defaultdict(float)
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for row in rows:
+        canon = row["canonical_url"]
+        engines = [e for e in (row.get("engines") or []) if e] or [row.get("backend", "")]
+        if canon not in merged:
+            merged[canon] = {**row, "engines": list(dict.fromkeys(engines))}
+            order.append(canon)
+        else:
+            cur = merged[canon]
+            cur["engines"] = list(dict.fromkeys([*cur["engines"], *engines]))
+            if not cur.get("published_at") and row.get("published_at"):
+                cur["published_at"] = row["published_at"]
+            if not cur.get("publisher") and row.get("publisher"):
+                cur["publisher"] = row["publisher"]
+            if len(row.get("snippet") or "") > len(cur.get("snippet") or ""):
+                cur["snippet"] = row["snippet"]
+        for eng in engines:
+            per_engine_rank[eng] += 1
+            scores[canon] += 1.0 / (k + per_engine_rank[eng])
+    if query:
+        q_toks = set(content.tokens(query))
+        if q_toks:
+            q_list = content.tokens(query)
+            bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
+            for canon, row in merged.items():
+                title_l = (row.get("title") or "").lower()
+                hay = f"{title_l} {(row.get('snippet') or '').lower()} {canon.lower()}"
+                hay_toks = set(content.tokens(hay))
+                title_toks = set(content.tokens(title_l))
+                cov = len(q_toks & hay_toks) / len(q_toks)
+                tcov = len(q_toks & title_toks) / len(q_toks)
+                bg_hit = (sum(1 for bg in bigrams if bg in hay) / len(bigrams)) if bigrams else 0.0
+                # Bounded lexical boost (~1 rank-slot equivalent max) keeps RRF consensus primary
+                # while lifting pages that actually match the query terms over mismatched rank-1 hits.
+                scores[canon] += 0.012 * cov + 0.006 * tcov + 0.006 * bg_hit
+    idx = {c: i for i, c in enumerate(order)}
+    order.sort(key=lambda c: (-scores[c], idx[c]))
+    return [merged[c] for c in order]
+
+
+# Multi-term canaries catch an engine silently answering only one of the words.
+CANARIES = (
+    ("python asyncio semaphore", ("asyncio", "semaphore")),
+    ("kubernetes pod disruption budget", ("disruption", "budget")),
+)
+HEALTHY_RECHECK = 900.0  # seconds between canaries for an engine that passed
+BENCH_MIN, BENCH_MAX = 60.0, 900.0  # a failing engine's recheck backs off from 1 to 15 minutes
+BACKEND_DOWN_RECHECK = 5.0  # quick retry when SearXNG itself is still booting after restart
+
+
+class SearXNG:
+    def __init__(self, s: Settings, client: httpx.AsyncClient):
+        self.s = s
+        self.client = client
+        self.sem = asyncio.Semaphore(s.search_concurrency)
+        self.pace = asyncio.Lock()
+        self.next_request = 0.0
+        self.quality_lock = asyncio.Lock()
+        self.engines = list(dict.fromkeys(e.strip() for e in s.searxng_text_engines.split(",") if e.strip()))
+        self.engine_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.engines}
+        self.engine_next: dict[str, float] = {}
+        self.soft_errors: dict[str, int] = {}
+        self.verdicts: dict[str, dict] = {}  # engine -> its latest canary or live verdict
+        self.recheck_at: dict[str, float] = {}  # engine -> loop time its canary is due
+        self.strikes: dict[str, int] = {}  # consecutive failures, for the backoff
+        self.checked_at: str | None = None
+        self._refresh_task: asyncio.Task | None = None
+
+    async def close(self):
+        if self._refresh_task and not self._refresh_task.done():
+            self._refresh_task.cancel()
+            try:
+                await self._refresh_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _judge(self, engine: str, verdict: dict, backoff: bool = True):
+        """Record a verdict. A failing engine is benched with exponential backoff, so its own
+        canary doesn't keep hitting an upstream that is refusing us; the others keep serving."""
+        now = asyncio.get_running_loop().time()
+        self.verdicts[engine] = verdict
+        if verdict["ok"]:
+            self.strikes[engine] = 0
+            self.soft_errors[engine] = 0
+            self.recheck_at[engine] = now + HEALTHY_RECHECK
+        elif not backoff:
+            self.recheck_at[engine] = now + (BACKEND_DOWN_RECHECK if verdict.get("backend_down") else BENCH_MIN)
+        else:
+            self.strikes[engine] = self.strikes.get(engine, 0) + 1
+            # 2**4 already reaches the 15-minute cap; don't grow an unbounded power.
+            self.recheck_at[engine] = now + min(BENCH_MIN * 2 ** min(self.strikes[engine] - 1, 4), BENCH_MAX)
+
+    @property
+    def quality_status(self) -> dict:
+        engines = {e: self.verdicts[e] for e in self.engines if e in self.verdicts}
+        return {
+            "ok": any(v["ok"] for v in engines.values()),  # search works while any engine passes
+            "engines": engines,
+            "benched": sorted(e for e, v in engines.items() if not v["ok"]),
+            "checked_at": self.checked_at,
+        }
+
+    async def quality(self) -> dict:
+        """Check meaning, not HTTP availability. Never bless a failed or empty probe.
+
+        Only engines whose recheck is due are probed, together in one request per canary, each
+        judged on its own top three. Refreshes are serialized so agent batches don't stampede.
+        """
+        loop = asyncio.get_running_loop()
+        async with self.quality_lock:
+            due = [e for e in self.engines if loop.time() >= self.recheck_at.get(e, 0)]
+            if due:
+                for engine, (verdict, backoff) in (await self._canary(due)).items():
+                    self._judge(engine, verdict, backoff)
+                self.checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            return self.quality_status
+
+    async def _quality_for_search(self) -> dict:
+        """Return vetted engine status without stalling live queries on background rechecks.
+
+        Cold start (no verdicts yet) or total outage (zero healthy engines) blocks on quality() so
+        no unvetted engine ever serves a query. Once at least one engine is healthy, due rechecks
+        run in the background instead of adding 4-16s to a live search.
+        """
+        if not self.verdicts or not any(v["ok"] for v in self.verdicts.values()):
+            return await self.quality()
+        now = asyncio.get_running_loop().time()
+        if any(now >= self.recheck_at.get(e, 0) for e in self.engines):
+            if self._refresh_task is None or self._refresh_task.done():
+                task = asyncio.create_task(self.quality())
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                self._refresh_task = task
+        return self.quality_status
+
+    async def _canary(self, engines: list[str]) -> dict[str, tuple[dict, bool]]:
+        hits = dict.fromkeys(engines, 3)
+        failed: dict[str, list[str]] = {}
+        for query, terms in CANARIES:
+            pending = [e for e in engines if e not in failed]
+            if not pending:
+                break
+            try:
+                rows, unresponsive = await self._search(
+                    query, news=False, time_range=None, language="en-US", engines=pending,
+                )
+            except SearchError as e:
+                # A failed canary request says nothing about an upstream's quality: retry soon,
+                # without backoff. Only an allowlist violation warrants quarantine here.
+                bad = e.kind == "untrusted_engine"
+                verdict = {"ok": False, "errors": [str(e)], "quarantined": bad, "backend_down": e.kind == "backend_down"}
+                return {**{x: (dict(verdict), bad) for x in pending},
+                        **{x: ({"ok": False, "hits": hits[x], "errors": failed[x]}, True) for x in failed}}
+            for u in unresponsive:
+                name = u.split(":", 1)[0].strip()
+                if name in pending:
+                    failed.setdefault(name, []).append(u)
+            for engine in pending:
+                own = [r for r in rows if engine in r["engines"]][:3]
+                hits[engine] = min(hits[engine], sum(
+                    all(term in " ".join((r["title"], r["snippet"], r["url"])).lower() for term in terms)
+                    for r in own
+                ))
+                if hits[engine] < 2 and engine not in failed:
+                    failed[engine] = [f"irrelevant results: query terms missing for {query!r}"]
+        return {e: ({"ok": e not in failed, "hits": hits[e], "errors": failed.get(e, [])}, True) for e in engines}
+
+    def _pick_engines(self, healthy: list[str], query: str, exclude: set[str] | None = None, limit: int = 2) -> list[str]:
+        """Pick up to `limit` healthy engines from distinct upstream families, soonest-ready first."""
+        skip = exclude or set()
+        cands = [e for e in healthy if e not in skip]
+        if SITE_OP.search(query):
+            filtered = [e for e in cands if e not in SITE_UNSUPPORTED]
+            if filtered:
+                cands = filtered
+        if len(cands) <= limit:
+            return cands
+        now = asyncio.get_running_loop().time()
+        order = {e: i for i, e in enumerate(self.engines)}
+        ranked = sorted(cands, key=lambda e: (max(0.0, self.engine_next.get(e, 0.0) - now), order.get(e, 999)))
+        chosen: list[str] = []
+        families: set[str] = set()
+        for e in ranked:
+            fam = ENGINE_FAMILY.get(e, e)
+            if fam in families:
+                continue
+            chosen.append(e)
+            families.add(fam)
+            if len(chosen) >= limit:
+                return chosen
+        for e in ranked:
+            if e not in chosen:
+                chosen.append(e)
+                if len(chosen) >= limit:
+                    break
+        return chosen
+
+    async def _run_engines(self, query: str, chosen: list[str], *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
+        """Serialize on each chosen engine's lock, pace per engine, query SearXNG, and update verdicts."""
+        async with AsyncExitStack() as stack:
+            for e in sorted(chosen):
+                await stack.enter_async_context(self.engine_locks.setdefault(e, asyncio.Lock()))
+            active = [e for e in chosen if self.verdicts.get(e, {}).get("ok")]
+            benched_now = [
+                f"{e}: quarantined: {'; '.join(self.verdicts[e].get('errors', []))}"
+                for e in chosen if e not in active and e in self.verdicts
+            ]
+            if not active:
+                return [], benched_now
+            if self.s.search_interval > 0:
+                loop = asyncio.get_running_loop()
+                wait = max((self.engine_next.get(e, 0.0) - loop.time() for e in active), default=0.0)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                now = loop.time()
+                for e in active:
+                    self.engine_next[e] = now + self.s.search_interval * ENGINE_PACE_SCALE.get(e, 1.0)
+            rows, unresponsive = await self._search(
+                query, news=False, time_range=time_range, language=language, page=page, engines=active, paced=False,
+            )
+            # Refusals (CAPTCHA, 429, access denied) bench an engine immediately so queued work
+            # skips it. One-off soft errors (parsing error, timeout) require two consecutive hits.
+            for engine in active:
+                failures = [u for u in unresponsive if u.split(":", 1)[0].strip() == engine]
+                if failures:
+                    if any(REFUSAL_ERR.search(f) for f in failures):
+                        self._judge(engine, {"ok": False, "errors": failures})
+                    else:
+                        self.soft_errors[engine] = self.soft_errors.get(engine, 0) + 1
+                        if self.soft_errors[engine] >= 2:
+                            self._judge(engine, {"ok": False, "errors": failures})
+                else:
+                    self.soft_errors[engine] = 0
+            return rows, benched_now + unresponsive
+
+    async def search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1) -> tuple[list[dict], list[str]]:
+        if news:
+            rows, err = await self._search(query, news=True, time_range=time_range, language=language, page=page)
+            if len(rows) < 4 and (subs := distill_queries(query)):
+                more, more_err = await self._search(subs[0], news=True, time_range=time_range, language=language, page=page)
+                rows = merge_rrf([*rows, *more], query=query)
+                err = [*err, *more_err]
+            elif len(rows) > 1:
+                rows = merge_rrf(rows, query=query)
+            return rows, err
+        return await self._general_search(query, time_range=time_range, language=language, page=page)
+
+    async def _general_search(self, query: str, *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
+        quality = await self._quality_for_search()
+        healthy = [e for e, v in quality["engines"].items() if v["ok"]]
+        errors = [f"{e}: {'quarantined' if v.get('quarantined', True) else 'canary failed'}: {'; '.join(v['errors'])}"
+                  for e, v in quality["engines"].items() if not v["ok"]]
+        if not healthy:
+            return [], errors or ["search: no general engines configured"]
+
+        chosen = self._pick_engines(healthy, query)
+        tried = set(chosen)
+        sub_queries = distill_queries(query)
+
+        # For verbose natural-language / multi-clause questions (>10 words), run compact keyword
+        # sub-queries in parallel on distinct healthy engines so verbose phrasing doesn't starve recall.
+        tasks = [self._run_engines(query, chosen, time_range=time_range, language=language, page=page)]
+        used_for_subs = set(chosen)
+        for sq in sub_queries:
+            avail = [e for e in healthy if e not in used_for_subs]
+            if not avail:
+                break
+            sub_eng = self._pick_engines(avail, sq, limit=1)
+            if sub_eng:
+                used_for_subs.update(sub_eng)
+                tasks.append(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page))
+
+        runs = await asyncio.gather(*tasks)
+        rows = [r for rlist, _ in runs for r in rlist]
+        live_err = [u for _, ulist in runs for u in ulist]
+
+        # Hedge/fallback: if the primary pair returned nothing (or was sparse after an engine
+        # error) and other healthy engines remain, try them before giving up.
+        if (not rows or (live_err and len(rows) < 3)) and len(tried) < len(healthy):
+            still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
+            backup = self._pick_engines(still_healthy, query)
+            if backup:
+                fallback_q = sub_queries[0] if sub_queries else query
+                more_rows, more_err = await self._run_engines(fallback_q, backup, time_range=time_range, language=language, page=page)
+                rows = [*rows, *more_rows]
+                live_err = [*live_err, *more_err]
+
+        return merge_rrf(rows, query=query), errors + live_err
+
+    async def _search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1, engines: list[str] | None = None, paced: bool = True) -> tuple[list[dict], list[str]]:
+        params = {"q": query, "format": "json", "pageno": page}
+        if engines is not None:
+            # SearXNG unions categories and engines, rather than intersecting them.
+            # Sending both would silently re-enable the untrusted default engines.
+            params["engines"] = ",".join(engines)
+        else:
+            params["categories"] = "news" if news else "general"
+        if time_range in TIME_RANGES:
+            params["time_range"] = time_range
+        if language:
+            params["language"] = language
+        async with self.sem:
+            if paced and self.s.search_interval > 0:
+                async with self.pace:
+                    loop = asyncio.get_running_loop()
+                    await asyncio.sleep(max(0, self.next_request - loop.time()))
+                    self.next_request = loop.time() + self.s.search_interval
+            try:
+                r = await self.client.get(f"{self.s.searxng_url}/search", params=params, timeout=self.s.search_timeout + 2)
+            except httpx.HTTPError as e:
+                raise SearchError(f"searxng unreachable: {type(e).__name__}", "backend_down") from None
+        if r.status_code != 200:
+            raise SearchError(f"searxng HTTP {r.status_code}", "backend_down" if r.status_code >= 500 else "backend_error")
+        try:
+            data = r.json()
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                raise ValueError("missing results list")
+        except ValueError:
+            raise SearchError("searxng returned malformed search data") from None
+        out = []
+        for item in data.get("results", []):
+            sources = item.get("engines") or [item.get("engine", "")]
+            if engines is not None and not set(sources).issubset(engines):
+                raise SearchError("searxng ignored the requested engine allowlist", "untrusted_engine")
+            res = result(
+                item.get("url", ""),
+                item.get("title", ""),
+                item.get("content", ""),
+                "searxng",
+                item.get("engines") or [item.get("engine", "")],
+                item.get("publishedDate") or item.get("pubdate"),
+            )
+            if res:
+                out.append(res)
+        unresponsive = [f"{e}: {why}" for e, why in data.get("unresponsive_engines", [])]
+        return out, unresponsive
+
+
+def backends(spec: str, category: str) -> list[str]:
+    """Validated explicit DDGS backend list. DDGS silently treats unknown names as `auto`, so a
+    typo here would quietly fan out to every engine; fail at startup instead."""
+    names = [b.strip() for b in spec.split(",") if b.strip()]
+    unknown = [b for b in names if b not in ENGINES[category]]
+    if unknown or not names or "auto" in names:
+        raise ValueError(f"DDGS {category} backends must be an explicit list from {sorted(ENGINES[category])}; got {spec!r}")
+    return names
+
+
+class DDGSearch:
+    def __init__(self, s: Settings):
+        self.s = s
+        self.news_backends = backends(s.ddgs_news_backends, "news")
+        self.sem = asyncio.Semaphore(1)
+        self.cooldown_until = 0.0
+
+    def plan(self, skip: set[str]) -> list[str]:
+        """Backends to try, minus engines SearXNG just reported refusing us: the same upstream
+        would refuse us again through another path."""
+        return [b for b in self.news_backends if b not in skip]
+
+    def _run(self, query: str, time_range: str | None, region: str, max_results: int, names: list[str]) -> list[dict]:
+        ddgs = DDGS(proxy=self.s.egress_proxy or None, timeout=int(self.s.search_timeout))
+        return ddgs.news(
+            query,
+            region=region,
+            safesearch="moderate",
+            timelimit=TIME_RANGES.get(time_range or ""),
+            max_results=max_results,
+            backend=",".join(names),
+        )
+
+    async def search(self, query: str, *, time_range: str | None, region: str, max_results: int, names: list[str]) -> list[dict]:
+        loop = asyncio.get_running_loop()
+        async with self.sem:
+            if loop.time() < self.cooldown_until:
+                raise SearchError(f"ddgs cooling down for {self.cooldown_until - loop.time():.0f}s after a rate limit", "rate_limited")
+            try:
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(self._run, query, time_range, region, max_results, names),
+                    timeout=self.s.search_timeout * 2,
+                )
+            except (asyncio.TimeoutError, TimeoutException):
+                raise SearchError("ddgs timed out", "timeout") from None
+            except RatelimitException as e:
+                self.cooldown_until = loop.time() + self.s.ddgs_cooldown
+                raise SearchError(f"ddgs rate limited: {str(e)[:120]}", "rate_limited") from None
+            except Exception as e:
+                # DDGS also raises "No results found" when its backends fail or
+                # return a challenge. That is not evidence of an empty search.
+                raise SearchError(f"ddgs: {str(e)[:200]}") from None
+        out = []
+        for row in rows:
+            res = result(
+                row.get("href") or row.get("url", ""),
+                row.get("title", ""),
+                row.get("body", ""),
+                "ddgs",
+                names,
+                row.get("date"),
+                row.get("source"),
+            )
+            if res:
+                out.append(res)
+        return out

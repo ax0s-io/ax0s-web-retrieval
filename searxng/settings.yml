@@ -1,0 +1,69 @@
+# SearXNG configuration for ax0s-web-retrieval. Inherits SearXNG's defaults; only these keys change.
+# secret_key comes from the SEARXNG_SECRET environment variable (see .env.example).
+use_default_settings: true
+
+general:
+  instance_name: web-retrieval
+
+server:
+  limiter: false      # private backend; the bot limiter would throttle our own agents
+  image_proxy: false
+  public_instance: false
+
+search:
+  formats: [html, json]
+  safe_search: 0
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 8.0
+  pool_connections: 100
+  pool_maxsize: 20
+
+# General search fans out across independent upstreams with per-engine pacing in the gateway,
+# so one engine's CAPTCHA or rate limit can't fail a query: Yahoo, Yandex, Brave, DuckDuckGo
+# d.js (`duckduckgo web`), and DuckDuckGo HTML (`duckduckgo`). The gateway allowlists exactly
+# these (SEARXNG_TEXT_ENGINES), checks each with a multi-term relevance canary and benches
+# failing ones with backoff. Verified upstreams: Yahoo (strong including site:),
+# Brave (strong including site:, needs ~2s pacing), Yandex (steady, weaker on US .gov site:), and
+# DuckDuckGo d.js (fast on general queries; skipped on site:) all pass multi-term relevance.
+# Bing answers only the first word of multi-term queries and stays off. GMX, Google and
+# Qwant frequently CAPTCHA or deny server IPs and stay off.
+# Do not enable an engine based on HTTP status or result count alone.
+engines:
+  - name: bing
+    disabled: true
+  - name: duckduckgo web
+    disabled: false
+  - name: gmx
+    disabled: true
+  - name: yandex
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: mojeek
+    disabled: true
+  - name: google cse
+    disabled: true
+  - name: brave
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: google
+    disabled: true
+  - name: qwant
+    disabled: true
+  - name: startpage
+    disabled: true
+  - name: wikidata      # infobox data; its timeouts held whole queries to the 4 s limit
+    disabled: true
+  # news
+  - name: yahoo news
+    disabled: false
+    inactive: false
+  - name: brave.news
+    disabled: true
+  - name: google news
+    disabled: true
+  - name: reuters
+    disabled: true

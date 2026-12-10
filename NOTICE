@@ -1,0 +1,54 @@
+Third-party components and licenses
+===================================
+
+The gateway application in `app/` and supporting scripts in this repository are
+licensed under the MIT License (see `LICENSE`).
+
+When deployed via `compose.yaml`, the stack runs separate, unmodified third-party
+container images and builds Stripe Smokescreen from source. Those components keep
+their own upstream licenses:
+
+Container images and sidecars
+-----------------------------
+
+- SearXNG (`searxng/searxng`)
+  License: GNU Affero General Public License v3.0 (AGPL-3.0)
+  Source: https://github.com/searxng/searxng
+  Role: Run as an unmodified upstream Docker container for metasearch. Our
+  gateway communicates with it strictly over HTTP (`/search`, `/healthz`).
+
+- Stripe Smokescreen (`stripe/smokescreen`)
+  License: Apache License 2.0
+  Source: https://github.com/stripe/smokescreen
+  Role: Built from upstream source in `smokescreen/Dockerfile` as an SSRF-safe
+  egress proxy.
+
+- alpine/socat (`alpine/socat`)
+  License: GNU General Public License v2.0 (GPL-2.0) for socat; Alpine Linux
+  package licenses for base image.
+  Role: Unmodified upstream container bridging the host port to the internal
+  jail network.
+
+- Crawl4AI (`unclecode/crawl4ai`) [optional `render` profile, disabled by default]
+  License: Apache License 2.0
+  Source: https://github.com/unclecode/crawl4ai
+
+- CoreDNS (`coredns/coredns`) [optional `render` profile, disabled by default]
+  License: Apache License 2.0
+  Source: https://github.com/coredns/coredns
+
+Direct Python dependencies (`app/pyproject.toml`)
+-------------------------------------------------
+
+All direct Python dependencies of `app/` use permissive licenses:
+
+- curl-cffi (MIT)
+- ddgs (MIT)
+- fastapi (MIT)
+- fastmcp (Apache-2.0)
+- html-to-markdown (MIT)
+- httpx (BSD-3-Clause)
+- pypdfium2 (Apache-2.0 / BSD-3-Clause; bundled PDFium under BSD-3-Clause)
+- scrapling (BSD-3-Clause)
+- trafilatura (Apache-2.0)
+- uvicorn (BSD-3-Clause)
