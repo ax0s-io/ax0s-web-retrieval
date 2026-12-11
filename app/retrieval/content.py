@@ -18,17 +18,18 @@ import html_to_markdown
 import lxml.html
 import pypdfium2 as pdfium
 import trafilatura
+from trafilatura.xpaths import BODY_XPATH
 
 MARKDOWN_TYPES = ("text/markdown", "text/x-markdown")
 JSON_TYPES = ("application/json", "application/ld+json")
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 # Bot-detection scripts under challenge-platform/scripts also run on complete pages.
 CHALLENGE = re.compile(
-    r"cf-chl-|_cf_chl_opt|challenge-platform/h/[^/\s\"'<>]+/orchestrate|captcha-delivery|px-captcha",
+    r"cf-chl-|_cf_chl_opt|challenge-platform/h/[^/\s\"'<>]+/orchestrate|captcha-delivery|px-captcha|sec-if-cpt-container|errors/validatecaptcha",
     re.I,
 )
 CHALLENGE_TEXT = re.compile(
-    r"enable javascript(?: and cookies)?|checking your browser|verify you are human", re.I,
+    r"enable javascript(?: and cookies)?|requires? (?:javascript|js(?: enabled)?)|checking your browser|verify you are human|click the button below to continue shopping", re.I,
 )
 CHALLENGE_HEADING = re.compile(
     rf"(?:please\s+)?(?:{CHALLENGE_TEXT.pattern})(?:\s+to (?:continue|proceed))?[.!]*",
@@ -40,15 +41,19 @@ CHALLENGE_TITLE = re.compile(
 )
 # Fast C-speed pre-filter tokens for looks_blocked (all ASCII lowercase):
 # strong tokens trigger immediately; pair tokens must appear within 64 chars of each other.
-CHALLENGE_STRONG_B = (b"cf-chl-", b"_cf_chl_opt", b"challenge-platform/h/", b"captcha-delivery", b"px-captcha")
-CHALLENGE_STRONG_S = ("cf-chl-", "_cf_chl_opt", "challenge-platform/h/", "captcha-delivery", "px-captcha")
+CHALLENGE_STRONG_B = (b"cf-chl-", b"_cf_chl_opt", b"challenge-platform/h/", b"captcha-delivery", b"px-captcha", b"sec-if-cpt-container", b"errors/validatecaptcha")
+CHALLENGE_STRONG_S = ("cf-chl-", "_cf_chl_opt", "challenge-platform/h/", "captcha-delivery", "px-captcha", "sec-if-cpt-container", "errors/validatecaptcha")
 CHALLENGE_PAIRS_B = (
-    (b"enable", b"javascript"), (b"checking", b"browser"), (b"verify", b"human"),
+    (b"enable", b"javascript"), (b"require", b"javascript"), (b"require", b"js"),
+    (b"checking", b"browser"), (b"verify", b"human"),
     (b"just", b"moment"), (b"access", b"denied"), (b"attention", b"required"),
+    (b"continue", b"shopping"),
 )
 CHALLENGE_PAIRS_S = (
-    ("enable", "javascript"), ("checking", "browser"), ("verify", "human"),
+    ("enable", "javascript"), ("require", "javascript"), ("require", "js"),
+    ("checking", "browser"), ("verify", "human"),
     ("just", "moment"), ("access", "denied"), ("attention", "required"),
+    ("continue", "shopping"),
 )
 XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 XML_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -315,7 +320,10 @@ LXML_LOCK = threading.Lock()
 def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
     cleaned = XML_CTRL.sub("", XML_DECLARATION.sub("", decode_html(html), count=1))
     try:
-        return lxml.html.fromstring(cleaned, parser=lxml.html.HTMLParser())
+        return lxml.html.fromstring(
+            cleaned,
+            parser=lxml.html.HTMLParser(remove_comments=True, collect_ids=False, huge_tree=True),
+        )
     except (lxml.etree.ParserError, ValueError):
         return None
 
@@ -454,8 +462,8 @@ def _trim_edge_nav(root: lxml.html.HtmlElement) -> None:
             el.drop_tree()
 
 
-def _has_article_prose(tree: lxml.html.HtmlElement) -> bool:
-    """True when the page has genuine multi-paragraph non-link prose (not a link list/hub)."""
+def _prose_stats(tree: lxml.html.HtmlElement) -> tuple[int, int]:
+    """Count genuine non-link prose paragraphs and their total non-link character count."""
     prose_ps = 0
     prose_chars = 0
     for p in tree.xpath("//p"):
@@ -467,9 +475,13 @@ def _has_article_prose(tree: lxml.html.HtmlElement) -> bool:
         if non_link >= 60:
             prose_ps += 1
             prose_chars += non_link
-            if prose_ps >= 2 and prose_chars >= 400:
-                return True
-    return False
+    return prose_ps, prose_chars
+
+
+def _has_article_prose(tree: lxml.html.HtmlElement) -> bool:
+    """True when the page has genuine multi-paragraph non-link prose (not a link list/hub)."""
+    prose_ps, prose_chars = _prose_stats(tree)
+    return prose_ps >= 2 and prose_chars >= 400
 
 
 def _extract_embedded_json(tree: lxml.html.HtmlElement) -> str:
@@ -667,8 +679,11 @@ def looks_js_shell(html: bytes | str, text_chars: int, thin: int = 200) -> bool:
 
 
 FRONTMATTER = re.compile(r"\A(?:<!--[\s\S]*?-->\s*)*---\r?\n[\s\S]*?\r?\n---\r?\n*")
-SCHEMA_JSON_BLOCK = re.compile(r"\n*```json\s*\n\s*\{[\s\S]*?schema\.org[\s\S]*?\n```\s*", re.I)
-MD_NAV_LINK = re.compile(r"\[[^\]]{1,120}\](?:\([^)]*\))?")
+SCHEMA_JSON_BLOCK = re.compile(
+    r"\n*```json\s*\n\s*[\{\[][\s\S]*?(?:schema\.org|\"@context\"|\"@type\")[\s\S]*?\n```\s*",
+    re.I,
+)
+MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^>]*>|[^)]*)\))?")
 MD_COOKIE = re.compile(
     r"(?:\bcookies?\b.*\b(?:accept|reject|essential|optional|consent|policy|preferences)\b"
     r"|\b(?:essential|optional|accept|reject|manage)\b.*\bcookies?\b)",
@@ -688,11 +703,23 @@ def _is_prose_block(block: str) -> bool:
 
 def _is_link_only_block(block: str) -> bool:
     s = block.strip()
-    if not s or s.startswith("#") or len(s) > 1500 or "[" not in s:
+    if not s or s.startswith("#") or len(s) > 2500 or "[" not in s:
         return False
     stripped = MD_NAV_LINK.sub("", s)
-    non_link = re.sub(r"[\s|•·\-*>:/#.,‹›«»()]+", "", stripped)
-    return len(non_link) <= 8
+    non_link = re.sub(r"[\s|•·\-*>:/#.,‹›«»()\\]+", "", stripped)
+    if len(non_link) <= 12:
+        return True
+    # Multi-line nav/menu bullet lists where most lines contain a link (e.g. dropdown menus with
+    # short category labels like "- Platform [Platform](url)Platform" or "- Aaron Kirman Group").
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        link_lines = sum(1 for ln in lines if "](" in ln)
+        non_link_lines = [ln for ln in lines if "](" not in ln]
+        if link_lines >= len(lines) * 0.6 and all(len(ln) <= 45 for ln in non_link_lines):
+            # Ensure remaining non-link text on link lines is short (menu labels, not prose).
+            if len(non_link) <= len(s) * 0.35:
+                return True
+    return False
 
 
 def _is_md_chrome_block(block: str, *, edge: str) -> bool:
@@ -709,6 +736,26 @@ def _is_md_chrome_block(block: str, *, edge: str) -> bool:
     return _is_link_only_block(s)
 
 
+def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
+    """Drop leading navigation mega-menus / logo / login chrome sitting before the first H1 (`# `),
+    only when the preamble clearly looks like site navigation (multiple nav-link blocks and no
+    long standalone prose paragraph)."""
+    h1_idx = next((i for i, b in enumerate(blocks) if b.startswith("# ") and not b.startswith("##")), -1)
+    if h1_idx <= 0 or h1_idx > 60:
+        return blocks
+    preamble = blocks[:h1_idx]
+    link_blocks = sum(1 for b in preamble if _is_link_only_block(b))
+    total_links = sum(len(MD_NAV_LINK.findall(b)) for b in preamble)
+    long_prose = sum(
+        1 for b in preamble
+        if not b.startswith((">", "-", "*", "#"))
+        and len(re.sub(r"\s+", " ", MD_NAV_LINK.sub("", b)).strip()) >= 260
+    )
+    if long_prose == 0 and (link_blocks >= 2 or total_links >= 6):
+        return blocks[h1_idx:]
+    return blocks
+
+
 def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     """Drop multi-column footer link menus (short headings + consecutive link-only blocks +
     address/copyright lines) sitting wholly after the last real prose paragraph."""
@@ -719,7 +766,7 @@ def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     if last_prose < 0 or last_prose >= len(blocks) - 4:
         return blocks
     tail = blocks[last_prose + 1:]
-    # Only drop the tail if it has >= 5 link-only blocks and every non-link block in it is a
+    # Only drop the tail if it has >= 4 link-only blocks and every non-link block in it is a
     # short heading, CTA, address, or chrome line (no real content paragraphs or code/tables).
     link_blocks = 0
     for b in tail:
@@ -728,9 +775,9 @@ def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
             if _is_link_only_block(s):
                 link_blocks += 1
             continue
-        if s.startswith("```") or s.startswith("|") or len(s) > 90:
+        if s.startswith("```") or s.startswith("|") or len(s) > 100:
             return blocks
-    if link_blocks >= 5:
+    if link_blocks >= 4:
         return blocks[: last_prose + 1]
     return blocks
 
@@ -743,6 +790,7 @@ def _clean_native_markdown(text: str) -> str:
     blocks = [b.strip() for b in re.split(r"\n{2,}", body) if b.strip()]
     if len(blocks) < 3:
         return body
+    blocks = _trim_md_head_before_h1(blocks)
     start = 0
     while start < len(blocks) - 1 and _is_md_chrome_block(blocks[start], edge="head"):
         start += 1
@@ -752,7 +800,7 @@ def _clean_native_markdown(text: str) -> str:
         end -= 1
     cleaned = "\n\n".join(trimmed[:end]).strip()
     # Safety guard: never wipe out a document that was mostly links (e.g. an index page).
-    return cleaned if len(cleaned) >= max(100, int(len(body) * 0.25)) else body
+    return cleaned if len(cleaned) >= max(100, int(len(body) * 0.20)) else body
 
 
 def markdown_doc(body: bytes) -> dict:
@@ -816,12 +864,106 @@ def section(text: str, name: str) -> str | None:
 
 
 INLINE_HTML_TAG = re.compile(r"</?(?:u|ins|del|mark|small)>", re.I)
+ARTICLE_STRIP_HINTS = (
+    "print-", "newsletter", "related-", "recirc", "reading-list",
+    "social-share", "share-", "cookie-", "promo-box",
+)
+ARTICLE_STRIP_RE = re.compile(
+    r"(?:^|[\s_-])(?:print-header|print-footer|print-only|newsletter|related-post|"
+    r"related-article|related-stories|related-content|recirc|reading-list|"
+    r"social-share|share-button|share-bar|cookie-banner|cookie-consent|promo-box)(?:$|[\s_-])",
+    re.I,
+)
+BLOCK_TAGS = frozenset((
+    "div", "p", "ul", "ol", "table", "blockquote", "pre", "section", "article", "header", "footer", "figure",
+))
 
 
-def _trafilatura_text(cleaned_html: str | lxml.html.HtmlElement, url: str) -> str:
+def _normalize_article_tree(tree: lxml.html.HtmlElement) -> bool:
+    """Clean universal article-page chrome and fix split/nested body containers before Trafilatura.
+
+    Returns True when a primary article-body selector matched (strong signal of an article page).
+    """
+    # 1. Drop nested <article> recommendation cards inside a prose-bearing outer <article>.
+    for nested in tree.xpath("//article//article"):
+        if nested.getparent() is not None:
+            outer = next((a for a in nested.iterancestors("article")), None)
+            if outer is not None:
+                n_len = len(" ".join(nested.text_content().split()))
+                o_len = len(" ".join(outer.text_content().split()))
+                if o_len - n_len >= 400:
+                    nested.drop_tree()
+
+    # 2. Drop small (<1500 chars) print-chrome, newsletter, related-stories, share, and cookie widgets;
+    #    promote leaf prose `<div class="...paragraph...">` nodes to `<p>` so strict precision mode
+    #    never discards div-wrapped article paragraphs.
+    doomed = []
+    for el in tree.iter():
+        if not isinstance(el.tag, str):
+            continue
+        nid = el.get("id")
+        ncls = el.get("class")
+        if not nid and not ncls:
+            continue
+        blob = f"{nid or ''} {ncls or ''}".lower()
+        if any(h in blob for h in ARTICLE_STRIP_HINTS) and ARTICLE_STRIP_RE.search(blob):
+            doomed.append(el)
+        elif (
+            el.tag == "div"
+            and ncls
+            and "paragraph" in ncls.lower()
+            and not any(isinstance(c.tag, str) and c.tag.lower() in BLOCK_TAGS for c in el)
+            and len(" ".join(el.text_content().split())) >= 40
+        ):
+            el.tag = "p"
+    for el in doomed:
+        if el.getparent() is not None and not el.xpath(".//article|.//main|.//h1"):
+            if len(" ".join(el.text_content().split())) < 1500:
+                el.drop_tree()
+
+    # 3. Fix Trafilatura's `next(BODY_XPATH)` single-element pick on multi-chunk and nested bodies.
+    hits = [h for h in BODY_XPATH[0](tree) if h is not None]
+    if len(hits) >= 2:
+        hit_set = set(hits)
+        top_hits = [h for h in hits if not any(a in hit_set for a in h.iterancestors())]
+        prose_hits = [h for h in top_hits if len(" ".join(h.text_content().split())) >= 250]
+        if len(prose_hits) >= 2:
+            first = prose_hits[0]
+            first_anc = set(first.iterancestors())
+            shared_container = any(
+                a.tag in ("article", "main") or "article" in (a.get("class") or "").lower()
+                for a in first_anc
+                if all(a in set(h.iterancestors()) for h in prose_hits[1:])
+            )
+            if shared_container:
+                for extra in prose_hits[1:]:
+                    for child in list(extra):
+                        first.append(child)
+                    if extra.getparent() is not None:
+                        extra.drop_tree()
+        elif len(top_hits) == 1:
+            outer = top_hits[0]
+            inners = [h for h in hits if h is not outer and outer in set(h.iterancestors())]
+            if inners:
+                best_inner = max(inners, key=lambda h: len(" ".join(h.text_content().split())))
+                in_len = len(" ".join(best_inner.text_content().split()))
+                out_len = len(" ".join(outer.text_content().split()))
+                if in_len >= 400 and in_len >= out_len * 0.50 and out_len - in_len >= 150:
+                    keep_anc = set(best_inner.iterancestors()) | {best_inner}
+                    for child in list(outer):
+                        if child not in keep_anc:
+                            child.drop_tree()
+    return bool(hits)
+
+
+def _trafilatura_text(
+    cleaned_html: str | lxml.html.HtmlElement,
+    url: str,
+    *,
+    favor_precision: bool = False,
+) -> str:
     # deduplicate stays off: its cache is process-wide, so a page read a third time lost every
-    # paragraph seen before. Balanced mode (favor_recall=False) improves precision on articles
-    # while preserving recall (~0.965 F1 on Scrapinghub).
+    # paragraph seen before.
     with LXML_LOCK:
         out = (trafilatura.extract(
             cleaned_html,
@@ -831,6 +973,7 @@ def _trafilatura_text(cleaned_html: str | lxml.html.HtmlElement, url: str) -> st
             include_formatting=True,
             include_links=True,
             include_comments=False,
+            favor_precision=favor_precision,
             favor_recall=False,
             deduplicate=False,
         ) or "").strip()
@@ -860,47 +1003,115 @@ def extract_html(
     force_article: bool = False,
     thin_chars: int = 200,
 ) -> tuple[dict, dict]:
-    """Single-tree HTML extraction: metadata + cleaned whole-page Markdown first, Trafilatura
-    for pages with article prose (or when article format was requested), and embedded JSON
-    hydration recovery when the HTML body is an empty JS shell."""
+    """Single-tree HTML extraction: metadata + Trafilatura for prose articles (computing
+    whole-page Markdown lazily only when needed for routing), whole-page Markdown for hub/list
+    pages and code/table/pricing docs, and embedded JSON recovery for JS-only shells."""
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     tree = parse_tree(cleaned)
-    traf_src: str | lxml.html.HtmlElement = cleaned
     embedded = ""
     has_prose = False
+    prose_ps = 0
+    prose_chars = 0
     has_main = False
+    is_article_meta = False
+    strict_article_meta = False
+    page: str | None = None
     if tree is None:
         meta = {"title": None, "author": None, "published_at": None,
                 "site_name": None, "description": None, "canonical_url": url}
         page = ""
     else:
         meta = extract_meta(tree, url)
-        has_prose = _has_article_prose(tree)
-        has_main = len(tree.xpath("//main|//*[@role='main']")) == 1
+        prose_ps, prose_chars = _prose_stats(tree)
+        has_prose = prose_ps >= 2 and prose_chars >= 400
+        mains = tree.xpath("//main|//*[@role='main']")
+        has_main = len(mains) == 1
+        og_type = next(
+            ((el.get("content") or "").strip().lower() for el in tree.xpath(".//head/meta[@property='og:type']")),
+            "",
+        )
+        article_els = tree.xpath("//article")
+        is_article_meta = og_type.startswith("article") or bool(article_els)
+        strict_article_meta = og_type.startswith("article") or (
+            len(article_els) == 1 and og_type != "website" and prose_ps >= 3
+        )
         # Extract embedded hydration JSON before CHROME drops <script> tags, only if page may be thin.
         if not has_prose:
             embedded = _extract_embedded_json(tree)
-        # Keep an untouched tree copy for Trafilatura so we avoid re-parsing the HTML string.
-        traf_src = copy.deepcopy(tree)
-        page = _page_markdown_tree(tree, url)
     if not meta["title"]:
         m = TITLE.search(cleaned[:200_000].encode())
         meta["title"] = HTML_SPACE.sub(" ", decode(m.group(1))).strip() if m else None
 
-    p = text_len(page)
-    links = link_share(page)
-    # Hub/list pages without article prose always pick whole-page Markdown: skip Trafilatura
-    # when either a dedicated <main> is link-heavy or the whole page is overwhelmingly links.
-    if p and not has_prose and not force_article and (
-        (has_main and links >= hub_link_share) or links >= 0.70
-    ):
-        why = f"a list or hub page: {links:.0%} of its text is links"
-        doc = {**meta, "variants": {"article": None, "page": page}, "content": page, "backend": "page-markdown"}
-        step = {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page", "why": why}
-        return doc, step
+    # Non-prose pages (potential hubs, lists, landing/pricing pages): build page Markdown first
+    # so link-heavy hubs can skip Trafilatura cleanly.
+    if tree is not None and not has_prose:
+        traf_tree = copy.deepcopy(tree)
+        page = _page_markdown_tree(tree, url)
+        p = text_len(page)
+        links = link_share(page)
+        if p and not force_article and ((has_main and links >= hub_link_share) or links >= 0.70):
+            why = f"a list or hub page: {links:.0%} of its text is links"
+            doc = {**meta, "variants": {"article": None, "page": page}, "content": page, "backend": "page-markdown"}
+            step = {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page", "why": why}
+            return doc, step
+        _normalize_article_tree(traf_tree)
+        article = _trafilatura_text(traf_tree, url, favor_precision=False)
+    elif tree is not None:
+        # Prose pages: run normalized Trafilatura FIRST; only compute whole-page Markdown when
+        # the router actually needs to check whether Trafilatura dropped major content/structure.
+        # Only copy the tree if we might still need whole-page Markdown.
+        need_page_check = not force_article and (
+            has_main or len(tree.xpath("//pre")) >= 3
+        )
+        page_tree = copy.deepcopy(tree) if need_page_check else None
+        matched_body = _normalize_article_tree(tree)
+        # Use strict precision mode on confirmed single-article pages; fall back to balanced
+        # extraction if strict mode drops most of the page's paragraph prose (e.g. non-article docs).
+        strict_article = strict_article_meta or (matched_body and prose_ps >= 3 and og_type != "website")
+        if strict_article:
+            backup_tree = copy.deepcopy(tree)
+            article = _trafilatura_text(tree, url, favor_precision=True)
+            a = text_len(article)
+            if a < max(400, int(prose_chars * 0.35)):
+                fallback = _trafilatura_text(backup_tree, url, favor_precision=False)
+                if text_len(fallback) > a * 1.5:
+                    article = fallback
+                    a = text_len(article)
+        else:
+            article = _trafilatura_text(tree, url, favor_precision=False)
+            a = text_len(article)
+        if not force_article and page_tree is not None:
+            # Fast structural check before paying for full html_to_markdown conversion:
+            # convert page_tree only if Trafilatura was short, or the page has >=3 <pre> blocks,
+            # or a dedicated <main> has >=6 <tr> rows or far more text than Trafilatura kept.
+            should_build_page = a < thin_chars or len(page_tree.xpath("//pre")) >= 3
+            if not should_build_page and has_main:
+                m_node = page_tree.xpath("//main|//*[@role='main']")[0]
+                if len(m_node.xpath(".//tr")) >= 6:
+                    should_build_page = True
+                else:
+                    m_txt = " ".join(m_node.text_content().split())
+                    if len(m_txt) > 0:
+                        m_links = sum(len(" ".join(lnk.text_content().split())) for lnk in m_node.xpath(".//a"))
+                        if (
+                            a < article_keep_ratio * len(m_txt)
+                            or (not is_article_meta and len(MONEY.findall(m_txt)) >= 10)
+                            or (m_links >= hub_link_share * len(m_txt))
+                        ):
+                            should_build_page = True
+            if should_build_page:
+                page = _page_markdown_tree(page_tree, url)
+        elif not force_article and a < thin_chars:
+            # Fallback when no <main> existed but Trafilatura returned thin text
+            fresh_tree = parse_tree(cleaned)
+            if fresh_tree is not None:
+                page = _page_markdown_tree(fresh_tree, url)
+    else:
+        article = _trafilatura_text(cleaned, url, favor_precision=False)
 
-    article = _trafilatura_text(traf_src, url)
     a = text_len(article)
+    p = text_len(page) if page else 0
+
     # If the DOM rendered almost nothing (JS/Next.js shell) but embedded JSON carried real content, use it.
     if max(a, p) < thin_chars and text_len(embedded) >= thin_chars and not force_article:
         doc = {**meta, "variants": {"article": article, "page": embedded}, "content": embedded, "backend": "embedded-json"}
@@ -909,30 +1120,32 @@ def extract_html(
         return doc, step
 
     why = None
-    ev_a, ev_p = evidence(article), evidence(page)
-    # Only fall back to whole-page Markdown for dropped structure when it's real page evidence:
-    # code blocks always count; prices and table rows require a dedicated <main> (not sidebar
-    # widgets or legacy layout tables) and a compact page ratio.
-    lost = None
-    if ev_p["code blocks"] >= 3 and ev_a["code blocks"] < 0.9 * ev_p["code blocks"]:
-        lost = "code blocks"
-    elif has_main:
-        if p <= 1.6 * max(a, 1) and ev_p["prices"] >= 10 and ev_a["prices"] < 0.85 * ev_p["prices"]:
-            lost = "prices"
-        elif p <= 2.5 * max(a, 1) and ev_p["table rows"] >= 6 and ev_a["table rows"] < 0.6 * ev_p["table rows"]:
-            lost = "table rows"
-    if p and a < thin_chars and p >= 3 * thin_chars:
-        why = f"article extraction kept {a} of {p} text chars"
-    elif p and has_main and links >= hub_link_share and (not has_prose or a <= article_keep_ratio * p):
-        why = f"a list or hub page: {links:.0%} of its text is links"
-    elif p and has_main and a < article_keep_ratio * p:
-        why = f"article extraction kept {a} of {p} text chars"
-    elif lost:
-        why = f"article extraction kept {ev_a[lost]} of {ev_p[lost]} {lost}"
+    if page:
+        links = link_share(page)
+        ev_a, ev_p = evidence(article), evidence(page)
+        # Only fall back to whole-page Markdown for dropped structure when it's real page evidence:
+        # code blocks always count; prices only on non-prose pages (pricing/catalog pages, never
+        # news articles mentioning dollar figures); table rows require a dedicated <main>.
+        lost = None
+        if ev_p["code blocks"] >= 3 and ev_a["code blocks"] < 0.9 * ev_p["code blocks"]:
+            lost = "code blocks"
+        elif has_main:
+            if not is_article_meta and p <= 1.6 * max(a, 1) and ev_p["prices"] >= 10 and ev_a["prices"] < 0.85 * ev_p["prices"]:
+                lost = "prices"
+            elif p <= 2.5 * max(a, 1) and ev_p["table rows"] >= 6 and ev_a["table rows"] < 0.6 * ev_p["table rows"]:
+                lost = "table rows"
+        if a < thin_chars and p >= 3 * thin_chars:
+            why = f"article extraction kept {a} of {p} text chars"
+        elif has_main and links >= hub_link_share and (not has_prose or a <= article_keep_ratio * p):
+            why = f"a list or hub page: {links:.0%} of its text is links"
+        elif has_main and a < article_keep_ratio * p:
+            why = f"article extraction kept {a} of {p} text chars"
+        elif lost:
+            why = f"article extraction kept {ev_a[lost]} of {ev_p[lost]} {lost}"
     pick = "page" if why else "article"
     doc = {**meta, "variants": {"article": article, "page": page}, "content": page if pick == "page" else article,
            "backend": "trafilatura" if pick == "article" else "page-markdown"}
-    step = {"step": "html", "article_chars": len(article), "page_chars": len(page), "picked": pick}
+    step = {"step": "html", "article_chars": len(article), "page_chars": len(page) if page is not None else None, "picked": pick}
     if why:
         step["why"] = why
     return doc, step
@@ -1006,24 +1219,37 @@ def _stem(w: str) -> str:
 
 
 def _split_long(para: str, target: int) -> list[str]:
-    """Break oversized paragraphs or Markdown tables into target-sized pieces without mid-line cuts."""
+    """Break oversized paragraphs or Markdown tables into target-sized pieces without mid-line cuts,
+    repeating Markdown table headers on every split table chunk so column meanings are never lost."""
     if len(para) <= int(target * 1.4):
         return [para]
     lines = para.splitlines()
-    units = lines if len(lines) > 1 else SENT_SPLIT.split(para)
+    # Detect Markdown pipe table header (first pipe row + optional separator row)
+    table_header = ""
+    body_lines = lines
+    if len(lines) >= 3 and lines[0].lstrip().startswith("|") and lines[1].lstrip().startswith("|"):
+        if re.fullmatch(r"[\s|:\-]+", lines[1]):
+            table_header = f"{lines[0]}\n{lines[1]}"
+            body_lines = lines[2:]
+        else:
+            table_header = lines[0]
+            body_lines = lines[1:]
+    units = body_lines if len(lines) > 1 else SENT_SPLIT.split(para)
     out, cur = [], ""
+    hdr_prefix = f"{table_header}\n" if table_header else ""
+    eff_target = max(250, target - len(hdr_prefix))
     for u in units:
         u = u.strip()
         if not u:
             continue
         sep = "\n" if len(lines) > 1 else " "
-        if cur and len(cur) + len(u) + 1 > target:
-            out.append(cur)
+        if cur and len(cur) + len(u) + 1 > eff_target:
+            out.append(f"{hdr_prefix}{cur}" if hdr_prefix else cur)
             cur = u
         else:
             cur = f"{cur}{sep}{u}" if cur else u
     if cur:
-        out.append(cur)
+        out.append(f"{hdr_prefix}{cur}" if hdr_prefix else cur)
     return out or [para]
 
 
@@ -1037,7 +1263,9 @@ def chunks(text: str, target: int = 700) -> list[str]:
             continue
         for para in _split_long(raw_para, target):
             only_heading = cur.startswith("#") and "\n" not in cur
-            if cur and len(cur) + len(para) > target and not only_heading:
+            cur_is_table = bool(cur) and cur.lstrip().startswith("|")
+            para_is_table = para.lstrip().startswith("|")
+            if cur and not only_heading and (len(cur) + len(para) > target or cur_is_table != para_is_table):
                 out.append(cur)
                 cur = para
             else:
@@ -1047,20 +1275,41 @@ def chunks(text: str, target: int = 700) -> list[str]:
     return out
 
 
-def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:
-    """BM25 + phrase/entity ranker over chunks; returns the best passages in document order within
-    `budget` chars, pulling adjacent context chunks when budget allows. Second value says whether
-    anything matched."""
+def focus_with_coverage(
+    text: str,
+    objective: str,
+    budget: int,
+    *,
+    include_lead: bool = False,
+) -> tuple[str, bool, float]:
+    """BM25 + phrase/entity ranker over chunks returning (excerpt, matched, salient_coverage).
+
+    Preserves nearest section headings and the document's opening lead/definition when room
+    allows so downstream readers always see the entity-linking context alongside matched facts.
+    """
     parts = chunks(text)
     if not parts:
-        return "", False
+        return "", False, 0.0
     q_list = tokens(objective)
     q = set(q_list)
     if not q:
-        return text[:budget], False
+        return text[:budget], False, 0.0
     q_stems = {_stem(w) for w in q if len(w) >= 6}
     q_bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
     q_salient = {m.group(0).lower() for m in PROPER_OR_NUM.finditer(objective)} & q
+    salient_eval = q_salient | {w for w in q if len(w) >= 6}
+    if not salient_eval:
+        salient_eval = q
+
+    # Track the nearest preceding Markdown heading for each chunk (for non-contiguous context).
+    chunk_heading: list[str] = []
+    cur_h = ""
+    for p in parts:
+        chunk_heading.append(cur_h)
+        for ln in p.splitlines():
+            ls = ln.strip()
+            if ls.startswith("#") and len(ls) <= 120:
+                cur_h = ls
 
     docs = [Counter(tokens(p)) for p in parts]
     doc_stems = [Counter(_stem(w) for w in d for _ in range(d[w])) for d in docs] if q_stems else []
@@ -1078,7 +1327,7 @@ def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:
             tf = d.get(t, 0)
             if tf:
                 idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
-                weight = 1.5 if t in q_salient else 1.0
+                weight = 1.6 if t in q_salient else 1.0
                 s += weight * idf * tf * (k1 + 1) / (tf + norm)
         if q_stems:
             ds = doc_stems[i]
@@ -1095,7 +1344,7 @@ def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:
 
     ranked = [i for s, i in sorted(scores, reverse=True) if s > 0]
     if not ranked:
-        return text[:budget], False
+        return text[:budget], False, 0.0
     sep = "\n\n…\n\n"
     keep: list[int] = []
     keep_set: set[int] = set()
@@ -1120,12 +1369,87 @@ def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:
         used += need
         return True
 
-    for i in ranked:
+    # Reserve compact lead context (first 260 chars of chunk 0) for encyclopedic articles when
+    # requested and chunk 0 isn't already the top hit, keeping entity definitions linked to facts.
+    lead_prefix = ""
+    if include_lead and 0 not in ranked[:2] and budget >= 1400 and len(parts) > 1:
+        lead_raw = parts[0][:260].strip()
+        if lead_raw:
+            lead_prefix = lead_raw + sep
+            used += len(lead_prefix)
+
+    # Submodular coverage-aware selection over top BM25 candidates: after taking the top hit,
+    # reward candidate chunks that cover NEW query/salient terms not yet present in selected chunks
+    # so redundant paragraphs never crowd out the passage that holds the asked-for attribute.
+    score_map = {i: s for s, i in scores}
+    pool = list(ranked[:30])
+    covered: set[str] = set()
+    if pool:
+        first = pool.pop(0)
+        if try_add(first):
+            covered.update(q & set(docs[first]))
+    while pool and used < budget - 80:
+        uncov_sal = q_salient - covered
+        uncov_q = q - covered
+        if uncov_q:
+            best_pos = max(
+                range(len(pool)),
+                key=lambda k: score_map[pool[k]] * (
+                    1.0
+                    + 0.9 * len(uncov_sal & set(docs[pool[k]]))
+                    + 0.4 * len(uncov_q & set(docs[pool[k]]))
+                ),
+            )
+        else:
+            best_pos = 0
+        cand = pool.pop(best_pos)
+        if try_add(cand):
+            covered.update(q & set(docs[cand]))
+    for i in ranked[30:]:
         try_add(i)
     # If budget still has room after top matches, pull immediate neighbors of the best hit
     # (often the heading/lead sentence right before or the answer sentence right after).
-    if ranked and used < int(budget * 0.85):
+    if ranked and used < int(budget * 0.88):
         best = ranked[0]
         try_add(best + 1)
         try_add(best - 1)
-    return sep.join(parts[i] for i in sorted(keep))[:budget], True
+
+    ordered = sorted(keep)
+    # If chunk 0 ended up selected anyway, drop redundant lead_prefix.
+    if 0 in keep_set:
+        lead_prefix = ""
+    rendered: list[str] = []
+    prev_idx = -2
+    last_heading_emitted = ""
+    for idx in ordered:
+        piece = parts[idx]
+        h = chunk_heading[idx]
+        if (
+            idx != prev_idx + 1
+            and h
+            and h != last_heading_emitted
+            and not piece.lstrip().startswith("#")
+        ):
+            piece = f"{h}\n{piece}"
+            last_heading_emitted = h
+        rendered.append(piece)
+        prev_idx = idx
+    out = (lead_prefix + sep.join(rendered))[:budget]
+
+    # Salient-token coverage of the returned excerpt (used to judge answer completeness).
+    out_toks = set(tokens(out))
+    out_stems = {_stem(w) for w in out_toks if len(w) >= 6}
+    hits = sum(
+        1 for t in salient_eval
+        if t in out_toks or (len(t) >= 6 and _stem(t) in out_stems)
+    )
+    cov = hits / len(salient_eval)
+    return out, True, cov
+
+
+def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:
+    """BM25 + phrase/entity ranker over chunks; returns the best passages in document order within
+    `budget` chars, pulling adjacent context chunks when budget allows. Second value says whether
+    anything matched."""
+    out, matched, _cov = focus_with_coverage(text, objective, budget)
+    return out, matched

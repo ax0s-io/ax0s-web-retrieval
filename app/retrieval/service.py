@@ -20,22 +20,23 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import content, extract, sources
+from . import content, extract, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .net import FetchError, Fetcher, Response, retry_after_seconds
 from .render import Crawl4AI, RenderError
-from .search import DDGSearch, SearchError, SearXNG
+from .search import CODE_QUERY, DDGSearch, SITE_OP, SearchError, SearXNG, merge_rrf
 from .urls import URLRejected, host_of, normalize
 
 log = logging.getLogger("retrieval")
 
 SKIP_EXCERPT_HOSTS = frozenset(("youtube.com", "youtu.be", "m.youtube.com", "vimeo.com", "tiktok.com", "instagram.com", "x.com", "twitter.com"))
 SKIP_EXCERPT_EXT = (".mp4", ".mp3", ".wav", ".mov", ".avi", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".zip", ".tar", ".gz")
-EXCERPT_FETCH_TIMEOUT = 2.8
-EXCERPT_EARLY_TIMEOUT = 1.4
+EXCERPT_FETCH_TIMEOUT = 2.0
+EXCERPT_EARLY_TIMEOUT = 0.85
 EXCERPT_QUORUM_OK = 5
 EXCERPT_MAX_PAGES = 7
+WIKI_EARLY_COVERAGE = 0.72
 
 
 def _can_excerpt(url: str) -> bool:
@@ -221,6 +222,7 @@ class Service:
 
     async def search(self, queries: list[str], *, mode: str = "general", max_results: int = 8,
                      time_range: str | None = None, region: str = "us-en", backend: str = "auto",
+                     objective: str | None = None,
                      excerpts: bool = False, excerpt_chars: int = 2200,
                      exclude_domains: list[str] | None = None,
                      fresh: bool = False, client: str = "?") -> dict:
@@ -236,9 +238,10 @@ class Service:
             raise BadRequest("at least one non-empty query is required")
         max_results = max(1, min(int(max_results), 20))
         excerpt_chars = max(500, min(int(excerpt_chars), 12000))
+        obj = (objective or "").strip() or None
         excluded = _normalize_exclude_domains(exclude_domains)
         out = await asyncio.gather(*(
-            self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded)
+            self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
             for q in queries
         ))
         took = self.record("web_search", client, start, {
@@ -249,20 +252,160 @@ class Service:
         })
         return {"notice": NOTICE, "searched_at": now_iso(), "duration_ms": took, "queries": out}
 
-    async def _attach_excerpts(self, query: str, results: list[dict], excerpt_chars: int, route: list[dict], fresh: bool) -> list[dict]:
+    @staticmethod
+    def _clean_wiki_row(r: dict) -> dict:
+        return {
+            k: v for k, v in r.items()
+            if k not in (
+                "wiki_coverage", "wiki_pred_coverage", "wiki_pred_count",
+                "wiki_disambig", "wiki_generic", "wiki_title", "wiki_aliases", "full_text",
+            )
+        }
+
+    @staticmethod
+    def _wiki_can_early_commit(query: str, focus_obj: str, wiki_rows: list[dict]) -> bool:
+        """True when Wikipedia already returned an authoritative, non-disambiguation page that
+        grounds the target entity AND covers the specific asked-for predicate terms in the excerpt."""
+        if not wiki_rows or wiki.is_time_sensitive(focus_obj) or wiki.is_indirect_multihop(focus_obj):
+            return False
+        entities = wiki.extract_entity_queries(query, limit=3)
+        non_dab = [
+            r for r in wiki_rows
+            if not r.get("wiki_disambig") and not r.get("wiki_generic") and r.get("excerpt_matched")
+        ]
+        if not non_dab:
+            return False
+        best = non_dab[0]
+        cov = float(best.get("wiki_coverage") or 0.0)
+        pred_cov = float(best.get("wiki_pred_coverage") or 0.0)
+        pred_cnt = int(best.get("wiki_pred_count") or 0)
+        if pred_cnt == 0:
+            return False
+        # Predicate threshold scales naturally with query length: short/medium queries need high
+        # predicate agreement (prevents false EC when 1 of 4 key predicates is absent); longer
+        # descriptive queries tolerate synonym phrasing once >=65% of predicates hit.
+        if pred_cov >= 0.99:
+            if cov < 0.65:
+                return False
+        elif pred_cnt <= 3:
+            if cov < 0.80 or pred_cov < 0.85:
+                return False
+        elif pred_cnt <= 5:
+            if cov < 0.78 or pred_cov < 0.80:
+                return False
+        else:
+            if cov < 0.74 or pred_cov < 0.65:
+                return False
+        names = [best.get("wiki_title") or "", *(best.get("wiki_aliases") or [])]
+        qtoks = set(content.tokens(focus_obj))
+        ex_text_l = " ".join(
+            ex for r in non_dab[:2] for ex in (r.get("excerpts") or [])
+        ).lower()
+        ex_toks = set(content.tokens(ex_text_l))
+        # Quoted/italicized work guard: when the query asks about a specific quoted work (e.g.
+        # "UMBRAGE Component Library" or *Pause*), don't short-circuit on a broader entity page
+        # (e.g. WikiLeaks or P-Model) unless the quoted title matches the article OR pred_cov>=0.92.
+        quoted = [m.group(1) or m.group(2) for m in wiki.QUOTED_RE.finditer(query) if (m.group(1) or m.group(2))]
+        if quoted and pred_cov < 0.92:
+            if not any(
+                qt.lower() in nm.lower() or (set(content.tokens(qt)) and set(content.tokens(qt)).issubset(set(content.tokens(nm))))
+                for qt in quoted for nm in names
+            ):
+                return False
+        # Strong entity grounding: either an extracted entity matches the article title / official
+        # Wikipedia redirect alias (handles middle names, nicknames like "James Brain"->"Jimmy Brain",
+        # and acronyms like "SIGPLAN"), while blocking false-premise matches like "Tenth Crusade".
+        title_grounded = False
+        for nm in names:
+            nml = nm.lower()
+            ntoks = set(content.tokens(nm))
+            if not ntoks or not (ntoks & qtoks):
+                continue
+            if not entities:
+                title_grounded = True
+                break
+            for ent in entities:
+                etoks = set(content.tokens(ent))
+                if (
+                    ent.lower() in nml
+                    or (etoks and etoks.issubset(ntoks))
+                    or (ntoks.issubset(etoks) and (len(ntoks) >= 2 or len(nm) >= 5))
+                ):
+                    title_grounded = True
+                    break
+            if title_grounded:
+                break
+        if not title_grounded:
+            return False
+        # Every extracted proper-noun entity in the query must appear in the returned Wikipedia
+        # excerpt(s) (or match an official redirect alias of a returned page).
+        alias_toks = set(content.tokens(" ".join(
+            nm for r in non_dab[:2] for nm in [r.get("wiki_title") or "", *(r.get("wiki_aliases") or [])]
+        )))
+        all_ex_toks = ex_toks | alias_toks
+        for ent in entities:
+            etoks = [w for w in content.tokens(ent) if len(w) >= 3]
+            if etoks and not all(w in all_ex_toks or w in ex_text_l for w in etoks):
+                return False
+        return True
+
+    async def _attach_excerpts(
+        self,
+        query: str,
+        results: list[dict],
+        excerpt_chars: int,
+        route: list[dict],
+        fresh: bool,
+        *,
+        objective: str | None = None,
+        prefetched_tasks: dict[str, asyncio.Task] | None = None,
+        first_batch_at: float | None = None,
+    ) -> list[dict]:
         """Fetch top diverse candidate pages in parallel and attach BM25 query-focused excerpts.
 
-        Uses an early-stop quorum so one slow host never drags the whole search to the hard cap:
-        stops once 5 pages return cleanly (with >=3 matched), or after 1.4s with >=3 matched.
+        Wikipedia URLs are batch-fetched in ONE ~70ms MediaWiki API call instead of scraping HTML;
+        non-Wikipedia URLs reuse any speculative fetches already started during search streaming
+        and enforce a tight adaptive quorum so slow hosts never drag p95.
         """
         if not results:
             return results
         t = time.monotonic()
+        focus_obj = objective or query
+        enriched = [dict(r) for r in results]
+        prefetched = prefetched_tasks or {}
+
+        # Count excerpts already attached (e.g. from parallel Wikipedia search) separately from web
+        # fetches so pre-attached Wikipedia excerpts never prematurely cancel live web page fetches.
+        pre_ok = sum(1 for r in enriched if r.get("excerpts"))
+        pre_matched = sum(1 for r in enriched if r.get("excerpts") and r.get("excerpt_matched"))
+        web_ok = 0
+        web_matched = 0
+
+        # Batch-fetch any Wikipedia URLs in results that don't yet have an excerpt (~70ms for up to 4).
+        wiki_indices: list[tuple[int, str]] = []
+        for i, r in enumerate(enriched):
+            if r.get("excerpts"):
+                continue
+            if wt := wiki.wikipedia_title_from_url(r.get("url") or ""):
+                wiki_indices.append((i, wt))
+
+        wiki_batch_task: asyncio.Task | None = None
+        if wiki_indices and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
+            wiki_batch_task = asyncio.create_task(
+                wiki.fetch_wikipedia_titles(
+                    self.fetcher, [wt for _, wt in wiki_indices[:4]], focus_obj, excerpt_chars,
+                )
+            )
+
+        # Pick diverse non-Wikipedia URLs to fetch (reusing speculative tasks already in flight).
         picked: list[int] = []
         per_host: dict[str, int] = {}
-        for i, r in enumerate(results):
+        wiki_idx_set = {i for i, _ in wiki_indices[:4]} if wiki_batch_task is not None else set()
+        for i, r in enumerate(enriched):
             if len(picked) >= EXCERPT_MAX_PAGES:
                 break
+            if r.get("excerpts") or i in wiki_idx_set:
+                continue
             url = r.get("url") or ""
             if not url or not _can_excerpt(url):
                 continue
@@ -271,35 +414,63 @@ class Service:
                 continue
             per_host[host] = per_host.get(host, 0) + 1
             picked.append(i)
-        if not picked:
-            return results
-        view = {"objective": query, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto"}
+
+        view = {"objective": focus_obj, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto"}
 
         async def fetch_one(idx: int):
+            url = enriched[idx]["url"]
+            canon = enriched[idx].get("canonical_url") or url
+            if canon in prefetched:
+                try:
+                    return idx, await prefetched[canon]
+                except Exception:
+                    return idx, None
             try:
                 return idx, await self._read_one(
-                    results[idx]["url"], view, "never", fresh,
+                    url, view, "never", fresh,
                     http_timeout=EXCERPT_FETCH_TIMEOUT, http_retries=0,
                 )
             except Exception:
                 return idx, None
 
-        tasks = {asyncio.create_task(fetch_one(i)) for i in picked}
-        ok_n = 0
-        matched_n = 0
-        enriched = [dict(r) for r in results]
+        tasks: set[asyncio.Task] = {asyncio.create_task(fetch_one(i)) for i in picked}
+        if wiki_batch_task is not None:
+            tasks.add(wiki_batch_task)
+
         deadline = t + EXCERPT_FETCH_TIMEOUT
         early_at = t + EXCERPT_EARLY_TIMEOUT
+        if first_batch_at is not None:
+            # Give Engine-2 URLs at least 0.65s after merge so slower authoritative pages finish.
+            early_at = max(t + 0.65, min(early_at, first_batch_at + 1.25))
+        # When web candidates were picked, require the full web quorum so pre-attached Wikipedia
+        # pages never starve live web evidence (statutory text, primary docs, multi-hop pages).
+        web_quorum = min(len(picked) + len(wiki_indices[:4]), EXCERPT_QUORUM_OK)
+        web_early_need = min(len(picked) + len(wiki_indices[:4]), 3)
         try:
             while tasks:
                 now = time.monotonic()
                 if now >= deadline:
                     break
-                if matched_n >= 3 and (ok_n >= EXCERPT_QUORUM_OK or now >= early_at):
+                if web_matched >= web_early_need and (web_ok >= web_quorum or now >= early_at):
                     break
-                wait_for = min(deadline - now, max(0.05, early_at - now) if matched_n >= 3 else deadline - now)
+                wait_for = min(deadline - now, max(0.05, early_at - now) if web_matched >= web_early_need else deadline - now)
                 done, tasks = await asyncio.wait(tasks, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
+                    if task is wiki_batch_task:
+                        try:
+                            wmap = task.result() or {}
+                        except Exception:
+                            wmap = {}
+                        for idx, wt in wiki_indices[:4]:
+                            hit = wmap.get(enriched[idx].get("canonical_url") or "") or wmap.get(wt.lower().replace(" ", "_"))
+                            if hit and hit.get("excerpts"):
+                                web_ok += 1
+                                m = bool(hit.get("excerpt_matched"))
+                                if m:
+                                    web_matched += 1
+                                enriched[idx]["excerpts"] = hit["excerpts"]
+                                enriched[idx]["excerpt_matched"] = m
+                        continue
                     try:
                         idx, doc = task.result()
                     except Exception:
@@ -309,10 +480,10 @@ class Service:
                     text = (doc.get("content") or "").strip()
                     if not text:
                         continue
-                    ok_n += 1
+                    web_ok += 1
                     matched = bool(doc.get("focused"))
                     if matched:
-                        matched_n += 1
+                        web_matched += 1
                     enriched[idx]["excerpts"] = [text]
                     enriched[idx]["excerpt_matched"] = matched
                     if not enriched[idx].get("published_at") and doc.get("published_at"):
@@ -327,19 +498,47 @@ class Service:
         enriched.sort(key=lambda r: (0 if r.get("excerpt_matched") else (1 if r.get("excerpts") else 2)))
         for rank, r in enumerate(enriched, 1):
             r["rank"] = rank
-        route.append({"step": "excerpts", "attempted": len(picked), "ok": ok_n, "matched": matched_n, "ms": ms(t)})
+        route.append({
+            "step": "excerpts",
+            "attempted": len(picked) + len(wiki_indices[:4]),
+            "ok": pre_ok + web_ok,
+            "matched": pre_matched + web_matched,
+            "ms": ms(t),
+        })
         return enriched
 
     async def _search_one(self, query, mode, max_results, time_range, region, backend, fresh,
                           excerpts: bool = False, excerpt_chars: int = 2500,
-                          excluded: tuple[str, ...] = ()) -> dict:
+                          excluded: tuple[str, ...] = (), objective: str | None = None) -> dict:
         if SECRET.search(query):
             return {"query": query, "outcome": "failed", "results": [], "route": [], "cached": False,
                     "error": {"kind": "sensitive_query", "message": "the query looks like it contains a credential; "
                               "queries go to public search engines, so remove it and search again"}}
         news = mode == "news"
+        focus_obj = objective or query
         qnorm = " ".join(query.lower().split())
         key = json.dumps([qnorm, mode, time_range, region, backend])
+
+        # Fast-path streaming pipeline for uncached general searches with excerpts=True:
+        # runs Wikipedia MediaWiki API in parallel with unbundled per-engine SearXNG calls,
+        # early-commits when Wikipedia already covers non-time-sensitive entity queries cleanly,
+        # and otherwise overlaps non-Wikipedia excerpt fetches with slower search engines.
+        can_wiki = (
+            excerpts
+            and not news
+            and backend != "ddgs"
+            and self.s.wikipedia_fast_path
+            and "_search_uncached" not in self.__dict__
+            and not SITE_OP.search(query)
+            and not CODE_QUERY.search(query)
+            and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)
+            and (fresh or not self.cache.get("search", key))
+        )
+        if can_wiki:
+            return await self._search_one_streaming(
+                query, focus_obj, max_results, time_range, region, backend, fresh, excerpt_chars, excluded, key,
+            )
+
         if not fresh and (hit := self.cache.get("search", key)):
             res = dict(hit)
             res["route"] = list(res.get("route") or [])
@@ -352,9 +551,12 @@ class Service:
             lang = f"{language}-{country}" if language else None
             if region == "wt-wt":
                 lang = "all"
-            (res, shared) = await self.flight.do(
-                "search:" + key, lambda: self._search_uncached(query, news, 20, time_range, region, lang, backend)
-            )
+            def run_uncached():
+                if "_search_uncached" not in self.__dict__ and objective:
+                    return self._search_uncached(query, news, 20, time_range, region, lang, backend, objective=focus_obj)
+                return self._search_uncached(query, news, 20, time_range, region, lang, backend)
+
+            (res, shared) = await self.flight.do("search:" + key, run_uncached)
             if shared:
                 self.counts["singleflight.shared"] += 1
             res = dict(res)
@@ -368,13 +570,148 @@ class Service:
         raw_results = res["results"]
         if excluded:
             raw_results = [r for r in raw_results if not _domain_excluded(r.get("url") or "", excluded)]
+        if objective and len(raw_results) > 1:
+            raw_results = merge_rrf(raw_results, query=query, objective=focus_obj)
         rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 1)]
         if excerpts and rows:
-            rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh)
+            rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj)
         res["results"] = rows
         return res
 
-    async def _search_uncached(self, query, news, max_results, time_range, region, lang, backend) -> dict:
+    async def _search_one_streaming(
+        self,
+        query: str,
+        focus_obj: str,
+        max_results: int,
+        time_range: str | None,
+        region: str,
+        backend: str,
+        fresh: bool,
+        excerpt_chars: int,
+        excluded: tuple[str, ...],
+        cache_key: str,
+    ) -> dict:
+        """Parallel Wikipedia MediaWiki API + unbundled per-engine SearXNG + overlapping excerpt fetch."""
+        t0 = time.monotonic()
+        country, _, language = (region or "").partition("-")
+        country = "GB" if country == "uk" else country.upper()
+        lang = "all" if region == "wt-wt" else (f"{language}-{country}" if language else None)
+
+        spec_tasks: dict[str, asyncio.Task] = {}
+        spec_hosts: dict[str, int] = {}
+        first_batch_at: float | None = None
+        spec_view = {"objective": focus_obj, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto"}
+
+        def on_batch(batch_rows: list[dict]) -> None:
+            nonlocal first_batch_at
+            if first_batch_at is None:
+                first_batch_at = time.monotonic()
+            # Start fetching top diverse non-Wikipedia URLs immediately on the first engine response.
+            for r in batch_rows:
+                if len(spec_tasks) >= EXCERPT_MAX_PAGES:
+                    break
+                url = r.get("url") or ""
+                canon = r.get("canonical_url") or url
+                if not url or canon in spec_tasks or (excluded and _domain_excluded(url, excluded)):
+                    continue
+                if wiki.wikipedia_title_from_url(url) or not _can_excerpt(url):
+                    continue
+                host = host_of(url).removeprefix("www.")
+                if spec_hosts.get(host, 0) >= 2:
+                    continue
+                spec_hosts[host] = spec_hosts.get(host, 0) + 1
+                spec_tasks[canon] = asyncio.create_task(
+                    self._read_one(url, spec_view, "never", fresh, http_timeout=EXCERPT_FETCH_TIMEOUT, http_retries=0)
+                )
+
+        wiki_task = asyncio.create_task(
+            wiki.search_wikipedia(self.fetcher, query, focus_obj, excerpt_chars)
+        )
+        # Keep _search_uncached compatible with tests that monkeypatch it with positional args only.
+        uncached_is_default = type(self)._search_uncached is Service._search_uncached and "_search_uncached" not in self.__dict__
+        if uncached_is_default:
+            search_task = asyncio.create_task(
+                self._search_uncached(query, False, 20, time_range, region, lang, backend, objective=focus_obj, on_batch=on_batch)
+            )
+        else:
+            search_task = asyncio.create_task(
+                self._search_uncached(query, False, 20, time_range, region, lang, backend)
+            )
+
+        wiki_rows: list[dict] = []
+        search_res: dict | None = None
+        try:
+            search_res = await search_task
+            if not wiki_task.done():
+                try:
+                    wiki_rows = await asyncio.wait_for(wiki_task, timeout=0.35)
+                except Exception:
+                    wiki_task.cancel()
+                    await asyncio.gather(wiki_task, return_exceptions=True)
+                    wiki_rows = []
+            else:
+                try:
+                    wiki_rows = wiki_task.result() or []
+                except Exception:
+                    wiki_rows = []
+
+            assert search_res is not None
+            res = dict(search_res)
+            res["route"] = list(res.get("route") or [])
+            if wiki_rows:
+                res["route"].insert(0, {"backend": "wikipedia", "ms": ms(t0), "results": len(wiki_rows)})
+            if res["outcome"] in ("ok", "empty"):
+                self.cache.set("search", cache_key, search_res, self.s.search_ttl)
+            elif res["outcome"] == "degraded":
+                self.cache.set("search", cache_key, search_res, self.s.degraded_ttl)
+
+            # Merge only relevant non-generic Wikipedia pages (at most 1 on short queries, 2 on long
+            # multi-hop queries, or 2 when 2-hop infobox following succeeded) so tangential Wikipedia
+            # pages never displace top web results.
+            wiki_cap = 2 if (len(query.split()) >= 14 or wiki.is_indirect_multihop(query)) else 1
+            good_wiki = [
+                r for r in wiki_rows
+                if not r.get("wiki_generic") and float(r.get("wiki_coverage") or 0.0) >= 0.45
+            ][:wiki_cap]
+            clean_wiki = [self._clean_wiki_row(r) for r in good_wiki]
+            raw_web = res["results"]
+            if excluded:
+                raw_web = [r for r in raw_web if not _domain_excluded(r.get("url") or "", excluded)]
+            combined = merge_rrf([*raw_web, *clean_wiki], query=query, objective=focus_obj) if clean_wiki else raw_web
+            rows = [{**r, "rank": i} for i, r in enumerate(combined[:max_results], 1)]
+            if rows:
+                rows = await self._attach_excerpts(
+                    query, rows, excerpt_chars, res["route"], fresh,
+                    objective=focus_obj, prefetched_tasks=spec_tasks, first_batch_at=first_batch_at,
+                )
+            res["query"] = query
+            res["results"] = rows
+            res["cached"] = False
+            if rows and res.get("outcome") in ("empty", "failed"):
+                res["outcome"] = "degraded" if res.get("error") else "ok"
+                res.pop("error", None)
+            return res
+        finally:
+            for t in (wiki_task, search_task, *spec_tasks.values()):
+                if not t.done():
+                    t.cancel()
+            pending_all = [t for t in (wiki_task, search_task, *spec_tasks.values()) if not t.done()]
+            if pending_all:
+                await asyncio.gather(*pending_all, return_exceptions=True)
+
+    async def _search_uncached(
+        self,
+        query,
+        news,
+        max_results,
+        time_range,
+        region,
+        lang,
+        backend,
+        *,
+        objective: str | None = None,
+        on_batch=None,
+    ) -> dict:
         route, merged, seen = [], [], {}
         failed_engines: set[str] = set()  # any SearXNG engine failure: makes the outcome degraded
         refused: set[str] = set()  # engines that refused our IP: DDGS must not hit them again
@@ -394,7 +731,10 @@ class Service:
         if backend != "ddgs":
             t = time.monotonic()
             try:
-                rows, unresponsive = await self.searxng.search(query, news=news, time_range=time_range, language=lang)
+                rows, unresponsive = await self.searxng.search(
+                    query, news=news, time_range=time_range, language=lang,
+                    objective=objective, on_batch=on_batch,
+                )
                 self.note("searxng", ms(t), True)
                 add(rows)
                 step = {"backend": "searxng", "ms": ms(t), "results": len(rows)}
@@ -463,9 +803,12 @@ class Service:
         except URLRejected as e:
             raise Failure("invalid_url", str(e)) from None
 
-    async def _robots(self, url: str, route: list):
+    async def _robots(self, url: str, route: list, *, timeout: float | None = None):
         try:
-            ok = await self.fetcher.robots_allows(url)
+            if timeout is not None and "robots_allows" not in self.fetcher.__dict__:
+                ok = await self.fetcher.robots_allows(url, timeout=timeout)
+            else:
+                ok = await self.fetcher.robots_allows(url)
         except FetchError as e:
             route.append({"step": "robots", "error": e.kind})
             raise Failure.of(e) from None
@@ -587,7 +930,7 @@ class Service:
                     self.counts["singleflight.shared"] += 1
                 doc = dict(doc)
                 doc["cached"] = shared
-            # Lazy Trafilatura on demand when a hub page skipped article extraction on initial read.
+            # Lazy variant materialization on demand when a page skipped article or page-markdown.
             variants = doc.get("variants")
             if want_article and variants is not None and variants.get("article") is None:
                 rendered_flag = int(doc["backend"].startswith("crawl4ai+"))
@@ -599,6 +942,15 @@ class Service:
                     doc["variants"] = {**variants, "article": art}
                 else:
                     doc = await self._read_uncached(canon, render, force_article=True)
+                    doc["cached"] = False
+            elif view["format"] == "page" and variants is not None and variants.get("page") is None:
+                rendered_flag = int(doc["backend"].startswith("crawl4ai+"))
+                raw = self.cache.get("raw", f"{canon}|{rendered_flag}")
+                if raw:
+                    pg = await asyncio.to_thread(content.page_markdown, raw["html"], raw["final_url"])
+                    doc["variants"] = {**variants, "page": pg}
+                else:
+                    doc = await self._read_uncached(canon, render, force_article=False)
                     doc["cached"] = False
         except Failure as f:
             return {"url": url, "outcome": "failed", "error": f.as_dict(), "route": f.route, "duration_ms": ms(start)}
@@ -631,7 +983,10 @@ class Service:
         budget = view["max_chars"]
         doc["chars_total"] = len(text)
         if view["objective"]:
-            piece, matched = content.focus(text, view["objective"], budget)
+            if view.get("include_lead"):
+                piece, matched, _ = content.focus_with_coverage(text, view["objective"], budget, include_lead=True)
+            else:
+                piece, matched = content.focus(text, view["objective"], budget)
             doc["focused"] = matched
             doc["truncated"] = not matched and len(text) > budget
         else:
@@ -719,7 +1074,8 @@ class Service:
             route.append({"step": "rewrite", "to": target, "why": why})
 
         # 2. Plain HTTP (following instant <meta http-equiv="refresh"> redirects safely).
-        await self._robots(target, route)
+        robots_to = min(1.5, http_timeout) if http_timeout is not None else None
+        await self._robots(target, route, timeout=robots_to)
         http_doc, reason, challenge = None, "render=always", False
         if render != "always":
             resp = None

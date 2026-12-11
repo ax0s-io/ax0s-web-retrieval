@@ -474,4 +474,159 @@ def test_github_issue_api_and_arxiv_html_fallback(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_normalize_article_unifies_split_chunks_and_drops_nested_cards():
+    chunk1 = "<p>" + "First section of the investigative report with detailed factual reporting. " * 6 + "</p>"
+    chunk2 = "<p>" + "Second section after an inline advertisement with the crucial conclusion. " * 8 + "</p>"
+    html = (
+        "<html><head><meta property='og:type' content='article'></head><body>"
+        "<article class='main-article'>"
+        "<div class='print-header'>This copy is for personal non-commercial use only.</div>"
+        f"<div class='grid--item body'>{chunk1}</div>"
+        "<div class='full-bleed-ad'>Sponsored</div>"
+        f"<div class='grid--item body'>{chunk2}</div>"
+        "<article class='related-card'><p>Unrelated teaser article about gardening tips and spring flowers.</p></article>"
+        "</article></body></html>"
+    )
+    doc, _ = content.extract_html(html, "https://news.example/split-story")
+    assert "First section of the investigative report" in doc["content"]
+    assert "Second section after an inline advertisement" in doc["content"]
+    assert "Unrelated teaser article" not in doc["content"]
+    assert "personal non-commercial use" not in doc["content"]
+
+
+def test_native_markdown_strips_pre_h1_nav_and_schema_json():
+    raw = (
+        "---\ntitle: Example Listing\n---\n\n"
+        "- [Home](https://example.com/)\n- Company\n  - [About](https://example.com/about)\n  - [Blog](https://example.com/blog)\n\n"
+        "- [Pricing](https://example.com/pricing)\n- [Login](https://example.com/login)\n\n"
+        "# 11870 Ellice St\n\n"
+        "Oceanfront residence in Malibu listed at $28,090,000 with panoramic coastal views and private beach access.\n\n"
+        "```json\n{\"@context\": \"https://schema.org\", \"@type\": \"Product\", \"name\": \"Listing\"}\n```\n"
+    )
+    doc = content.markdown_doc(raw.encode())
+    assert doc["content"].startswith("# 11870 Ellice St")
+    assert "Oceanfront residence in Malibu" in doc["content"]
+    assert "@context" not in doc["content"]
+    assert "[Login]" not in doc["content"]
+
+
+def test_akamai_amazon_and_js_required_challenges_detected():
+    akamai = b"<html><body><div id='sec-if-cpt-container' role='main'></div><p>Powered and protected by Privacy</p></body></html>"
+    js_req = b"<html><body><script>window.location.href='/redir';</script><noscript>This website requires JS enabled and cookies</noscript></body></html>"
+    amz = b"<html><body><form action='/errors/validateCaptcha'><p>Click the button below to continue shopping</p></form></body></html>"
+    assert content.looks_blocked(akamai) is True
+    assert content.looks_blocked(js_req) is True
+    assert content.looks_blocked(amz) is True
+
+
+def test_focus_preserves_markdown_table_headers_on_split():
+    header = "| Year | Winner | Paper |\n| --- | --- | --- |"
+    rows = [f"| {1980 + i} | Author {i} | Paper about topic {i} |" for i in range(40)]
+    rows[35] = "| 1997 | Jeong Han Kim | Ramsey number R(3,t) discrete mathematics |"
+    table = header + "\n" + "\n".join(rows)
+    focused, matched, cov = content.focus_with_coverage(table, "1997 Jeong Han Kim discrete mathematics", 700)
+    assert matched is True and cov > 0.7
+    assert "| Year | Winner | Paper |" in focused
+    assert "Jeong Han Kim" in focused
+
+
+def test_wiki_entity_extraction_and_wikitext_cleaning():
+    from retrieval import wiki
+    ents = wiki.extract_entity_queries("What is the horsepower of the Pratt & Whitney R-1340-30 Wasp?")
+    assert ents and "Pratt & Whitney R-1340-30 Wasp" in ents[0]
+    ents2 = wiki.extract_entity_queries("What was the last album the Grateful Dead released prior to the death of Doors vocalist Jim Morrison?")
+    assert "Grateful Dead" in ents2 and "Jim Morrison" in ents2
+    assert wiki.is_time_sensitive("Who is the current speaker of the house in 2026?") is True
+    assert wiki.is_time_sensitive("In what year was the Fulkerson Prize first awarded?") is False
+    assert wiki.is_indirect_multihop("Where was the author of the book 'A Game of Thrones' born?") is True
+    wt = (
+        "{{Infobox person\n| name = George R. R. Martin\n| birth_date = {{birth date|1948|9|20}}\n"
+        "| birth_place = [[Bayonne, New Jersey]], U.S.\n| image = grrm.jpg\n}}\n"
+        "'''George R. R. Martin''' is an American novelist.<ref>cite</ref>\n"
+        "== Works ==\nHe wrote ''A Game of Thrones''.\n== References ==\n{{reflist}}"
+    )
+    cleaned = wiki.clean_wikitext(wt)
+    assert "birth_date: 1948-09-20" in cleaned
+    assert "birth_place: Bayonne, New Jersey, U.S." in cleaned
+    assert "grrm.jpg" not in cleaned
+    assert "## Works" in cleaned
+    assert "reflist" not in cleaned
+
+
+def test_search_objective_parameter_ranks_and_focuses(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", respect_robots=False, search_interval=0, wikipedia_fast_path=False))
+
+        async def fake_search(query, **kw):
+            return [
+                {"url": "https://a.example/general", "canonical_url": "https://a.example/general",
+                 "title": "General Overview", "snippet": "Basic overview of the topic",
+                 "source": "a.example", "published_at": None, "backend": "searxng", "engines": ["yahoo"]},
+                {"url": "https://b.example/pricing", "canonical_url": "https://b.example/pricing",
+                 "title": "Enterprise Pricing Tiers", "snippet": "Annual enterprise seat cost and SLA",
+                 "source": "b.example", "published_at": None, "backend": "searxng", "engines": ["yahoo"]},
+            ], []
+
+        monkeypatch.setattr(svc.searxng, "search", fake_search)
+        try:
+            out = await svc.search(
+                ["acme platform"],
+                objective="enterprise pricing tiers annual seat cost",
+                max_results=2,
+                excerpts=False,
+                fresh=True,
+            )
+            assert out["queries"][0]["results"][0]["url"] == "https://b.example/pricing"
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_clean_wikitext_preserves_indented_templates_and_strips_nested_file_links():
+    from retrieval import wiki
+    wt = (
+        "[[File:Example.jpg|thumb|Photo of [[Oslo]] taken in 1928.]]\n"
+        "'''Hornsrud's Cabinet''' governed Norway in 1928.\n\n"
+        "== Cabinet members ==\n"
+        "{{Cabinet table minister\n"
+        " | title = [[Ministry of Justice|Minister of Justice and the Police]]\n"
+        " | minister1 = [[Cornelius Holmboe]]\n"
+        "}}\n"
+    )
+    cleaned = wiki.clean_wikitext(wt)
+    assert "]]" not in cleaned
+    assert "Example.jpg" not in cleaned
+    assert "Minister of Justice and the Police" in cleaned
+    assert "Cornelius Holmboe" in cleaned
+
+
+def test_wiki_hop_targets_and_binomial_entities():
+    from retrieval import wiki
+    rows = [{
+        "wiki_title": "A Game of Thrones",
+        "full_text": "A Game of Thrones is a fantasy novel.\n\n## Infobox\nauthor: George R. R. Martin\npublisher: Bantam Spectra",
+    }]
+    hops = wiki.hop_targets_from_wiki("Where was the author of the book 'A Game of Thrones' born?", rows)
+    assert hops == ["George R. R. Martin"]
+    ents = wiki.extract_entity_queries("In which two countries is Anisotenes cacotechna found?")
+    assert "Anisotenes cacotechna" in ents
+
+
+def test_focus_submodular_coverage_avoids_redundant_chunks():
+    lead = "Neelam Sanjiva Reddy was an Indian politician who served as president of India.\n\n"
+    rep1 = ("## Presidency\nNeelam Sanjiva Reddy was elected president in July 1977. " * 6) + "\n\n"
+    rep2 = ("## Election\nNeelam Sanjiva Reddy was elected by parliament in 1977. " * 6) + "\n\n"
+    target = "## Lok Sabha\nHe was first elected to the Lok Sabha from Hindupur constituency in 1967.\n\n"
+    text = lead + rep1 + rep2 + target
+    focused, matched, cov = content.focus_with_coverage(
+        text, "In which year was Neelam Sanjiva Reddy first elected to the Lok Sabha from Hindupur?", 900,
+    )
+    assert matched is True
+    assert "Hindupur" in focused and "1967" in focused
+    assert cov >= 0.8
+
+
+
+
 

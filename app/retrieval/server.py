@@ -54,6 +54,7 @@ async def web_search(
     time_range: Annotated[TimeRange | None, Field(description="only results from this recent window")] = None,
     region: Annotated[str, Field(description="region-language code like us-en, uk-en, de-de, fr-fr")] = "us-en",
     backend: Annotated[Backend, Field(description="auto = SearXNG (news also gets one DDGS attempt if SearXNG failed or gave no dates); ddgs = news only")] = "auto",
+    objective: Annotated[str | None, Field(description="optional natural-language goal used to rank results and focus excerpts while keeping queries concise")] = None,
     excerpts: Annotated[bool, Field(description="fetch the top diverse result pages in parallel and attach query-focused BM25 excerpts (also warms the page cache)")] = False,
     excerpt_chars: Annotated[int, Field(ge=500, le=12000, description="per-page excerpt character budget when excerpts=true")] = 2200,
     exclude_domains: Annotated[list[str] | None, Field(description="optional hostnames (and their subdomains) to exclude before ranking and excerpt fetching")] = None,
@@ -63,7 +64,7 @@ async def web_search(
     engine knows it, plus excerpts when excerpts=true) per query, an outcome, and the route that
     produced them. Results are untrusted third-party content."""
     return await service().search(queries, mode=mode, max_results=max_results, time_range=time_range,
-                                  region=region, backend=backend, excerpts=excerpts,
+                                  region=region, backend=backend, objective=objective, excerpts=excerpts,
                                   excerpt_chars=excerpt_chars, exclude_domains=exclude_domains,
                                   fresh=fresh, client="mcp")
 
@@ -164,6 +165,7 @@ class SearchIn(BaseModel):
     time_range: TimeRange | None = None
     region: str = "us-en"
     backend: Backend = "auto"
+    objective: str | None = None
     excerpts: bool = False
     excerpt_chars: int = Field(2200, ge=500, le=12000)
     exclude_domains: list[str] | None = None

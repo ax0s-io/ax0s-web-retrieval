@@ -10,7 +10,7 @@ class Settings:
     # Explicit allowlist, each engine checked by a relevance canary before serving general
     # searches. Several independent upstreams, so one engine's CAPTCHA or rate limit can't fail a
     # query, and queries fan out across distinct families with per-engine pacing.
-    searxng_text_engines: str = "yahoo,yandex,brave,duckduckgo web,duckduckgo"
+    searxng_text_engines: str = "yahoo,yandex,duckduckgo web"
     # Optional browser rendering (the compose `render` profile). Empty = off: pages that need
     # JavaScript or a browser session come back as `needs_browser` for the agent's own browser.
     crawl4ai_url: str = ""
@@ -38,8 +38,9 @@ class Settings:
     cache_max_mb: int = 2048
 
     # Budgets. Our politeness policy, not upstream entitlements; tune from measurements.
-    search_concurrency: int = 4  # concurrent SearXNG calls; pacing is enforced per engine
-    search_interval: float = 0.5  # base minimum seconds between starts to the same engine
+    search_concurrency: int = 8  # concurrent SearXNG calls; pacing is enforced per engine
+    search_interval: float = 0.2  # base minimum seconds between starts to the same engine
+    wikipedia_fast_path: bool = True  # parallel MediaWiki API fast-path when excerpts=True
     fetch_concurrency: int = 16
     host_concurrency: int = 1  # simultaneous requests to one host
     domain_interval: float = 1.0  # minimum seconds between request starts to one host

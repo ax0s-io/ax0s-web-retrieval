@@ -66,9 +66,13 @@ For any deployment reachable beyond localhost, copy `.env.example` to `.env`, ge
 
 Every benchmark script and raw result file lives in [`benchmarks/`](benchmarks/README.md).
 
-- **Track 1 (Scrapinghub article extraction, 181/181 pages):** F1 0.9541 (precision 0.9364, recall 0.9725) at 13.3 ms/page with Markdown links unwrapped to match plain-text ground truth (0.8973 F1 on raw Markdown with URLs left in).
-- **Track 2 (WebCrawlerAPI live scraping, 867/867 valid URLs):** F1 (ok) 0.6033, precision proxy 70.7%, no-lie rate 99.1%, p50 latency 767 ms with `robots.txt` on (460 ms with `robots.txt` off). Beats Firecrawl (0.5150 F1, 3,548 ms), Spider (0.5202 F1, 5,755 ms), Crawl4AI (0.5605 F1, 1,604 ms), Context.dev (0.5669 F1, 3,561 ms), Crawlbase (0.4646 F1, 9,841 ms), and Jina (0.1783 F1, 5,388 ms). Headless-Chrome WebCrawlerAPI scores higher F1 (0.6218 at 8,295 ms p50) and higher OK rate on JS-only sites (770/867 vs 663/867 with `robots.txt` on).
-- **Track 3 (cloro-dev Search QA, full 2,182/2,182 questions, leak-clean + `SUPPORT_PROMPT`):** With `huggingface.co` and `kaggle.com` excluded pre-fetch (`exclude_domains`), achieves **60.2% Supported** overall (1,314/2,182, 95% CI 58.2% to 62.3%, p50 search latency 1.99 s, 0 leaks remaining): SimpleQA Verified **90.3%** (903/1,000, ahead of Brave 89.5%, You.com 88.3%, Tavily 88.2%, Firecrawl 87.9%, SerpApi 38.3%), FreshQA **76.5%** (274/358, 83.0% Correct, ahead of Keenable 74.3%, Tavily 71.2%, Firecrawl 67.0%, SerpApi 54.7%), and FRAMES **16.6%** (137/824, ahead of Tavily 16.5%, Firecrawl 14.9%, SerpApi 7.3%). Beats Tavily (58.3%), Firecrawl (56.9%), and SerpApi (29.3%) on every dataset; within 1.3 points of You.com (61.5%, overlapping 95% CIs). Paid multi-index and synthesis APIs (Cloro, Exa, Perplexity, Parallel, Keenable) still lead on single-shot multi-hop FRAMES. Full tables and raw JSONL live in [`benchmarks/README.md`](benchmarks/README.md).
+- **Track 1 (Scrapinghub article extraction, 181/181 pages):** F1 **0.9705** (precision 0.9590, recall 0.9823) at **11.9 ms/page** with Markdown links unwrapped to match plain-text ground truth (**#1 of 36**, ahead of AutoExtract 0.9700, `rs_trafilatura` 0.9700, `go_trafilatura` 0.9597, `trafilatura` 0.9575, and Diffbot 0.9509; 0.9172 F1 on raw Markdown with URLs left in).
+- **Track 2 (WebCrawlerAPI live scraping, 867/867 valid URLs):** **#1 on both F1 and latency** — F1 (ok) **0.6282**, recall 71.3%, precision proxy 70.0%, no-lie rate 99.0%, p50 latency **727 ms** with `robots.txt` on (**0.6290 F1** at **467 ms** p50 with `robots.txt` off). Beats headless-Chrome WebCrawlerAPI (0.6218 F1, 8,295 ms — 11x to 18x slower), Context.dev (0.5669 F1, 3,561 ms), Crawl4AI (0.5605 F1, 1,604 ms), Spider (0.5202 F1, 5,755 ms), Firecrawl (0.5150 F1, 3,548 ms), Crawlbase (0.4646 F1, 9,841 ms), and Jina (0.1783 F1, 5,388 ms). Without a browser, its OK rate on JS-only and robots-disallowed URLs stays lower (628/867 robots on, 651/867 robots off vs 770/867 for headless Chrome).
+- **Track 3 (cloro-dev Search QA, full 2,182/2,182 questions, leak-clean + `SUPPORT_PROMPT`):** With `huggingface.co` and `kaggle.com` excluded pre-fetch (`exclude_domains`), achieves **62.9% Supported** overall (1,373/2,182, 95% CI 60.9% to 64.9%, 64.9% Correct, p50 search latency **1.60 s**, p95 **2.62 s**, 0 leaks remaining, 1/2,182 search error):
+  - **FreshQA (358):** **81.8% Supported** (293/358, 87.2% Correct, p50 1.42 s) — **tied #1 with Exa (81.8%)**, ahead of Cloro (79.9%), Brave (79.6%), Perplexity (79.1%), You.com (78.5%), Parallel (77.7%), Keenable (74.3%), Tavily (71.2%), Firecrawl (67.0%), and SerpApi (54.7%).
+  - **SimpleQA Verified (1,000):** **90.9% Supported** (909/1,000, p50 1.65 s), ahead of Brave (89.5%), You.com (88.3%), Tavily (88.2%), Firecrawl (87.9%), and SerpApi (38.3%).
+  - **FRAMES (824):** **20.8% Supported** (171/824, 23.7% Correct, p50 1.62 s), ahead of Tavily (16.5%), Firecrawl (14.9%), and SerpApi (7.3%).
+  - Overall beats You.com (61.5%), Tavily (58.3%), Firecrawl (56.9%), and SerpApi (29.3%), and sits 0.5 points behind Brave (63.4%). Paid pre-crawled index APIs (Cloro, Exa, Perplexity, Parallel, Keenable) still lead on single-shot multi-hop FRAMES, long-tail SimpleQA, and sub-second latency. Full tables and raw JSONL live in [`benchmarks/README.md`](benchmarks/README.md).
 
 ## API and MCP tools
 
@@ -76,7 +80,7 @@ All three tools are exposed on both HTTP (`/v1/search`, `/v1/read`, `/v1/extract
 
 | Endpoint / MCP tool | Purpose | Key options |
 |---|---|---|
-| `POST /v1/search` (`web_search`) | Metasearch across 5 relevance-checked engines with Reciprocal Rank Fusion and optional parallel page excerpts | `queries`, `mode` (`general` or `news`), `max_results`, `time_range`, `region`, `excerpts`, `excerpt_chars`, `exclude_domains`, `fresh` |
+| `POST /v1/search` (`web_search`) | Metasearch across relevance-checked SearXNG engines + parallel Wikipedia MediaWiki API (with deterministic 2-hop infobox following), Reciprocal Rank Fusion, and overlapping query-focused excerpts | `queries`, `objective`, `mode` (`general` or `news`), `max_results`, `time_range`, `region`, `excerpts`, `excerpt_chars`, `exclude_domains`, `fresh` |
 | `POST /v1/read` (`web_read`) | Fetch up to 20 URLs concurrently as clean Markdown, preserving articles, hub/list pages, native Markdown, JSON, PDFs, GitHub raw files, arXiv HTML, and StackExchange answers | `urls`, `objective` (BM25 passage focus), `section`, `max_chars`, `offset`, `format` (`auto`, `article`, `page`), `render`, `fresh` |
 | `POST /v1/extract` (`web_extract`) | Extract exact CSS (`::text`, `::attr(name)`) or XPath fields and HTML tables via Scrapling, reusing cached HTML when present | `url`, `fields`, `tables`, `fresh` |
 
@@ -92,7 +96,7 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-Unit and offline fixture tests (226 tests, about 8 seconds, no internet required):
+Unit and offline fixture tests (235 tests, about 8 seconds, no internet required):
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests

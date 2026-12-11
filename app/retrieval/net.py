@@ -33,6 +33,7 @@ NAV_HEADERS = {
 }
 HEADERS = {"Accept": ACCEPT, **NAV_HEADERS}
 HTML_HEADERS = {"Accept": ACCEPT_HTML, **NAV_HEADERS}
+ROBOTS_HEADERS = {"Accept": "text/plain, */*;q=0.1"}
 ROBOTS_MEM_MAX = 2048
 
 
@@ -204,6 +205,8 @@ class Fetcher:
         retries: int | None = None,
         max_bytes: int | None = None,
         paced: bool = True,
+        headers: dict | None = None,
+        exclusive_host: bool = True,
     ) -> Response:
         retries = self.s.retries if retries is None else retries
         host = host_of(url)
@@ -215,10 +218,19 @@ class Fetcher:
                 self.retries += 1
             self.pending += 1
             try:
-                async with self.host_slots[host]:  # one request at a time per host, across all clients
-                    if paced or attempt:
-                        await self.pace(host)
-                    resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes)
+                if exclusive_host:
+                    async with self.host_slots[host]:  # one request at a time per host, across all clients
+                        if paced or attempt:
+                            await self.pace(host)
+                        if headers is not None:
+                            resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, headers=headers)
+                        else:
+                            resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes)
+                else:
+                    if headers is not None:
+                        resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, headers=headers)
+                    else:
+                        resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes)
             except FetchError as e:
                 last = e
                 # A timeout already spent the whole budget; retrying it would multiply the wait.
@@ -297,10 +309,18 @@ class Fetcher:
                     except Exception:
                         pass
 
-    async def _fetch_robots(self, origin: str) -> str:
+    async def _fetch_robots(self, origin: str, timeout: float = 4.0) -> str:
         try:
             # Unpaced: a tiny file, cached for a day, that shouldn't delay the page behind it.
-            r = await self.get(origin + "/robots.txt", timeout=8, retries=0, max_bytes=512 * 1024, paced=False)
+            r = await self.get(
+                origin + "/robots.txt",
+                timeout=timeout,
+                retries=0,
+                max_bytes=512 * 1024,
+                paced=False,
+                headers=ROBOTS_HEADERS,
+                exclusive_host=False,
+            )
             text = r.body.decode("utf-8", "replace") if r.status == 200 else ""
         except FetchError as e:
             # If the site can't even serve robots.txt, the page fetch would fail the same way.
@@ -311,7 +331,7 @@ class Fetcher:
             self.cache.set("robots", origin, text, self.s.robots_ttl)
         return text
 
-    async def robots_allows(self, url: str) -> bool:
+    async def robots_allows(self, url: str, *, timeout: float = 4.0) -> bool:
         """robots.txt check for our token (falls back to the * group).
 
         Missing or unreadable robots.txt allows the fetch: this service reads pages an agent asked
@@ -327,7 +347,7 @@ class Fetcher:
             return True if rp is None else rp.can_fetch(self.s.robots_token, url)
         text = self.cache.get("robots", origin) if self.cache is not None else None
         if text is None:
-            text, _ = await self.robots_flight.do(origin, lambda: self._fetch_robots(origin))
+            text, _ = await self.robots_flight.do(origin, lambda: self._fetch_robots(origin, timeout=timeout))
         if not text.strip():
             rp = None
         else:

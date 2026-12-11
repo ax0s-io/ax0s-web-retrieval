@@ -1,26 +1,25 @@
 {
   "dataset": "scrapinghub/article-extraction-benchmark",
   "pages": 181,
-  "elapsed_s": 2.405,
-  "ms_per_page": 13.29,
+  "elapsed_s": 2.163,
+  "ms_per_page": 11.95,
   "backends": {
-    "trafilatura": 179,
-    "page-markdown": 2
+    "trafilatura": 181
   },
   "plain_text": {
-    "f1": 0.9541,
-    "f1_std": 0.0049,
-    "precision": 0.9364,
-    "precision_std": 0.0079,
-    "recall": 0.9725,
-    "recall_std": 0.006,
-    "accuracy": 0.2762,
-    "accuracy_std": 0.0302
+    "f1": 0.9705,
+    "f1_std": 0.0037,
+    "precision": 0.959,
+    "precision_std": 0.0058,
+    "recall": 0.9823,
+    "recall_std": 0.0034,
+    "accuracy": 0.2983,
+    "accuracy_std": 0.0306
   },
   "raw_markdown": {
-    "f1": 0.8973,
-    "f1_std": 0.0079,
-    "precision": 0.845,
-    "recall": 0.9564
+    "f1": 0.9172,
+    "f1_std": 0.0056,
+    "precision": 0.8728,
+    "recall": 0.9664
   }
 }

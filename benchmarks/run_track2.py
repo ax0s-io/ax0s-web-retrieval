@@ -138,7 +138,7 @@ async def run_benchmark(dataset_dir: Path, offset: int, limit: int, respect_robo
                         ms = int((time.perf_counter() - t0) * 1000)
                         err = res.get("error")
                         md = res.get("content") or ""
-                        if err or res.get("outcome") == "failed" or not md.strip():
+                        if err or res.get("outcome") != "ok" or not md.strip():
                             ecode = err.get("kind") or err.get("code") if isinstance(err, dict) else str(err or res.get("outcome") or "empty")
                             rec = {"id": r["id"], "url": r["url"], "status": "error", "error": ecode, "ms": ms}
                         else:

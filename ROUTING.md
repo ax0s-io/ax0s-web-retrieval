@@ -20,7 +20,7 @@ The service makes **mechanical** decisions: timeouts, sizes, retries, which repr
 | `auto`: results exist but are few | No fallback. A fixed result count says nothing about relevance | `ok` |
 | DDGS reported a rate limit in the last 5 min | DDGS is skipped; the route records the cooldown | `failed` (`rate_limited`) if nothing else answered |
 
-**General engines** are SearXNG's `yahoo`, `yandex`, `brave`, `duckduckgo web` and `duckduckgo`, each relevance-checked and benched with backoff on refusals or repeated errors. Each query pairs two soonest-ready engines from distinct upstream families (skipping `duckduckgo web` on `site:` queries), hedges to remaining healthy engines if the first pair returns empty, and merges results with Reciprocal Rank Fusion plus lexical query-term coverage scoring. Queries longer than 10 words also generate 1 to 2 distilled keyword backup queries (disabled for operator queries like `site:` and code traces). Optional `exclude_domains` filters matching hosts and subdomains before `max_results` slicing and excerpt fetching.
+**General engines** are SearXNG's `yahoo`, `yandex`, and `duckduckgo web` (`brave` remains configured in SearXNG and available via `SEARXNG_TEXT_ENGINES`), each relevance-checked and benched with backoff on refusals or repeated errors, with per-engine burst pacing (`ENGINE_PACE_SCALE`). Each query pairs two soonest-ready engines from distinct upstream families (skipping `duckduckgo web` on `site:` queries), hedges to a remaining healthy engine if the first pair returns empty or collapses to a single engine, and merges results with Reciprocal Rank Fusion plus lexical query-term coverage, script/language alignment, and recency scoring (scoring against `objective` when supplied, otherwise `query`). Natural-language queries of 9 or more words also generate 1 to 2 distilled keyword backup queries on idle engines (disabled for operator queries like `site:` and code traces). When `excerpts: true` on general queries, the gateway streams engine batches to start fetching top web pages before slower engines finish, runs the official Wikipedia MediaWiki API in parallel (with exact-title batching, prefix/Cirrus search, clean wikitext conversion, and a deterministic 2-hop infobox follower for indirect role questions), batch-fetches any remaining Wikipedia URLs in a single API call, and focuses passages with coverage-aware submodular BM25. Optional `exclude_domains` filters matching hosts and subdomains before `max_results` slicing and excerpt fetching.
 
 **DDGS is news only.** Its text backends are disabled because they frequently return empty or single-word results from server IPs. Its news backends (`duckduckgo`, `bing`) return dated stories when SearXNG news fails, returns undated items, or returns fewer than 4 results. The DDGS attempt never retries an engine SearXNG just saw refuse us. DDGS runs one search at a time.
 
@@ -108,10 +108,10 @@ Adaptive selector relocation is off.
 ## Limits that apply to everything
 
 **Concurrency:**
-- 2 SearXNG searches at a time
+- 8 SearXNG searches at a time (per-engine locks and pacing enforce upstream spacing)
 - 1 DDGS search at a time
-- 4 fetches at a time
-- 1 request per host at a time, at least 1 s apart
+- 8 fetches at a time
+- 1 request per host at a time, at least 1 s apart (shared HTTP/2 multiplexing for Wikipedia API and `robots.txt`)
 
 **Retries:** at most one, and never on a timeout.
 

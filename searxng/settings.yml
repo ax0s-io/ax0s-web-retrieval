@@ -48,7 +48,7 @@ engines:
   - name: brave
     disabled: false
   - name: duckduckgo
-    disabled: false
+    disabled: true
   - name: google
     disabled: true
   - name: qwant

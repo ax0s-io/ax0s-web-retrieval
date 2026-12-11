@@ -19,7 +19,14 @@ TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 # Upstream families: pairing engines from distinct families gives independent indices per query.
 ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
 # Relative per-engine spacing multipliers on Settings.search_interval (0 in tests stays 0).
-ENGINE_PACE_SCALE = {"brave": 4.0, "duckduckgo": 3.0}
+# Pace Yahoo (~2.0s, safely below its sustained HTTP 500 window), DuckDuckGo d.js (~1.2s),
+# and Brave (~4.0s) below their burst ceilings.
+ENGINE_PACE_SCALE = {"yahoo": 10.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 6.0}
+RECENCY_QUERY = re.compile(
+    r"\b(?:current|currently|latest|most recent|today|right now|202[4-9]|this year|still|as of 202\d)\b",
+    re.I,
+)
+RECENT_YEAR_RE = re.compile(r"\b202[5-9]\b")
 SITE_OP = re.compile(r"\b(?:site|inurl|intitle|filetype):", re.I)
 CODE_QUERY = re.compile(r"(?:traceback|::|=>|\{[^{}]*;)", re.I)
 WORD_TOKEN = re.compile(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", re.U)
@@ -103,12 +110,12 @@ def _keywords(text: str, limit: int = 9) -> str:
 
 
 def distill_queries(query: str) -> list[str]:
-    """For long natural-language or multi-clause questions (>10 words), return 1-2 compact backup
+    """For natural-language or multi-clause questions (>=9 words), return 1-2 compact backup
     keyword queries. Short, operator (site:/inurl:/filetype:) and code/stack-trace queries return []."""
     if SITE_OP.search(query) or CODE_QUERY.search(query):
         return []
     words = query.split()
-    if len(words) <= 10:
+    if len(words) < 9:
         return []
     extras: list[str] = []
     seen = {" ".join(query.lower().split())}
@@ -128,12 +135,12 @@ def distill_queries(query: str) -> list[str]:
     return extras[:2]
 
 
-def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None) -> list[dict]:
+def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective: str | None = None) -> list[dict]:
     """Merge and rank results across engines with Reciprocal Rank Fusion + optional lexical
-    query-term coverage boost.
+    query-term coverage, script/language alignment, and recency boosts.
 
     URLs corroborated by multiple independent engines rise to the top while single-engine
-    ordering is preserved verbatim when `query` is omitted.
+    ordering is preserved verbatim when `query` and `objective` are omitted.
     """
     if len(rows) <= 1:
         return rows
@@ -156,17 +163,28 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None) -> list[d
                 cur["publisher"] = row["publisher"]
             if len(row.get("snippet") or "") > len(cur.get("snippet") or ""):
                 cur["snippet"] = row["snippet"]
+            if not cur.get("excerpts") and row.get("excerpts"):
+                cur["excerpts"] = row["excerpts"]
+                cur["excerpt_matched"] = row.get("excerpt_matched", False)
+            if row.get("wiki_coverage", 0.0) > cur.get("wiki_coverage", 0.0):
+                cur["wiki_coverage"] = row["wiki_coverage"]
         for eng in engines:
             per_engine_rank[eng] += 1
             scores[canon] += 1.0 / (k + per_engine_rank[eng])
-    if query:
-        q_toks = set(content.tokens(query))
+    rank_text = objective or query
+    if rank_text:
+        q_list = content.tokens(rank_text)
+        q_toks = set(q_list)
         if q_toks:
-            q_list = content.tokens(query)
             bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
+            alpha_q = [ch for ch in rank_text if ch.isalpha()]
+            q_is_latin = bool(alpha_q) and sum(1 for ch in alpha_q if ord(ch) < 0x0250) / len(alpha_q) >= 0.85
+            want_recent = bool(RECENCY_QUERY.search(rank_text))
             for canon, row in merged.items():
-                title_l = (row.get("title") or "").lower()
-                hay = f"{title_l} {(row.get('snippet') or '').lower()} {canon.lower()}"
+                title_raw = row.get("title") or ""
+                title_l = title_raw.lower()
+                snip_l = (row.get("snippet") or "").lower()
+                hay = f"{title_l} {snip_l} {canon.lower()}"
                 hay_toks = set(content.tokens(hay))
                 title_toks = set(content.tokens(title_l))
                 cov = len(q_toks & hay_toks) / len(q_toks)
@@ -175,6 +193,17 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None) -> list[d
                 # Bounded lexical boost (~1 rank-slot equivalent max) keeps RRF consensus primary
                 # while lifting pages that actually match the query terms over mismatched rank-1 hits.
                 scores[canon] += 0.012 * cov + 0.006 * tcov + 0.006 * bg_hit
+                # Lightweight script/language alignment: demote non-Latin pages for Latin queries
+                # (e.g. Cyrillic pages occasionally mixed in by Yandex on English queries).
+                if q_is_latin and title_raw:
+                    alpha_t = [ch for ch in title_raw if ch.isalpha()]
+                    if len(alpha_t) >= 6 and sum(1 for ch in alpha_t if ord(ch) < 0x0250) / len(alpha_t) < 0.4:
+                        scores[canon] -= 0.008
+                # Recency boost when query asks about current/recent/2025+ facts.
+                if want_recent:
+                    pub = row.get("published_at") or ""
+                    if pub[:4] >= "2025" or RECENT_YEAR_RE.search(title_raw) or RECENT_YEAR_RE.search(snip_l):
+                        scores[canon] += 0.006
     idx = {c: i for i, c in enumerate(order)}
     order.sort(key=lambda c: (-scores[c], idx[c]))
     return [merged[c] for c in order]
@@ -374,19 +403,40 @@ class SearXNG:
                     self.soft_errors[engine] = 0
             return rows, benched_now + unresponsive
 
-    async def search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1) -> tuple[list[dict], list[str]]:
+    async def search(
+        self,
+        query: str,
+        *,
+        news: bool,
+        time_range: str | None,
+        language: str | None,
+        page: int = 1,
+        objective: str | None = None,
+        on_batch=None,
+    ) -> tuple[list[dict], list[str]]:
         if news:
             rows, err = await self._search(query, news=True, time_range=time_range, language=language, page=page)
             if len(rows) < 4 and (subs := distill_queries(query)):
                 more, more_err = await self._search(subs[0], news=True, time_range=time_range, language=language, page=page)
-                rows = merge_rrf([*rows, *more], query=query)
+                rows = merge_rrf([*rows, *more], query=query, objective=objective)
                 err = [*err, *more_err]
             elif len(rows) > 1:
-                rows = merge_rrf(rows, query=query)
+                rows = merge_rrf(rows, query=query, objective=objective)
             return rows, err
-        return await self._general_search(query, time_range=time_range, language=language, page=page)
+        return await self._general_search(
+            query, time_range=time_range, language=language, page=page, objective=objective, on_batch=on_batch,
+        )
 
-    async def _general_search(self, query: str, *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
+    async def _general_search(
+        self,
+        query: str,
+        *,
+        time_range: str | None,
+        language: str | None,
+        page: int,
+        objective: str | None = None,
+        on_batch=None,
+    ) -> tuple[list[dict], list[str]]:
         quality = await self._quality_for_search()
         healthy = [e for e, v in quality["engines"].items() if v["ok"]]
         errors = [f"{e}: {'quarantined' if v.get('quarantined', True) else 'canary failed'}: {'; '.join(v['errors'])}"
@@ -398,35 +448,84 @@ class SearXNG:
         tried = set(chosen)
         sub_queries = distill_queries(query)
 
-        # For verbose natural-language / multi-clause questions (>10 words), run compact keyword
-        # sub-queries in parallel on distinct healthy engines so verbose phrasing doesn't starve recall.
-        tasks = [self._run_engines(query, chosen, time_range=time_range, language=language, page=page)]
+        # When streaming (`on_batch` provided), fire each chosen engine independently so the
+        # fastest engine immediately starts excerpt fetching instead of waiting on the slowest.
+        if on_batch is not None and len(chosen) > 1:
+            tasks = [
+                asyncio.create_task(self._run_engines(query, [e], time_range=time_range, language=language, page=page))
+                for e in chosen
+            ]
+        else:
+            tasks = [asyncio.create_task(self._run_engines(query, chosen, time_range=time_range, language=language, page=page))]
         used_for_subs = set(chosen)
+        now_t = asyncio.get_running_loop().time()
         for sq in sub_queries:
-            avail = [e for e in healthy if e not in used_for_subs]
+            # Only fire optional distilled sub-queries on an engine that isn't mid-cooldown, so
+            # pacing waits on a companion engine never stall primary query latency.
+            avail = [e for e in healthy if e not in used_for_subs and self.engine_next.get(e, 0.0) - now_t <= 0.35]
             if not avail:
                 break
             sub_eng = self._pick_engines(avail, sq, limit=1)
             if sub_eng:
                 used_for_subs.update(sub_eng)
-                tasks.append(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page))
+                tasks.append(asyncio.create_task(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page)))
 
-        runs = await asyncio.gather(*tasks)
-        rows = [r for rlist, _ in runs for r in rlist]
-        live_err = [u for _, ulist in runs for u in ulist]
+        rows: list[dict] = []
+        live_err: list[str] = []
+        if on_batch is not None:
+            pending = set(tasks)
+            first_hit_at: float | None = None
+            loop = asyncio.get_running_loop()
+            try:
+                while pending:
+                    # Let all chosen companion engines and distilled sub-queries finish so Engine 2
+                    # (e.g. Yahoo/Brave/DDG) isn't cancelled prematurely (which both drops US/English
+                    # recall and releases engine_locks while SearXNG is still hitting upstream).
+                    # Only cut off truly hung stragglers (>2.2s after the first engine responds).
+                    wait_to = None
+                    if first_hit_at is not None and len(rows) >= 8:
+                        rem = first_hit_at + 2.2 - loop.time()
+                        if rem <= 0:
+                            break
+                        wait_to = rem
+                    done, pending = await asyncio.wait(pending, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for t in done:
+                        rlist, ulist = t.result()
+                        rows.extend(rlist)
+                        live_err.extend(ulist)
+                        if rlist:
+                            if first_hit_at is None:
+                                first_hit_at = loop.time()
+                            on_batch(rlist)
+            finally:
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            runs = await asyncio.gather(*tasks)
+            rows = [r for rlist, _ in runs for r in rlist]
+            live_err = [u for _, ulist in runs for u in ulist]
 
-        # Hedge/fallback: if the primary pair returned nothing (or was sparse after an engine
-        # error) and other healthy engines remain, try them before giving up.
-        if (not rows or (live_err and len(rows) < 3)) and len(tried) < len(healthy):
+        # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
+        # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another
+        # healthy engine remains, try it so results stay multi-engine corroborated.
+        active_engines = {e for r in rows for e in (r.get("engines") or []) if e}
+        single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
+        if (not rows or (live_err and len(rows) < 3) or single_engine_collapse) and len(tried) < len(healthy):
             still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
-            backup = self._pick_engines(still_healthy, query)
+            backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
             if backup:
-                fallback_q = sub_queries[0] if sub_queries else query
+                fallback_q = sub_queries[0] if (not rows and sub_queries) else query
                 more_rows, more_err = await self._run_engines(fallback_q, backup, time_range=time_range, language=language, page=page)
                 rows = [*rows, *more_rows]
                 live_err = [*live_err, *more_err]
+                if on_batch is not None and more_rows:
+                    on_batch(more_rows)
 
-        return merge_rrf(rows, query=query), errors + live_err
+        return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
     async def _search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1, engines: list[str] | None = None, paced: bool = True) -> tuple[list[dict], list[str]]:
         params = {"q": query, "format": "json", "pageno": page}
