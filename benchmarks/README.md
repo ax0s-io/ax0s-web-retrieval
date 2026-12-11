@@ -38,17 +38,19 @@ Saved raw JSONLs: [`results/track2_full_robots_on.jsonl`](results/track2_full_ro
 
 Competitor numbers below come directly from the upstream `results/*/results.json` files filtered to the same 867 valid rows in `dataset-1-0-0.csv`. `ax0s-web-retrieval` runs without a headless browser and respects `robots.txt` by default, so its `ok` count is lower on JS-only and robots-disallowed URLs than cloud scrapers that run headless Chrome and ignore `robots.txt`.
 
-| Scraper | OK / 867 | F1 (ok) | Recall | Precision proxy | No-lie rate | p50 latency |
-|---|---|---|---|---|---|---|
-| **ax0s-web-retrieval (robots off)** | **651** | **0.6290** | **71.2%** | **70.1%** | **99.1%** | **467 ms** |
-| **ax0s-web-retrieval (robots on)** | **628** | **0.6282** | **71.3%** | **70.0%** | **99.0%** | **727 ms** |
-| WebCrawlerAPI (headless Chrome) | 770 | 0.6218 | 72.6% | 70.1% | 99.1% | 8,295 ms |
-| Context.dev | 786 | 0.5669 | 78.8% | 60.2% | 98.0% | 3,561 ms |
-| Crawl4AI | 775 | 0.5605 | 75.7% | 60.5% | 98.2% | 1,604 ms |
-| Spider | 770 | 0.5202 | 73.0% | 60.6% | 98.8% | 5,755 ms |
-| Firecrawl | 839 | 0.5150 | 74.9% | 58.4% | 98.5% | 3,548 ms |
-| Crawlbase | 768 | 0.4646 | 46.6% | 83.1% | 99.7% | 9,841 ms |
-| Jina | 835 | 0.1783 | 73.5% | 28.3% | 96.4% | 5,388 ms |
+| Scraper | OK / 867 | F1 (ok) | Coverage (ok) | Recall | Precision proxy | No-lie rate | Median chars | p50 latency | p95 latency (ok) |
+|---|---|---|---|---|---|---|---|---|---|
+| **ax0s-web-retrieval (robots off)** | **651** | **0.6290** | **94.3%** | **71.2%** | **70.1%** | **99.1%** | **3,020** | **467 ms** | **2.40 s** |
+| **ax0s-web-retrieval (robots on)** | **628** | **0.6282** | **94.1%** | **71.3%** | **70.0%** | **99.0%** | **3,074** | **727 ms** | **3.11 s** |
+| WebCrawlerAPI (headless Chrome) | 770 | 0.6218 | 92.6% | 72.6% | 70.1% | 99.1% | 3,959 | 8,295 ms | 34.11 s |
+| Context.dev | 786 | 0.5669 | 92.6% | 78.8% | 60.2% | 98.0% | 5,989 | 3,561 ms | 13.56 s |
+| Crawl4AI | 775 | 0.5605 | 92.3% | 75.7% | 60.5% | 98.2% | 4,954 | 1,604 ms | 22.66 s |
+| Spider | 770 | 0.5202 | 88.7% | 73.0% | 60.6% | 98.8% | 6,229 | 5,755 ms | 47.03 s |
+| Firecrawl | 839 | 0.5150 | 89.0% | 74.9% | 58.4% | 98.5% | 7,821 | 3,548 ms | 14.84 s |
+| Crawlbase | 768 | 0.4646 | 74.9% | 46.6% | 83.1% | 99.7% | 717 | 9,841 ms | 67.52 s |
+| Jina | 835 | 0.1783 | 87.4% | 73.5% | 28.3% | 96.4% | 16,399 | 5,388 ms | 17.06 s |
+
+Paired head-to-head on exact shared OK URLs (`robots off`), `ax0s-web-retrieval` beats 6 of 7 competitors on F1: Jina (`+0.4439`, 548W/53L), Crawlbase (`+0.1050`, 354W/146L), Spider (`+0.0757`, 325W/238L), Firecrawl (`+0.0682`, 330W/233L), Crawl4AI (`+0.0524`, 330W/220L), and Context.dev (`+0.0446`, 283W/264L). On the 637 URLs both it and WebCrawlerAPI succeed on, headless-Chrome WebCrawlerAPI edges F1 by `+0.0170` while running `16.7x` slower on p50 (`8,311 ms` vs `501 ms` on OK URLs) and `14.2x` slower on p95 (`34.1 s` vs `2.40 s`).
 
 Reproduce:
 
@@ -91,6 +93,30 @@ Correct and supported (`--support-check`) with 95% Wilson confidence intervals, 
 \* `huggingface.co` and `kaggle.com` excluded.
 
 Accuracy before the support check on `ax0s-web-retrieval`: SimpleQA 90.9% (909/1,000), FreshQA 87.2% (312/358), FRAMES 23.7% (195/824), Combined 64.9% (1,416/2,182). Median search latency per dataset: SimpleQA 1.65 s, FreshQA 1.42 s, FRAMES 1.62 s.
+
+### Calibration, citation grounding, and FreshQA false-premise breakdown (all 11 APIs)
+
+Computed directly from `results/track3_full_2182.jsonl` and `runs/haiku-2026-11/*/*.jsonl`:
+
+| Search API | Combined Wrong % | Precision when attempted (`Acc \| Att`, 2,182) | FRAMES `Acc \| Att` | SimpleQA Grounding (`Sup / Cor`) | FreshQA Grounding (`Sup / Cor`) | FreshQA False-Premise (118 Qs) |
+|---|---|---|---|---|---|---|
+| **ax0s-web-retrieval\*** | **4.9%** | **93.0%** (#1) | **84.4%** (#1) | **100.0%** (0 rej, #1) | **93.9%** (19 rej, #1) | **74.6%** (88/118, #1) |
+| Exa | 6.8% | 91.8% | 82.9% | 99.9% (1 rej) | 91.8% (26 rej) | 71.2% (84/118) |
+| Brave | 5.9% | 91.7% | 78.6% | 99.8% (2 rej) | 91.3% (27 rej) | 66.1% (78/118) |
+| You.com | 5.2% | 92.5% | 79.2% | 99.7% (3 rej) | 90.9% (28 rej) | 66.1% (78/118) |
+| Cloro | 9.2% | 90.6% | 82.0% | 97.5% (24 rej) | 89.1% (35 rej) | 65.3% (77/118) |
+| Parallel | 6.9% | 91.4% | 84.1% | 99.7% (3 rej) | 92.4% (23 rej) | 64.4% (76/118) |
+| Perplexity\* | 7.4% | 90.9% | 80.5% | 99.8% (2 rej) | 91.3% (27 rej) | 64.4% (76/118) |
+| Keenable\* | 6.6% | 91.4% | 79.4% | 99.6% (4 rej) | 88.1% (36 rej) | 50.8% (60/118) |
+| Tavily | 4.9% | 92.5% | 77.2% | 99.2% (7 rej) | 87.6% (36 rej) | 50.8% (60/118) |
+| Firecrawl | 5.6% | 91.4% | 74.7% | 99.2% (7 rej) | 83.3% (48 rej) | 48.3% (57/118) |
+| SerpApi (single) | 4.6% | 87.4% | 76.5% | 98.5% (6 rej) | 79.4% (51 rej) | 29.7% (35/118) |
+
+FreshQA false-premise split: `ax0s-web-retrieval` ranks **#1 of 11** on both `never-changing false-premise` (**74.6%**, 47/63) and `slow-changing false-premise` (**74.5%**, 41/55), and **#3** on `slow-changing` true-premise (**76.5%**, behind only Cloro and Exa at 78.3%). On SimpleQA topics, it ranks **tied #1** on TV shows (95.0%) and **#2** on Geography (93.7%).
+
+Paired exact McNemar significance (`--support-check`): `ax0s-web-retrieval` posts statistically significant wins across **all three datasets** over Firecrawl (`p < 0.01`), Tavily (`p < 0.03`), and SerpApi (`p < 10^-19`); beats You.com on SimpleQA (`p = 0.032`); and beats Keenable on FreshQA (`p = 0.0013`).
+
+Tail latency across the 1,000 SimpleQA queries (from `runs/simpleqa-2026-11/results/*.jsonl` and `results/track3_full_2182.jsonl`): `ax0s-web-retrieval` posts `1.65 s` p50, **`2.71 s` p95**, and **`3.36 s` p99** (`1.60 s` / `2.62 s` / `3.17 s` across all 2,182 queries; `1.42 s` / `2.10 s` on FreshQA) — tighter p95 than Exa (`2.86 s`), Firecrawl (`3.16 s`), Keenable-nodata (`3.39 s`), Tavily (`3.47 s`), Parallel (`4.08 s`), SerpApi (`35.5 s`), and Cloro (`76.6 s`), and **#3 of 11 on p99** behind only Perplexity (`0.67 s`) and Brave (`1.66 s`), tighter than You.com (`3.84 s`), Exa (`4.35 s`), Parallel (`4.43 s`), Firecrawl (`4.92 s`), Tavily (`5.01 s`), and Keenable (`7.44–14.9 s`).
 
 Reproduce against a local `docker compose up -d` stack:
 
