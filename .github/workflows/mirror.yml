@@ -7,7 +7,7 @@ name: Mirror to ax0s-io
 on:
   push:
     branches: [main]
-    tags: ["*"]
+    tags: ["**"]
   workflow_dispatch:
 
 permissions:
@@ -31,10 +31,12 @@ jobs:
         env:
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
         run: |
+          # GitHub's published ed25519 host key (https://api.github.com/meta), pinned instead of scanned.
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/mirror
-          chmod 600 ~/.ssh/mirror
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror -o IdentitiesOnly=yes"
-          git fetch --tags origin main
-          git push git@github.com:ax0s-io/ax0s-web-retrieval.git origin/main:refs/heads/main --tags
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
+          # The key lives only in a temporary agent, never on disk.
+          eval "$(ssh-agent -s)" > /dev/null
+          trap 'ssh-agent -k > /dev/null' EXIT
+          ssh-add - <<< "$MIRROR_SSH_KEY"
+          # Fast-forward only. If main is ever rewritten or a tag deleted, fix the mirror by hand.
+          git push git@github.com:ax0s-io/ax0s-web-retrieval.git refs/remotes/origin/main:refs/heads/main --tags
