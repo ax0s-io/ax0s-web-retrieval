@@ -1,0 +1,40 @@
+# Purpose: copy main and all tags to github.com/ax0s-io/ax0s-web-retrieval after every push.
+# Project: ax0s-web-retrieval. This repository (chrisblaschke/ax0s-web-retrieval) is the primary;
+# the ax0s-io copy is a read-only mirror and never receives commits of its own.
+# End condition: delete this file and the MIRROR_SSH_KEY secret if the mirror is retired.
+name: Mirror to ax0s-io
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    # The mirror carries this file too; it must not try to push to itself.
+    if: github.repository == 'chrisblaschke/ax0s-web-retrieval'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Push main and tags to the mirror
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/mirror
+          chmod 600 ~/.ssh/mirror
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror -o IdentitiesOnly=yes"
+          git fetch --tags origin main
+          git push git@github.com:ax0s-io/ax0s-web-retrieval.git origin/main:refs/heads/main --tags
