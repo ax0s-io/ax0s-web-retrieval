@@ -58,6 +58,7 @@ async def web_search(
     excerpts: Annotated[bool, Field(description="fetch the top diverse result pages in parallel and attach query-focused BM25 excerpts (also warms the page cache)")] = False,
     excerpt_chars: Annotated[int, Field(ge=500, le=12000, description="per-page excerpt character budget when excerpts=true")] = 2200,
     exclude_domains: Annotated[list[str] | None, Field(description="optional hostnames (and their subdomains) to exclude before ranking and excerpt fetching")] = None,
+    fuse: Annotated[bool, Field(description="when true with multiple queries, run all queries in parallel and fuse/deduplicate into one ranked result set before fetching excerpts")] = False,
     fresh: Annotated[bool, Field(description="skip the 15-minute general / 5-minute news cache")] = False,
 ) -> dict:
     """Search the web. Returns ranked results (url, title, snippet, source, published_at when the
@@ -66,7 +67,7 @@ async def web_search(
     return await service().search(queries, mode=mode, max_results=max_results, time_range=time_range,
                                   region=region, backend=backend, objective=objective, excerpts=excerpts,
                                   excerpt_chars=excerpt_chars, exclude_domains=exclude_domains,
-                                  fresh=fresh, client="mcp")
+                                  fuse=fuse, fresh=fresh, client="mcp")
 
 
 @mcp.tool
@@ -169,6 +170,7 @@ class SearchIn(BaseModel):
     excerpts: bool = False
     excerpt_chars: int = Field(2200, ge=500, le=12000)
     exclude_domains: list[str] | None = None
+    fuse: bool = False
     fresh: bool = False
 
 

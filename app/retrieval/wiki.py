@@ -520,6 +520,70 @@ def hop_targets_from_wiki(query: str, wiki_rows: list[dict], limit: int = 2) -> 
     return targets
 
 
+SITE_WIKI_RE = re.compile(r"\bsite:(?:en\.)?wikipedia\.org(?:/wiki/([^\s]*))?", re.I)
+
+
+def strip_wiki_site(query: str) -> tuple[str, bool, str | None]:
+    """If query targets Wikipedia via `site:en.wikipedia.org[/wiki/Title]`, return
+    `(cleaned_query, True, exact_title_or_None)`; otherwise `(query, False, None)`."""
+    m = SITE_WIKI_RE.search(query)
+    if not m:
+        return query, False, None
+    title = unquote(m.group(1)).replace("_", " ").strip() if m.group(1) else None
+    cleaned = " ".join(SITE_WIKI_RE.sub(" ", query).split())
+    return cleaned, True, (title or None)
+
+
+def cirrus_quoted_query(query: str, limit: int = 8) -> str:
+    """CirrusSearch query preserving exact quoted phrases alongside high-salience terms."""
+    quoted = [m.group(1).strip() for m in re.finditer(r'"([^"]{2,60})"', query) if m.group(1).strip()]
+    if not quoted:
+        return ""
+    rest = re.sub(r'"[^"]*"', " ", query)
+    extra = cirrus_query(rest, limit=max(2, limit - len(quoted) * 2))
+    parts = [f'"{q}"' for q in quoted[:3]]
+    if extra:
+        parts.append(extra)
+    return " ".join(parts)
+
+
+RELAXED_GENERIC = frozenset((
+    "built", "founded", "established", "created", "published", "announced", "released",
+    "claimed", "sources", "according", "restaurant", "hotel", "funeral", "church",
+    "village", "school", "author", "writer", "book", "article", "paper", "structure",
+    "local", "named", "after", "century", "first", "second", "third", "fourth", "fifth",
+    "half", "years", "later", "before", "during", "within", "between", "around",
+    "person", "someone", "player", "artist", "musician", "singer", "professor", "academic",
+    "company", "country", "city", "state", "town", "settlement", "game", "video", "series",
+    "faction", "religion", "award", "prize", "degree", "married", "engaged", "spouse",
+    "wife", "husband", "mother", "father", "parents", "retired", "died", "born", "military",
+    "service", "press", "release", "resigned", "resignation", "appointed", "former",
+))
+
+
+def cirrus_relaxed_query(query: str, limit: int = 4) -> str:
+    """Compact high-IDF subset (top 3-4 distinctive terms/entities) so Wikipedia CirrusSearch's
+    implicit AND does not drop relevant articles when a multi-clue query mixes clues from
+    multiple sources."""
+    q_norm = re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
+    words = re.findall(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", q_norm, re.U)
+    scored = []
+    seen: set[str] = set()
+    for idx, w in enumerate(words):
+        wl = w.lower().strip("'’-")
+        if not wl or len(wl) < 3 or wl in CIRRUS_FILLER or wl in content.STOP or wl in RELAXED_GENERIC or wl in seen:
+            continue
+        seen.add(wl)
+        is_cap = w[0].isupper() and idx > 0
+        is_num = any(c.isdigit() for c in w)
+        salience = (3 if is_cap else 0) + (2 if is_num else 0) + (2 if len(wl) >= 8 else (1 if len(wl) >= 6 else 0))
+        scored.append((salience, idx, w))
+    if len(scored) < 2:
+        return ""
+    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:limit], key=lambda x: x[1])
+    return " ".join(w for _, _, w in chosen)
+
+
 async def search_wikipedia(
     fetcher: Fetcher,
     query: str,
@@ -529,15 +593,22 @@ async def search_wikipedia(
     timeout: float = 1.6,
     early_accept=None,
 ) -> list[dict]:
-    """Run parallel entity prefixsearch + compact CirrusSearch on Wikipedia's official API,
+    """Run parallel entity prefixsearch + compact/quoted CirrusSearch on Wikipedia's official API,
     returning ranked Wikipedia results with full focused excerpts already attached.
 
     If `early_accept(rows)` is provided and returns True as soon as fast prefixsearch completes
     (~130ms), cancels slower CirrusSearch immediately instead of waiting for all sub-queries.
     """
-    max_ent = 3 if len(query.split()) >= 14 else 2
-    entities = extract_entity_queries(query, limit=max_ent)
-    cq = cirrus_query(query, limit=7)
+    clean_q, is_site_wiki, site_title = strip_wiki_site(query)
+    eff_q = clean_q or (site_title or query)
+    max_ent = 3 if len(eff_q.split()) >= 14 else 2
+    entities = extract_entity_queries(eff_q, limit=max_ent)
+    if site_title and site_title.lower() not in {e.lower() for e in entities}:
+        entities = [site_title, *entities[: max(1, max_ent - 1)]]
+    cq = cirrus_query(eff_q, limit=7)
+    cq_quoted = cirrus_quoted_query(eff_q)
+    cq_relaxed = cirrus_relaxed_query(eff_q, limit=4) if len(eff_q.split()) >= 5 else ""
+    sr_limit = 5 if is_site_wiki else 3
 
     fast_tasks: set[asyncio.Task] = set()
     tasks: list[asyncio.Task] = []
@@ -572,11 +643,39 @@ async def search_wikipedia(
             "formatversion": 2,
         }, timeout=timeout))
         tasks.append(t_pre)
+    if cq_quoted:
+        tasks.append(asyncio.create_task(_wiki_query(fetcher, {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": cq_quoted,
+            "gsrlimit": sr_limit,
+            "prop": "revisions|info",
+            "rvprop": "content",
+            "rvslots": "main",
+            "inprop": "url",
+            "redirects": 1,
+            "format": "json",
+            "formatversion": 2,
+        }, timeout=timeout)))
     if cq and (not entities or cq.lower() != entities[0].lower()):
         tasks.append(asyncio.create_task(_wiki_query(fetcher, {
             "action": "query",
             "generator": "search",
             "gsrsearch": cq,
+            "gsrlimit": sr_limit,
+            "prop": "revisions|info",
+            "rvprop": "content",
+            "rvslots": "main",
+            "inprop": "url",
+            "redirects": 1,
+            "format": "json",
+            "formatversion": 2,
+        }, timeout=timeout)))
+    if cq_relaxed and cq_relaxed.lower() != (cq or "").lower() and (not entities or cq_relaxed.lower() != entities[0].lower()):
+        tasks.append(asyncio.create_task(_wiki_query(fetcher, {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": cq_relaxed,
             "gsrlimit": 3,
             "prop": "revisions|info",
             "rvprop": "content",

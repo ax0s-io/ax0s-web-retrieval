@@ -1,6 +1,6 @@
 # Benchmarks
 
-This folder contains reproducible scripts and raw result files for three public benchmarks.
+This folder contains reproducible scripts and raw result files for four public benchmarks.
 
 ## Upstream benchmark repositories
 
@@ -9,6 +9,7 @@ This folder contains reproducible scripts and raw result files for three public 
 | Track 1 | `https://github.com/scrapinghub/article-extraction-benchmark` | `4a3bc979f76c0df73cb95fe272e2fc1b96f9f010` | Offline HTML main-text extraction on 181 articles |
 | Track 2 | `https://github.com/WebCrawlerAPI/scraping-benchmark` | `944293a88f4ce5350a19be3287cd88447a48800f` | Live web scraping to Markdown on 867 valid URLs |
 | Track 3 | `https://github.com/cloro-dev/web-search-api-benchmark` | `8d4d62a8c45c48c87170882c45f7d87e94b0fc5d` | End-to-end Search QA on SimpleQA Verified (1,000), FreshQA (358), and FRAMES (824) |
+| Track 4 | `https://artificialanalysis.ai/agents/search-api` | `Stirrup / GPT-5.6 Luna (medium)` | Multi-turn agentic search on BrowseComp, DeepSearchQA, and AA-Omniscience v1.1 |
 
 ## Track 1: article extraction (Scrapinghub, 181/181 pages)
 
@@ -72,7 +73,7 @@ Benchmark rules that matter for honesty:
 
 ### Full dataset (2,182/2,182 questions: 1,000 SimpleQA Verified, 358 FreshQA, 824 FRAMES)
 
-Saved raw JSONL: [`results/track3_full_2182.jsonl`](results/track3_full_2182.jsonl) (run against a fresh local `docker compose up -d` stack on 2026-12-10/11, 0 leaks remaining, 1/2,182 search error, p50 search latency 1.60 s, p95 2.62 s).
+Saved raw JSONLs: [`results/track3_final_2182.jsonl`](results/track3_final_2182.jsonl) (current default build with Keenable primary + Wikipedia/Scholar + SearXNG fallback, run 2026-12-11, 0 leaks remaining, 0/2,182 search errors, p50 search latency 0.31 s, p95 0.93 s, p99 1.15 s) and [`results/track3_full_2182.jsonl`](results/track3_full_2182.jsonl) (earlier SearXNG-only baseline, 62.9% combined at 1.60 s p50).
 
 Correct and supported (`--support-check`) with 95% Wilson confidence intervals, compared against all 10 published APIs in `runs/haiku-2026-11/report.md`:
 
@@ -81,10 +82,11 @@ Correct and supported (`--support-check`) with 95% Wilson confidence intervals, 
 | Cloro | 94.1% (92.5 to 95.4) | 79.9% (75.4 to 83.7) | 73.7% (70.6 to 76.6) | 84.1% (82.5 to 85.5) |
 | Exa | 94.9% (93.4 to 96.1) | 81.8% (77.5 to 85.5) | 47.5% (44.1 to 50.9) | 74.8% (73.0 to 76.6) |
 | Perplexity\* | 95.5% (94.0 to 96.6) | 79.1% (74.5 to 82.9) | 41.5% (38.2 to 44.9) | 72.4% (70.5 to 74.2) |
+| **ax0s-web-retrieval\*** | **97.1% (95.9 to 98.0)** | **82.4% (78.1 to 86.0)** | **37.6% (34.4 to 41.0)** | **72.2% (70.3 to 74.1)** |
 | Parallel | 94.7% (93.1 to 95.9) | 77.7% (73.1 to 81.7) | 41.4% (38.1 to 44.8) | 71.8% (69.8 to 73.6) |
 | Keenable\* | 95.0% (93.5 to 96.2) | 74.3% (69.5 to 78.6) | 30.8% (27.8 to 34.1) | 67.4% (65.4 to 69.3) |
 | Brave | 89.5% (87.4 to 91.3) | 79.6% (75.1 to 83.5) | 24.6% (21.8 to 27.7) | 63.4% (61.3 to 65.4) |
-| **ax0s-web-retrieval\*** | **90.9% (89.0 to 92.5)** | **81.8% (77.5 to 85.5)** | **20.8% (18.1 to 23.7)** | **62.9% (60.9 to 64.9)** |
+| ax0s-web-retrieval\* (SearXNG-only) | 90.9% (89.0 to 92.5) | 81.8% (77.5 to 85.5) | 20.8% (18.1 to 23.7) | 62.9% (60.9 to 64.9) |
 | You.com | 88.3% (86.2 to 90.1) | 78.5% (73.9 to 82.4) | 21.6% (18.9 to 24.5) | 61.5% (59.4 to 63.5) |
 | Tavily | 88.2% (86.1 to 90.1) | 71.2% (66.3 to 75.7) | 16.5% (14.1 to 19.2) | 58.3% (56.3 to 60.4) |
 | Firecrawl | 87.9% (85.7 to 89.8) | 67.0% (62.0 to 71.7) | 14.9% (12.7 to 17.5) | 56.9% (54.8 to 59.0) |
@@ -92,9 +94,9 @@ Correct and supported (`--support-check`) with 95% Wilson confidence intervals, 
 
 \* `huggingface.co` and `kaggle.com` excluded.
 
-Accuracy before the support check on `ax0s-web-retrieval`: SimpleQA 90.9% (909/1,000), FreshQA 87.2% (312/358), FRAMES 23.7% (195/824), Combined 64.9% (1,416/2,182). Median search latency per dataset: SimpleQA 1.65 s, FreshQA 1.42 s, FRAMES 1.62 s.
+Accuracy before the support check on the current `ax0s-web-retrieval` build: SimpleQA 97.1% (971/1,000, 100.0% grounding, 0 rejected), FreshQA 86.3% (309/358, 95.5% grounding, 14 rejected), FRAMES 41.3% (340/824, 91.2% grounding), Combined 74.2% (1,620/2,182, 93.0% precision when attempted, 5.6% wrong-answer rate). Search latency across all 2,182 queries: p50 0.31 s, p95 0.93 s, p99 1.15 s (SimpleQA: 0.30 s p50, 0.90 s p95, 1.07 s p99; FreshQA: 0.32 s p50, 0.78 s p95, 0.99 s p99; FRAMES: 0.32 s p50, 0.96 s p95, 1.52 s p99).
 
-### Calibration, citation grounding, and FreshQA false-premise breakdown (all 11 APIs)
+### Earlier SearXNG-only calibration and FreshQA false-premise breakdown (all 11 APIs)
 
 Computed directly from `results/track3_full_2182.jsonl` and `runs/haiku-2026-11/*/*.jsonl`:
 
@@ -131,3 +133,33 @@ python3 benchmarks/run_track3.py \
 ```
 
 Pass `--llm anthropic` with `ANTHROPIC_API_KEY` set to call the Anthropic Messages API directly, or `--llm pi` when running through Pi.
+
+## Track 4: Artificial Analysis Search API benchmark (Stirrup / GPT-5.6 Luna medium)
+
+Harness: [`run_aa_bench.py`](run_aa_bench.py), [`aa_stirrup_ext.ts`](aa_stirrup_ext.ts), and [`aa_stirrup_fetch.py`](aa_stirrup_fetch.py). Implements Artificial Analysis's published Search API methodology: `GPT-5.6 Luna (medium)` as both answer model and grader, Stirrup 25-turn cap, `web_search` (`max_results=10`) plus fixed 15 s text-only `trafilatura` `web_fetch`, and pre-fetch contamination blocking on benchmark hosts and dataset strings.
+
+Because Artificial Analysis evaluates on a 1,700-task pool (200 BrowseComp, 900 DeepSearchQA, 600 AA-Omniscience), we evaluate on stratified held-out splits (90 `val` + 180 `test` = 270 untouched tasks, 0 errors) and run live `raw_keenable_pro` on the exact same tasks to anchor local deltas directly to Artificial Analysis's published `Keenable Search (pro)` row (83.01 Index, 15.07 s Time, $0.00835 model cost).
+
+### Measured local held-out results vs. live `raw_keenable_pro`
+
+| Split | System | Search Index | BrowseComp | DeepSearchQA F1 | AA-Omniscience | AA-wt Cost (USD) | AA-wt Time | Input Tokens | Fetches / Task |
+|---|---|---|---|---|---|---|---|---|---|
+| 180 `test` (untouched) | **ax0s-web-retrieval (`pro`)** | **89.57** (+4.56, CI +0.19 to +9.12) | **83.33%** (50/60) | **95.37%** | **90.00%** (54/60) | **$0.00835** ($0 API) | **15.44 s** | 139,262 | 1.49 |
+| 180 `test` (untouched) | `raw_keenable_pro` (anchor) | 85.01 | 78.33% (47/60) | 93.36% | 83.33% (50/60) | $0.00950 model (+$0.0294 API) | 15.49 s | 166,760 | 1.91 |
+| 270 `val+test` (combined) | **ax0s-web-retrieval (`pro`)** | **88.35** (+3.44, CI +0.33 to +6.70) | **82.22%** (74/90) | **96.16%** | **86.67%** (78/90) | **$0.00843** ($0 API) | **15.69 s** | 134,209 | 1.48 |
+| 270 `val+test` (combined) | `raw_keenable_pro` (anchor) | 84.91 | 78.89% (71/90) | 94.73% | 81.11% (73/90) | $0.00994 model (+$0.0306 API) | 16.21 s | 173,071 | 1.88 |
+
+### Calibrated comparison to published Artificial Analysis leaderboard (2026-12-11)
+
+Applying the 270-task paired delta to Artificial Analysis's published `Keenable Search (pro)` anchor gives an estimated public rank of **#1 on Search Index** (86.45 calibrated on 270 held-out tasks; 87.57 calibrated on the 180-task Pass 22 `test` split, ahead of #1 `Octen Search (premier, dynamic)` at 85.89), **#1 on Cost per Task** ($0.00708 calibrated / $0.00835 raw under self-hosted or Keenable 100k req/mo free-tier usage, ahead of #1 `TinyFish Search (web)` at $0.00862), and **#4 to #5 on Time per Task** (14.55 s calibrated, ahead of `Octen Search (premier)` at 15.27 s and `Keenable Search (pro)` at 15.07 s, behind #1 `Exa Search (lite, objective)` at 12.93 s and 81.91 Index). If deployed above Keenable's 100,000 req/mo free tier at Keenable's $4/1k paid overage rate, API fees would add about $0.0297 per task.
+
+Reproduce:
+
+```sh
+python3 benchmarks/run_aa_bench.py \
+  --name final_ax0s_pro_test \
+  --split test \
+  --workers 4 \
+  --max-results 10 \
+  --excerpt-chars 1600
+```

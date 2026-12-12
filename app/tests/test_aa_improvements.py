@@ -1,0 +1,338 @@
+"""Unit tests for Pass 1-6 search & retrieval improvements."""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from retrieval import content, keenable, scholar, search, wiki
+from retrieval.config import Settings
+from retrieval.service import Service
+
+
+def test_is_query_echo_spam_flags_crossword_and_search_echo():
+    q = 'poet "alphabet" "nurse" literary magazine'
+    assert search.is_query_echo_spam("https://www.wordplays.com/crossword-solver/poet-alphabet", "Wordplays", q)
+    assert search.is_query_echo_spam("https://www.linkedin.com/jobs/poet-alphabet-jobs", "Jobs", q)
+    assert search.is_query_echo_spam("https://example.com/search?q=poet+alphabet", "Search", q)
+    assert search.is_query_echo_spam(
+        "https://example.org/p/%22alphabet%22+poet+nurse+literary+magazine", "Echo", q
+    )
+    # Legitimate content pages must never be flagged.
+    assert not search.is_query_echo_spam("https://en.wikipedia.org/wiki/John_Burnside", "John Burnside", q)
+    assert not search.is_query_echo_spam("https://www.linkedin.com/jobs/view/123", "Job", "python engineer jobs linkedin")
+
+
+def test_sanitize_query_for_ddg_web():
+    raw = 'site:en.wikipedia.org/wiki/Foo "exact phrase" bar'
+    assert search.sanitize_query_for_engine(raw, "duckduckgo web") == "en.wikipedia.org exact phrase bar"
+    assert search.sanitize_query_for_engine(raw, "yandex") == raw
+
+
+def test_quoted_phrase_boost_in_focus_with_coverage():
+    text = (
+        "Intro paragraph talking about education economics and Stanford University professors. " + ("General overview text. " * 25) + "\n\n"
+        "Another long paragraph about economic growth in developing countries and international data. " + ("Statistical table notes. " * 25) + "\n\n"
+        "Acknowledgements: Helpful comments were received from Bruce Chapman and Christopher Ryan "
+        "on an earlier draft of this academic article."
+    )
+    focused, matched, cov = content.focus_with_coverage(
+        text, '"Bruce Chapman" academic article Stanford', 280
+    )
+    assert matched
+    assert "Bruce Chapman" in focused
+    assert cov > 0.3
+
+
+def test_scholarly_cue_detection_is_general():
+    assert scholar.is_scholarly_query("Mihaly et al. 2021 clinical prevalence study")
+    assert scholar.is_scholarly_query("doi 10.1038/s41586-020-2649-2")
+    assert scholar.is_scholarly_query('academic article "valuable comments" acknowledgements')
+    assert not scholar.is_scholarly_query("best pizza in Chicago")
+    assert not scholar.is_scholarly_query("weather in Austin tomorrow")
+
+
+def test_keenable_cleans_markdown_link_noise():
+    noisy = "[Edit](https://imdb.com/edit?ref=1)\n![img](https://x.com/a.jpg)\n- [Ray James](https://imdb.com/name/nm0416853/?ref_=ttfc_fcr_2_1)\n\n\n\nWriter credit."
+    cleaned = keenable._clean_snippet(noisy)
+    assert "imdb.com" not in cleaned
+    assert "Ray James" in cleaned
+    assert "Writer credit." in cleaned
+    assert "\n\n\n" not in cleaned
+
+
+def test_keenable_keyless_and_burst_429_retry():
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((str(req.url), dict(req.headers)))
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                headers={"X-RateLimit-Remaining": "700", "Retry-After": "0.01"},
+                json={"error": "burst"},
+            )
+        return httpx.Response(
+            200,
+            headers={"X-RateLimit-Remaining": "699"},
+            json={
+                "results": [
+                    {
+                        "url": "https://example.org/paper",
+                        "title": "Target Paper",
+                        "snippet": "This is a detailed query-focused passage explaining the exact result " * 4,
+                        "description": "Generic meta description",
+                        "published_at": "2024-05-01T00:00:00Z",
+                    }
+                ]
+            },
+        )
+
+    async def run():
+        ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True))
+        await ks.client.aclose()
+        ks.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            rows, errs = await ks.search("target paper exact result", excerpts=True, excerpt_chars=800)
+            assert not errs
+            assert len(calls) == 2
+            assert calls[0][0].endswith("/v1/search/public")
+            assert len(rows) == 1
+            assert rows[0]["backend"] == "keenable"
+            assert rows[0]["excerpts"] and "detailed query-focused passage" in rows[0]["excerpts"][0]
+            assert ks.available
+        finally:
+            await ks.close()
+
+    asyncio.run(run())
+
+
+def test_keenable_hourly_exhaustion_enters_cooldown():
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "120"},
+            json={"error": "quota"},
+        )
+
+    async def run():
+        ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True))
+        await ks.client.aclose()
+        ks.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            rows, errs = await ks.search("test query")
+            assert rows == []
+            assert errs and "quota exhausted" in errs[0]
+            assert not ks.available
+        finally:
+            await ks.close()
+
+    asyncio.run(run())
+
+
+def test_fused_multi_query_deduplicates_and_corroborates(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", search_interval=0, wikipedia_fast_path=False))
+        try:
+            async def fake_uncached(q, news, max_results, time_range, region, lang, backend, **_kw):
+                if "alpha" in q:
+                    rows = [
+                        search.result("https://only-a.example/1", "Only A", "alpha info", "searxng", ["yandex"], None),
+                        search.result("https://both.example/win", "Both Win", "alpha beta match", "searxng", ["yandex"], None),
+                    ]
+                else:
+                    rows = [
+                        search.result("https://only-b.example/1", "Only B", "beta info", "searxng", ["yandex"], None),
+                        search.result("https://both.example/win", "Both Win", "alpha beta match", "searxng", ["yandex"], None),
+                    ]
+                return {"query": q, "outcome": "ok", "results": rows, "route": [{"backend": "searxng", "ms": 10, "results": 2}]}
+
+            monkeypatch.setattr(svc, "_search_uncached", fake_uncached)
+            res = await svc.search(["alpha query", "beta query"], objective="alpha beta match", max_results=5, fuse=True)
+            assert len(res["queries"]) == 1
+            q0 = res["queries"][0]
+            assert q0["outcome"] == "ok"
+            urls = [r["canonical_url"] for r in q0["results"]]
+            assert len(urls) == len(set(urls)) == 3
+            assert urls[0] == "https://both.example/win"
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_keenable_neural_order_preserved_with_inplace_wiki_upgrade(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", search_interval=0, keenable_api_key="test-key"))
+        try:
+            async def fake_keenable(q, **_kw):
+                r1 = search.result("https://first.example/exact", "Neural Rank 1", "exact answer here", "keenable", ["keenable"], None)
+                r1["excerpts"] = ["Neural Rank 1 excerpt text that answers the question."]
+                r1["excerpt_matched"] = True
+                r2 = search.result("https://en.wikipedia.org/wiki/Target_Entity", "Target Entity", "short", "keenable", ["keenable"], None)
+                r2["excerpts"] = ["Short keenable wiki snippet."]
+                r2["excerpt_matched"] = True
+                r3 = search.result("https://third.example/info", "Neural Rank 3", "third info", "keenable", ["keenable"], None)
+                r3["excerpts"] = ["Third neural excerpt text."]
+                r3["excerpt_matched"] = True
+                return [r1, r2, r3], []
+
+            async def fake_wiki(_fetcher, _q, _obj, _chars, **_kw):
+                w = search.result("https://en.wikipedia.org/wiki/Target_Entity", "Target Entity", "wiki", "wikipedia", ["wikipedia"], None)
+                w["excerpts"] = ["Rich MediaWiki infobox + table excerpt!"]
+                w["excerpt_matched"] = True
+                w["wiki_coverage"] = 0.8
+                w["wiki_pred_coverage"] = 0.8
+                w["wiki_pred_count"] = 2
+                w["wiki_generic"] = False
+                w["wiki_disambig"] = False
+                w["wiki_title"] = "Target Entity"
+                w["wiki_aliases"] = []
+                return [w]
+
+            monkeypatch.setattr(svc.keenable, "search", fake_keenable)
+            monkeypatch.setattr(wiki, "search_wikipedia", fake_wiki)
+            res = await svc.search(["long multi clue query about Target Entity facts"], excerpts=True, max_results=10)
+            rows = res["queries"][0]["results"]
+            # Neural Rank 1 must stay Rank 1; Rank 2 Wikipedia gets upgraded in-place with MediaWiki excerpt.
+            assert [r["canonical_url"] for r in rows[:3]] == [
+                "https://first.example/exact",
+                "https://en.wikipedia.org/wiki/Target_Entity",
+                "https://third.example/info",
+            ]
+            assert "Rich MediaWiki infobox" in rows[1]["excerpts"][0]
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_keenable_deduplicates_www_and_strips_wiki_chrome():
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://www.example.org/data/table",
+                        "title": "Table WWW",
+                        "snippet": "Jump to navigationJump to search Heading[edit] Actual table content " * 8,
+                    },
+                    {
+                        "url": "https://example.org/data/table/",
+                        "title": "Table Non-WWW",
+                        "snippet": "Duplicate table content " * 6,
+                    },
+                    {
+                        "url": "https://other.org/page",
+                        "title": "Other",
+                        "snippet": "Unique second page content " * 8,
+                    },
+                ]
+            },
+        )
+
+    async def run():
+        ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True))
+        await ks.client.aclose()
+        ks.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            rows, errs = await ks.search("table content", excerpts=True)
+            assert not errs
+            assert len(rows) == 2
+            assert "Jump to navigation" not in rows[0]["excerpts"][0]
+            assert "[edit]" not in rows[0]["excerpts"][0]
+        finally:
+            await ks.close()
+
+    asyncio.run(run())
+
+
+def test_keenable_pro_hedges_to_realtime_on_tail_spike(monkeypatch):
+    seen_modes: list[str] = []
+
+    async def fake_post(self, url, payload, headers, *, api_key, timeout):
+        mode = payload.get("mode")
+        seen_modes.append(mode)
+        if mode == "pro":
+            await asyncio.sleep(0.5)
+            return httpx.Response(200, json={"results": [{"url": "https://slow-pro.example/a", "title": "Pro", "snippet": "slow pro " * 30}]}), []
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json={"results": [{"url": "https://fast-rt.example/a", "title": "RT", "snippet": "fast realtime " * 30}]}), []
+
+    monkeypatch.setattr(keenable, "HEDGE_PRO_AFTER_S", 0.05)
+    monkeypatch.setattr(keenable.KeenableSearch, "_post_once", fake_post)
+
+    async def run():
+        ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key="k-test", keenable_mode="pro"))
+        try:
+            rows, errs = await ks.search("slow query tail spike test", excerpts=True)
+            assert not errs
+            assert seen_modes == ["pro", "realtime"]
+            assert rows and rows[0]["url"] == "https://fast-rt.example/a"
+        finally:
+            await ks.close()
+
+    asyncio.run(run())
+
+
+def test_direct_file_site_target_avoids_section_prefixes():
+    from retrieval.service import _is_direct_file_site_target
+
+    assert not _is_direct_file_site_target("scholar.google.com/citations", existing_count=10)
+    assert not _is_direct_file_site_target("gov.uk/aaib-reports", existing_count=10)
+    assert not _is_direct_file_site_target("example.org/wiki/", existing_count=0)
+    assert _is_direct_file_site_target("supremecourt.gov/orders/121514zor.pdf", existing_count=10)
+    assert _is_direct_file_site_target("timeshighereducation.com/json/data.json", existing_count=10)
+    assert _is_direct_file_site_target("gov.uk/aaib-reports", existing_count=1)
+
+
+def test_keenable_hybrid_quoted_semantic_blends_unique_tail_hits(monkeypatch):
+    seen: list[tuple[str, str]] = []
+
+    async def fake_post(self, url, payload, headers, *, api_key, timeout):
+        q = payload["query"]
+        m = payload["mode"]
+        seen.append((q, m))
+        if '"' in q:
+            items = [
+                {"url": f"https://quoted.example/{i}", "title": f"Q{i}", "snippet": f"Quoted literal result {i} " * 15}
+                for i in range(1, 11)
+            ]
+            return httpx.Response(200, json={"results": items}), []
+        items = [
+            {"url": "https://quoted.example/1", "title": "Q1 dup", "snippet": "Duplicate " * 20},
+            {"url": "https://semantic.example/gold1", "title": "Semantic 1", "snippet": "True semantic hit 1 " * 15},
+            {"url": "https://semantic.example/gold2", "title": "Semantic 2", "snippet": "True semantic hit 2 " * 15},
+            {"url": "https://semantic.example/gold3", "title": "Semantic 3", "snippet": "True semantic hit 3 " * 15},
+        ]
+        return httpx.Response(200, json={"results": items}), []
+
+    monkeypatch.setattr(keenable.KeenableSearch, "_post_once", fake_post)
+
+    async def run():
+        ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key="k-test", keenable_mode="pro"))
+        try:
+            rows, errs = await ks.search('Ireland water structure "stability" restaurant hotel', max_results=10, excerpts=True)
+            assert not errs
+            assert any('"' not in q and m == "realtime" for q, m in seen)
+            top10 = [r["url"] for r in rows[:10]]
+            # Ranks 1-7 preserve literal quoted results; ranks 8-10 blend 3 unique semantic hits.
+            assert top10[:7] == [f"https://quoted.example/{i}" for i in range(1, 8)]
+            assert top10[7:10] == [
+                "https://semantic.example/gold1",
+                "https://semantic.example/gold2",
+                "https://semantic.example/gold3",
+            ]
+            # When the quoted phrase IS matched, no extra semantic rescue call is made.
+            seen.clear()
+            rows2, errs2 = await ks.search('Ireland water "Quoted literal result" restaurant hotel', max_results=10, excerpts=True)
+            assert not errs2
+            assert len(seen) == 1
+            assert len(rows2) == 10
+        finally:
+            await ks.close()
+
+    asyncio.run(run())

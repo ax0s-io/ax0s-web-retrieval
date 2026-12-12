@@ -18,10 +18,62 @@ from .urls import URLRejected, host_of, normalize
 TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 # Upstream families: pairing engines from distinct families gives independent indices per query.
 ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
-# Relative per-engine spacing multipliers on Settings.search_interval (0 in tests stays 0).
-# Pace Yahoo (~2.0s, safely below its sustained HTTP 500 window), DuckDuckGo d.js (~1.2s),
-# and Brave (~4.0s) below their burst ceilings.
-ENGINE_PACE_SCALE = {"yahoo": 10.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 6.0}
+# Per-engine pacing (scaled proportionally by search_interval; 0 in tests stays 0)
+# and per-engine concurrency caps so parallel agent tool calls never queue behind one lock.
+ENGINE_PACE_SCALE = {"yahoo": 10.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 1.5}
+ENGINE_CONCURRENCY = {"yandex": 8, "duckduckgo web": 8, "yahoo": 1, "brave": 1, "duckduckgo": 1}
+QUOTED_PHRASE_RE = re.compile(r'"([^"]{2,80})"')
+SITE_EXTRACT_RE = re.compile(r"\bsite:([^\s]+)", re.I)
+SPAM_HOSTS = frozenset((
+    "wordplays.com", "crosswordtracker.com", "crosswordsolver.org", "danword.com",
+    "crossword-clue.com", "crosswordheaven.com", "grokipedia.com", "dreamstime.com",
+    "design-encyclopedia.com", "gemtracks.com", "casemine.com",
+))
+SPAM_PATH_RE = re.compile(
+    r"(?:/crossword-solver/|/photos-images/|/search(?:/|\?|$)|/listing/[^/]+/results\b|"
+    r"/discover/[^/]*%2b|[?&](?:q|s|tag|query|T)=)",
+    re.I,
+)
+JOB_QUERY_RE = re.compile(r"\b(?:job|jobs|career|hiring|salary|vacancy|recruiter|linkedin)\b", re.I)
+ECHO_ENC_RE = re.compile(r"(?:%22|%2b|\+[^/]+\+[^/]+\+)", re.I)
+
+
+def is_query_echo_spam(url: str, title: str, query: str) -> bool:
+    """Detect SEO query-echo and synthetic search-result pages that parrot search queries
+    in their URLs/titles without holding primary content."""
+    low = (url or "").lower()
+    if not low:
+        return False
+    host = host_of(low).removeprefix("www.")
+    if host in SPAM_HOSTS:
+        return True
+    if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
+        return True
+    if SPAM_PATH_RE.search(low):
+        # Allow legitimate site: queries targeting that host directly
+        if not (query and host in query.lower()):
+            return True
+    if ECHO_ENC_RE.search(low):
+        # Encoded quotes/pluses inside a URL path almost always indicate an echoed search page.
+        q_toks = set(content.tokens(query or ""))
+        u_toks = set(content.tokens(low))
+        if len(q_toks) >= 4 and len(q_toks & u_toks) >= 4:
+            return True
+    return False
+
+
+def sanitize_query_for_engine(query: str, engine: str) -> str:
+    """Adapt query syntax for engines that break on quotes or operators.
+
+    DuckDuckGo's d.js endpoint returns a parsing error / JS challenge when double quotes or
+    `site:` operators appear; stripping quotes and rewriting `site:host/path` to `host` keeps
+    DDG 100% live while exact-phrase and domain filtering run locally on the fused results.
+    """
+    if engine != "duckduckgo web":
+        return query
+    q = query.replace('"', " ")
+    q = SITE_EXTRACT_RE.sub(lambda m: m.group(1).split("/", 1)[0], q)
+    return " ".join(q.split())
 RECENCY_QUERY = re.compile(
     r"\b(?:current|currently|latest|most recent|today|right now|202[4-9]|this year|still|as of 202\d)\b",
     re.I,
@@ -180,6 +232,8 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
             alpha_q = [ch for ch in rank_text if ch.isalpha()]
             q_is_latin = bool(alpha_q) and sum(1 for ch in alpha_q if ord(ch) < 0x0250) / len(alpha_q) >= 0.85
             want_recent = bool(RECENCY_QUERY.search(rank_text))
+            quoted_phrases = [p.lower().strip() for p in QUOTED_PHRASE_RE.findall(query or rank_text) if len(p.strip()) >= 3]
+            site_hosts = [m.group(1).lower().split("/", 1)[0].removeprefix("www.") for m in SITE_EXTRACT_RE.finditer(query or "")]
             for canon, row in merged.items():
                 title_raw = row.get("title") or ""
                 title_l = title_raw.lower()
@@ -193,6 +247,18 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
                 # Bounded lexical boost (~1 rank-slot equivalent max) keeps RRF consensus primary
                 # while lifting pages that actually match the query terms over mismatched rank-1 hits.
                 scores[canon] += 0.012 * cov + 0.006 * tcov + 0.006 * bg_hit
+                if quoted_phrases:
+                    q_hits = sum(1 for ph in quoted_phrases if ph in hay) / len(quoted_phrases)
+                    scores[canon] += 0.014 * q_hits
+                if site_hosts:
+                    rhost = (row.get("source") or "").lower().removeprefix("www.")
+                    if any(rhost == sh or rhost.endswith("." + sh) for sh in site_hosts):
+                        scores[canon] += 0.020
+                # Strongly demote SEO query-echo spam and zero-overlap off-topic engine noise.
+                if is_query_echo_spam(canon, title_raw, query or rank_text):
+                    scores[canon] -= 0.15
+                elif cov == 0.0 and len(q_toks) >= 3 and not site_hosts:
+                    scores[canon] -= 0.025
                 # Lightweight script/language alignment: demote non-Latin pages for Latin queries
                 # (e.g. Cyrillic pages occasionally mixed in by Yandex on English queries).
                 if q_is_latin and title_raw:
@@ -228,7 +294,10 @@ class SearXNG:
         self.next_request = 0.0
         self.quality_lock = asyncio.Lock()
         self.engines = list(dict.fromkeys(e.strip() for e in s.searxng_text_engines.split(",") if e.strip()))
-        self.engine_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.engines}
+        self.engine_sems: dict[str, asyncio.Semaphore] = {
+            e: asyncio.Semaphore(ENGINE_CONCURRENCY.get(e, 1)) for e in self.engines
+        }
+        self.engine_pace_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.engines}
         self.engine_next: dict[str, float] = {}
         self.soft_errors: dict[str, int] = {}
         self.verdicts: dict[str, dict] = {}  # engine -> its latest canary or live verdict
@@ -366,10 +435,10 @@ class SearXNG:
         return chosen
 
     async def _run_engines(self, query: str, chosen: list[str], *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
-        """Serialize on each chosen engine's lock, pace per engine, query SearXNG, and update verdicts."""
+        """Acquire per-engine concurrency slot, apply brief start pacing, query SearXNG, and update verdicts."""
         async with AsyncExitStack() as stack:
             for e in sorted(chosen):
-                await stack.enter_async_context(self.engine_locks.setdefault(e, asyncio.Lock()))
+                await stack.enter_async_context(self.engine_sems.setdefault(e, asyncio.Semaphore(ENGINE_CONCURRENCY.get(e, 1))))
             active = [e for e in chosen if self.verdicts.get(e, {}).get("ok")]
             benched_now = [
                 f"{e}: quarantined: {'; '.join(self.verdicts[e].get('errors', []))}"
@@ -379,14 +448,15 @@ class SearXNG:
                 return [], benched_now
             if self.s.search_interval > 0:
                 loop = asyncio.get_running_loop()
-                wait = max((self.engine_next.get(e, 0.0) - loop.time() for e in active), default=0.0)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                now = loop.time()
-                for e in active:
-                    self.engine_next[e] = now + self.s.search_interval * ENGINE_PACE_SCALE.get(e, 1.0)
+                for e in sorted(active):
+                    async with self.engine_pace_locks.setdefault(e, asyncio.Lock()):
+                        wait = self.engine_next.get(e, 0.0) - loop.time()
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        self.engine_next[e] = loop.time() + self.s.search_interval * ENGINE_PACE_SCALE.get(e, 1.0)
+            eff_query = sanitize_query_for_engine(query, active[0]) if len(active) == 1 else query
             rows, unresponsive = await self._search(
-                query, news=False, time_range=time_range, language=language, page=page, engines=active, paced=False,
+                eff_query, news=False, time_range=time_range, language=language, page=page, engines=active, paced=False,
             )
             # Refusals (CAPTCHA, 429, access denied) bench an engine immediately so queued work
             # skips it. One-off soft errors (parsing error, timeout) require two consecutive hits.
@@ -448,15 +518,33 @@ class SearXNG:
         tried = set(chosen)
         sub_queries = distill_queries(query)
 
-        # When streaming (`on_batch` provided), fire each chosen engine independently so the
-        # fastest engine immediately starts excerpt fetching instead of waiting on the slowest.
-        if on_batch is not None and len(chosen) > 1:
+        # Always run `duckduckgo web` independently when quotes are present so it receives its
+        # quote-sanitized query without degrading exact-phrase support on companion engines.
+        split_ddg = (
+            len(chosen) > 1
+            and "duckduckgo web" in chosen
+            and ('"' in query or SITE_OP.search(query))
+        )
+        if (on_batch is not None or split_ddg) and len(chosen) > 1:
             tasks = [
                 asyncio.create_task(self._run_engines(query, [e], time_range=time_range, language=language, page=page))
                 for e in chosen
             ]
         else:
             tasks = [asyncio.create_task(self._run_engines(query, chosen, time_range=time_range, language=language, page=page))]
+        # On `site:` queries where only 1 non-DDG engine was picked (e.g. yandex), fire a companion
+        # sanitized domain query on `duckduckgo web` when healthy so English/US recall stays high.
+        if (
+            SITE_OP.search(query)
+            and len(chosen) == 1
+            and "duckduckgo web" in healthy
+            and "duckduckgo web" not in chosen
+            and len([e for e in healthy if e not in SITE_UNSUPPORTED]) == 1
+        ):
+            ddg_q = sanitize_query_for_engine(query, "duckduckgo web")
+            if ddg_q and ddg_q != query:
+                tried.add("duckduckgo web")
+                tasks.append(asyncio.create_task(self._run_engines(ddg_q, ["duckduckgo web"], time_range=time_range, language=language, page=page)))
         used_for_subs = set(chosen)
         now_t = asyncio.get_running_loop().time()
         for sq in sub_queries:
@@ -478,13 +566,11 @@ class SearXNG:
             loop = asyncio.get_running_loop()
             try:
                 while pending:
-                    # Let all chosen companion engines and distilled sub-queries finish so Engine 2
-                    # (e.g. Yahoo/Brave/DDG) isn't cancelled prematurely (which both drops US/English
-                    # recall and releases engine_locks while SearXNG is still hitting upstream).
-                    # Only cut off truly hung stragglers (>2.2s after the first engine responds).
+                    # Cut off hung stragglers (>0.60s after the first engine returns >=6 rows) so
+                    # slow engines never stall interactive agent searches.
                     wait_to = None
-                    if first_hit_at is not None and len(rows) >= 8:
-                        rem = first_hit_at + 2.2 - loop.time()
+                    if first_hit_at is not None and len(rows) >= 6:
+                        rem = first_hit_at + 0.60 - loop.time()
                         if rem <= 0:
                             break
                         wait_to = rem
@@ -493,12 +579,13 @@ class SearXNG:
                         break
                     for t in done:
                         rlist, ulist = t.result()
-                        rows.extend(rlist)
+                        clean_batch = [r for r in rlist if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+                        rows.extend(clean_batch or rlist)
                         live_err.extend(ulist)
-                        if rlist:
+                        if clean_batch:
                             if first_hit_at is None:
                                 first_hit_at = loop.time()
-                            on_batch(rlist)
+                            on_batch(clean_batch)
             finally:
                 for t in pending:
                     t.cancel()
@@ -508,6 +595,46 @@ class SearXNG:
             runs = await asyncio.gather(*tasks)
             rows = [r for rlist, _ in runs for r in rlist]
             live_err = [u for _, ulist in runs for u in ulist]
+
+        # Quoted-query zero-result recovery: if strict quotes caused an engine (e.g. yandex) to
+        # return 0 rows, or SEO spam stripped DDG down to <5 clean rows, run one fast backup wave.
+        clean_rows = [r for r in rows if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+        ddg_clean = [r for r in clean_rows if "duckduckgo web" in (r.get("engines") or [])]
+        ddg_raw = [r for r in rows if "duckduckgo web" in (r.get("engines") or [])]
+        yandex_clean = [r for r in clean_rows if "yandex" in (r.get("engines") or [])]
+        recovery_tasks: list[asyncio.Task] = []
+        if '"' in query and "yandex" in chosen and len(yandex_clean) < 3 and self.verdicts.get("yandex", {}).get("ok"):
+            relaxed_q = " ".join(query.replace('"', " ").split())
+            if relaxed_q and relaxed_q != query:
+                recovery_tasks.append(asyncio.create_task(
+                    self._run_engines(relaxed_q, ["yandex"], time_range=time_range, language=language, page=page)
+                ))
+        if (
+            "duckduckgo web" in chosen
+            and len(ddg_raw) >= 6
+            and len(ddg_clean) <= 5
+            and page == 1
+            and self.verdicts.get("duckduckgo web", {}).get("ok")
+        ):
+            # Page 2 on DDG reuses SearXNG's cached next-page URL (~300ms) to pull real hits buried under spam.
+            recovery_tasks.append(asyncio.create_task(
+                self._run_engines(query, ["duckduckgo web"], time_range=time_range, language=language, page=2)
+            ))
+        if recovery_tasks:
+            try:
+                rec_runs = await asyncio.wait_for(asyncio.gather(*recovery_tasks, return_exceptions=True), timeout=0.75)
+                for rr in rec_runs:
+                    if isinstance(rr, tuple):
+                        rlist, ulist = rr
+                        rclean = [r for r in rlist if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+                        rows.extend(rclean)
+                        live_err.extend(ulist)
+                        if on_batch is not None and rclean:
+                            on_batch(rclean)
+            except asyncio.TimeoutError:
+                for rt in recovery_tasks:
+                    rt.cancel()
+                await asyncio.gather(*recovery_tasks, return_exceptions=True)
 
         # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
         # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another

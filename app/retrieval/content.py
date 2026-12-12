@@ -1296,6 +1296,7 @@ def focus_with_coverage(
         return text[:budget], False, 0.0
     q_stems = {_stem(w) for w in q if len(w) >= 6}
     q_bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
+    q_phrases = [m.group(1).lower().strip() for m in re.finditer(r'"([^"]{3,80})"', objective) if m.group(1).strip()]
     q_salient = {m.group(0).lower() for m in PROPER_OR_NUM.finditer(objective)} & q
     salient_eval = q_salient | {w for w in q if len(w) >= 6}
     if not salient_eval:
@@ -1337,9 +1338,12 @@ def focus_with_coverage(
                     if tf:
                         idf = math.log(1 + (n - df_s[st] + 0.5) / (df_s[st] + 0.5))
                         s += 0.45 * idf * tf * (k1 + 1) / (tf + norm)
-        if s > 0 and q_bigrams:
+        if s > 0 and (q_bigrams or q_phrases):
             low = parts[i].lower()
-            s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
+            if q_bigrams:
+                s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
+            if q_phrases:
+                s += 4.5 * sum(1 for ph in q_phrases if ph in low)
         scores.append((s, i))
 
     ranked = [i for s, i in sorted(scores, reverse=True) if s > 0]
@@ -1409,10 +1413,19 @@ def focus_with_coverage(
         try_add(i)
     # If budget still has room after top matches, pull immediate neighbors of the best hit
     # (often the heading/lead sentence right before or the answer sentence right after).
-    if ranked and used < int(budget * 0.88):
+    if ranked and used < int(budget * 0.92):
         best = ranked[0]
-        try_add(best + 1)
-        try_add(best - 1)
+        # Preserve contiguous Markdown tables and bulleted/numbered lists so multi-item answers
+        # (e.g. cabinet lists, spec tables, species lists) are not cut in half.
+        best_txt = parts[best].lstrip()
+        is_structured = best_txt.startswith(("|", "- ", "* ", "1. "))
+        if is_structured:
+            try_add(best + 1)
+            try_add(best + 2)
+            try_add(best - 1)
+        else:
+            try_add(best + 1)
+            try_add(best - 1)
 
     ordered = sorted(keep)
     # If chunk 0 ended up selected anyway, drop redundant lead_prefix.

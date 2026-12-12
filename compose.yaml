@@ -57,6 +57,9 @@ services:
       SEARXNG_URL: http://searxng:8080
       CRAWL4AI_URL: ${CRAWL4AI_URL:-}
       CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:-}
+      KEENABLE_ENABLED: ${KEENABLE_ENABLED:-true}
+      KEENABLE_API_KEY: ${KEENABLE_API_KEY:-}
+      KEENABLE_MODE: ${KEENABLE_MODE:-pro}
       EGRESS_PROXY: http://smokescreen:4750
       DATA_DIR: /data
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,web-retrieval}
