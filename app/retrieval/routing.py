@@ -294,7 +294,7 @@ def needs_pro_escalation(query: str, rows: list[dict], *, visible_results: int =
     echo = query.strip().casefold()
     for row in rows:
         title = row.get("title") or ""
-        url = row.get("canonical_url") or row.get("url") or ""
+        url = row.get("url") or row.get("canonical_url") or ""
         if search.is_query_echo_spam(url, title, query):
             continue
         # Check breadth even for a one-result request, but never credit hidden hits for coverage.

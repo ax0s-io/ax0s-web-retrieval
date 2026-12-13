@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 import re
+from urllib.parse import unquote_plus, urlsplit
 
 import httpx
 from ddgs import DDGS
@@ -23,7 +24,7 @@ ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
 ENGINE_PACE_SCALE = {"yahoo": 10.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 1.5}
 ENGINE_CONCURRENCY = {"yandex": 8, "duckduckgo web": 8, "yahoo": 1, "brave": 1, "duckduckgo": 1}
 QUOTED_PHRASE_RE = re.compile(r'"([^"]{2,80})"')
-SITE_EXTRACT_RE = re.compile(r"\bsite:([^\s]+)", re.I)
+SITE_EXTRACT_RE = re.compile(r"(?<![-\w])site:([^\s]+)", re.I)
 SPAM_HOSTS = frozenset((
     "wordplays.com", "crosswordtracker.com", "crosswordsolver.org", "danword.com",
     "crossword-clue.com", "crosswordheaven.com", "grokipedia.com", "dreamstime.com",
@@ -36,6 +37,7 @@ SPAM_PATH_RE = re.compile(
 )
 JOB_QUERY_RE = re.compile(r"\b(?:job|jobs|career|hiring|salary|vacancy|recruiter|linkedin)\b", re.I)
 ECHO_ENC_RE = re.compile(r"(?:%22|%2b|\+[^/]+\+[^/]+\+)", re.I)
+ECHO_QUERY_SPACE_RE = re.compile(r"%20[^&]*%20[^&]*%20", re.I)
 
 
 def is_query_echo_spam(url: str, title: str, query: str) -> bool:
@@ -49,14 +51,25 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
         return True
     if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
         return True
+    site_hosts = [
+        h for m in SITE_EXTRACT_RE.finditer(query or "")
+        if (h := m.group(1).split("/", 1)[0].strip(")\"'.,;").lower().removeprefix("www."))
+    ]
+    site_ok = any(host == sh or host.endswith("." + sh) for sh in site_hosts)
     if SPAM_PATH_RE.search(low):
         # Allow legitimate site: queries targeting that host directly
-        if not (query and host in query.lower()):
+        if not (query and ((host and host in query.lower()) or site_ok)):
             return True
-    if ECHO_ENC_RE.search(low):
+    try:
+        qs = urlsplit(low).query
+    except ValueError:
+        qs = ""
+    if (ECHO_ENC_RE.search(low) or ECHO_QUERY_SPACE_RE.search(qs)) and not site_ok:
         # Encoded quotes/pluses inside a URL path almost always indicate an echoed search page.
-        q_toks = set(content.tokens(query or ""))
-        u_toks = set(content.tokens(low))
+        q_wo_site = SITE_EXTRACT_RE.sub(" ", query or "")
+        site_toks = {t for sh in site_hosts for t in content.tokens(sh)}
+        q_toks = set(content.tokens(q_wo_site)) - site_toks
+        u_toks = set(content.tokens(unquote_plus(low)))
         if len(q_toks) >= 4 and len(q_toks & u_toks) >= 4:
             return True
     return False
@@ -255,7 +268,7 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
                     if any(rhost == sh or rhost.endswith("." + sh) for sh in site_hosts):
                         scores[canon] += 0.020
                 # Strongly demote SEO query-echo spam and zero-overlap off-topic engine noise.
-                if is_query_echo_spam(canon, title_raw, query or rank_text):
+                if is_query_echo_spam(row.get("url") or canon, title_raw, query or rank_text):
                     scores[canon] -= 0.15
                 elif cov == 0.0 and len(q_toks) >= 3 and not site_hosts:
                     scores[canon] -= 0.025
@@ -579,7 +592,7 @@ class SearXNG:
                         break
                     for t in done:
                         rlist, ulist = t.result()
-                        clean_batch = [r for r in rlist if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+                        clean_batch = [r for r in rlist if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
                         rows.extend(clean_batch or rlist)
                         live_err.extend(ulist)
                         if clean_batch:
@@ -598,7 +611,7 @@ class SearXNG:
 
         # Quoted-query zero-result recovery: if strict quotes caused an engine (e.g. yandex) to
         # return 0 rows, or SEO spam stripped DDG down to <5 clean rows, run one fast backup wave.
-        clean_rows = [r for r in rows if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+        clean_rows = [r for r in rows if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
         ddg_clean = [r for r in clean_rows if "duckduckgo web" in (r.get("engines") or [])]
         ddg_raw = [r for r in rows if "duckduckgo web" in (r.get("engines") or [])]
         yandex_clean = [r for r in clean_rows if "yandex" in (r.get("engines") or [])]
@@ -626,7 +639,7 @@ class SearXNG:
                 for rr in rec_runs:
                     if isinstance(rr, tuple):
                         rlist, ulist = rr
-                        rclean = [r for r in rlist if not is_query_echo_spam(r.get("canonical_url") or r.get("url") or "", r.get("title") or "", query)]
+                        rclean = [r for r in rlist if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
                         rows.extend(rclean)
                         live_err.extend(ulist)
                         if on_batch is not None and rclean:

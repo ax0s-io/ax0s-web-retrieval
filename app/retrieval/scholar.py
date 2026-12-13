@@ -1,4 +1,4 @@
-"""Zero-key scholarly fast-path (OpenAlex + CrossRef) for academic/scientific queries.
+"""Zero-key scholarly fast-path (OpenAlex, CrossRef and PMC) for academic/scientific queries.
 
 Runs in parallel with SearXNG only when a query carries clear scholarly signals, returning
 structured titles, authors, publication years, decoded abstracts, and DOI/open-access URLs
@@ -17,6 +17,7 @@ from .urls import URLRejected, host_of, normalize
 
 SCHOLAR_CUE_RE = re.compile(
     r"\b(?:et\s+al\.?|doi\b|arxiv|pubmed|pmc\d+|journal\s+of|proceedings|volume\s+\d+|"
+    r"dissertations?|thesis|theses|eprints?|"
     r"epidemiolog\w*|biochem\w*|clinical\s+(?:study|trial|review)|prevalence|incidence|"
     r"acknowledg\w*|valuable\s+comments|google\s+scholar|most\s+cited|"
     r"academic\s+(?:article|paper)|research\s+(?:paper|article)|peer[- ]reviewed|"
@@ -231,18 +232,11 @@ async def search_scholarly(fetcher: Fetcher, query: str, objective: str, *, time
     clean_q = _clean_query(query)
     if len(clean_q) < 6:
         return []
-    res = await asyncio.gather(
-        _query_openalex(fetcher, clean_q, timeout),
-        _query_crossref(fetcher, clean_q, timeout),
-        _query_pmc(fetcher, clean_q, timeout),
-        return_exceptions=True,
-    )
     q_toks = set(content.tokens(objective or clean_q))
     seen: set[str] = set()
     kept: list[tuple[float, dict]] = []
-    for batch in res:
-        if not isinstance(batch, list):
-            continue
+
+    def collect(batch: list[dict]) -> None:
         for row in batch:
             snippet = (row.get("snippet") or "").strip()
             if not snippet and not any(p.strip() for p in row.get("excerpts") or []):
@@ -250,11 +244,38 @@ async def search_scholarly(fetcher: Fetcher, query: str, objective: str, *, time
             c = row["canonical_url"]
             if c in seen:
                 continue
-            seen.add(c)
             hay = f"{row.get('title', '')} {snippet}".lower()
             cov = (len(q_toks & set(content.tokens(hay))) / len(q_toks)) if q_toks else 0.0
             if cov >= 0.30:
+                seen.add(c)
                 row["_cov"] = round(cov, 4)
                 kept.append((cov, row))
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    tasks = [
+        asyncio.create_task(provider(fetcher, clean_q, timeout))
+        for provider in (_query_openalex, _query_crossref, _query_pmc)
+    ]
+    pending = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for task in tasks:
+                if task in done and not task.cancelled() and task.exception() is None:
+                    collect(task.result())
+            if kept and len(pending) == 1:
+                # The web search may only wait another 50 ms for this lane. Once two
+                # providers have replied, give the last one a short grace period.
+                deadline = min(deadline, loop.time() + 0.04)
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
     kept.sort(key=lambda x: -x[0])
     return [r for _, r in kept[:3]]

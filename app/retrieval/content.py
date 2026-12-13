@@ -4,6 +4,7 @@ the passages relevant to an objective. Functions are synchronous; callers offloa
 CPU work to a worker thread, while looks_blocked uses cheap text scans inline."""
 
 import copy
+import csv
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -70,10 +71,26 @@ CHALLENGE_HIDDEN = frozenset(("script", "style", "template", "noscript"))
 CHALLENGE_SCAN_BYTES = 1 << 20
 
 
+def _delimited_rows(lines: list[str]) -> bool:
+    """Compare field counts, including quoted commas, on a small sample of rows."""
+    if len(lines) < 2:
+        return False
+    for delim in ("\t", ","):
+        if delim not in lines[0]:
+            continue
+        try:
+            widths = [len(row) for row in csv.reader(lines, delimiter=delim, strict=True)]
+        except csv.Error:
+            continue
+        if len(widths) == len(lines) and widths[0] > 1 and len(set(widths)) == 1:
+            return True
+    return False
+
+
 def kind_of(content_type: str, body: bytes, url: str) -> str:
     """What the bytes are. Magic bytes beat the label: a PDF served as octet-stream is a PDF, and
     an error page or JSON served as application/pdf is not."""
-    ct = content_type or ""
+    ct = (content_type or "").partition(";")[0].strip().lower()
     head = body[:1024].lstrip().lower()
     if body[:5] == b"%PDF-":
         return "pdf"
@@ -83,6 +100,18 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
         return "markdown"
     if ct in JSON_TYPES or ct.endswith("+json"):
         return "json"
+    if ct == "application/csv":
+        return "binary" if b"\0" in body[:8192] else "text"
+    if ct == "application/vnd.ms-excel":
+        # Excel labels both text exports and binary workbooks with the same MIME type.
+        sample = body[:8192]
+        if b"\0" in sample or not (b"," in sample or b"\t" in sample):
+            return "binary"
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return "binary"
+        return "text" if _delimited_rows(text[:8192].splitlines()[:2]) else "binary"
     if ct.startswith("text/") or ct.endswith("+xml") or ct == "application/xml":
         return "text"
     if ct == "application/pdf":
@@ -840,7 +869,12 @@ def text_len(md: str) -> int:
     return len(re.sub(r"[|\-\s]+", " ", LINK_TARGET.sub("]", md)))
 
 
-MOUNT = re.compile(rb"""<(div|main|section)\b[^>]{0,1024}\bid\s*=\s*["']?(root|app|__next|__nuxt|svelte|main-app)\b[^>]{0,1024}>\s*</\1>|<app-root""", re.I)
+# Stop at the next tag opener even if '>' is missing. Check attributes independently
+# so repeated attributes never multiply the cost of scanning the rest of the tag.
+MOUNT = re.compile(
+    rb"""<(div|main|section)\b(?=[^<>]{0,1024}\bid\s*+=\s*+["']?(root|app|__next|__nuxt|svelte|main-app)\b)"""
+    rb"""[^<>]{0,2048}+>\s*+</\1>|<app-root\b""", re.I,
+)
 PASS_INPUT = re.compile(rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b""", re.I)
 ACCESS_WALL = re.compile(
     rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b|"isAccessibleForFree"\s*:\s*"?false\b"""
@@ -849,12 +883,14 @@ ACCESS_WALL = re.compile(
     re.I,
 )
 EMBEDDED_WALL = re.compile(
-    ACCESS_WALL.pattern
-    + rb"""|["']?isAccessibleForFree["']?\s*:\s*["']?false\b"""
-    + rb"""|["']?(?:isPremium|paywall|requiresSubscription)["']?\s*:\s*true\b"""
-    + rb"""|["']?contentTier["']?\s*:\s*["']locked["']"""
-    + rb"""|<meta\b[^>]{0,1024}\b(?:itemprop\s*=\s*["']?isAccessibleForFree["']?[^>]{0,1024}\bcontent\s*=\s*["']?false\b|content\s*=\s*["']?false\b[^>]{0,1024}\bitemprop\s*=\s*["']?isAccessibleForFree["']?)"""
-    + rb"""|\b(?:subscribers?|members?)[ -]only\b""",
+    # Only try the alternatives at a tag opener or the start of a word/key.
+    rb"(?=<|\b\w)(?:" + ACCESS_WALL.pattern
+    + rb"""|isAccessibleForFree["']?\s*:\s*["']?false\b"""
+    + rb"""|(?:isPremium|paywall|requiresSubscription)["']?\s*:\s*true\b"""
+    + rb"""|contentTier["']?\s*:\s*["']locked["']"""
+    + rb"""|<meta\b(?=[^<>]{0,2048}\bitemprop\s*+=\s*+["']?isAccessibleForFree\b)"""
+    + rb"""[^<>]{0,2048}\bcontent\s*+=\s*+["']?false\b"""
+    + rb"""|(?:subscribers?|members?)[ -]only\b)""",
     re.I,
 )
 ACCESS_WALL_NO_PASS = re.compile(
@@ -1498,6 +1534,8 @@ WORD = re.compile(r"\w+", re.U)
 PROPER_OR_NUM = re.compile(r"\b(?:[A-Z][a-z]{2,}|[A-Z]{2,}|\d{2,})\b")
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
 NUMBERED_ITEM = re.compile(r"^\s*\d+[.)]\s+")
+DATED_ROW = re.compile(r'^\s*"?\d{4}-\d{2}-\d{2}(?:\b|T)')
+NUMERIC_ID = re.compile(r"\b(?:\d+(?:[-./]\d+)+|\d{5,})\b")
 
 
 def tokens(text: str) -> list[str]:
@@ -1505,7 +1543,7 @@ def tokens(text: str) -> list[str]:
 
 
 def _stem(w: str) -> str:
-    return w[:5] if len(w) >= 6 else w
+    return w[:5] if len(w) >= 6 and w.isalpha() else w
 
 
 def _table_header_end(lines: list[str]) -> int:
@@ -1522,20 +1560,32 @@ def _table_header_end(lines: list[str]) -> int:
     return 0
 
 
+def _series_header_end(lines: list[str]) -> int | None:
+    """Recognize a plain data block. Zero means dated rows without a header."""
+    if len(lines) >= 3 and all(DATED_ROW.match(row) for row in lines[:3]):
+        return 0
+    if len(lines) < 4 or not any(c.isalpha() for c in lines[0]):
+        return None
+    if all(DATED_ROW.match(row) for row in lines[1:4]):
+        return 1
+    return 1 if _delimited_rows(lines[:4]) else None
+
+
 def _split_long(para: str, target: int) -> list[str]:
-    """Break oversized paragraphs or Markdown tables into target-sized pieces without mid-line cuts,
-    repeating Markdown table headers on every split table chunk so column meanings are never lost."""
+    """Split at row or sentence boundaries and repeat column names on every table chunk."""
     if len(para) <= int(target * 1.4):
         return [para]
     lines = para.splitlines()
-    header_end = _table_header_end(lines)
+    series = _series_header_end(lines)
+    header_end = _table_header_end(lines) if series is None else series
     table_header = "\n".join(lines[:header_end])
     units = lines[header_end:] if len(lines) > 1 else SENT_SPLIT.split(para)
     out, cur = [], ""
     hdr_prefix = f"{table_header}\n" if table_header else ""
     eff_target = max(250, target - len(hdr_prefix))
     for u in units:
-        u = u.strip()
+        if series is None:  # Leading and trailing tabs can represent empty cells.
+            u = u.strip()
         if not u:
             continue
         sep = "\n" if len(lines) > 1 else " "
@@ -1550,7 +1600,8 @@ def _split_long(para: str, target: int) -> list[str]:
 
 
 def _is_table(block: str) -> bool:
-    return block.startswith("|") or ("|" in block and bool(_table_header_end(block.split("\n", 4))))
+    lines = block.split("\n", 4)
+    return block.startswith("|") or bool(_table_header_end(lines)) or _series_header_end(lines) is not None
 
 
 def chunks(text: str, target: int = 700) -> list[str]:
@@ -1558,7 +1609,7 @@ def chunks(text: str, target: int = 700) -> list[str]:
     oversized tables or walls of text split cleanly on line or sentence boundaries."""
     out, cur = [], ""
     for raw_para in re.split(r"\n\s*\n", text):
-        raw_para = raw_para.strip()
+        raw_para = raw_para.strip(" \r\n") if "\t" in raw_para else raw_para.strip()
         if not raw_para:
             continue
         for para in _split_long(raw_para, target):
@@ -1573,7 +1624,21 @@ def chunks(text: str, target: int = 700) -> list[str]:
     return out
 
 
-def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[str]) -> str:
+def _series_context(parts: list[str], best: int, header_end: int, budget: int) -> str:
+    """Rejoin enough rows on both sides to center a window even at a chunk boundary."""
+    prefix = parts[0].partition("\n")[0] + "\n" if header_end else ""
+
+    def edge(step: int) -> int:
+        i, available = best, 0
+        while available < budget and 0 <= i + step < len(parts):
+            i += step
+            available += len(parts[i]) - len(prefix)
+        return i
+
+    return prefix + "\n".join(p.removeprefix(prefix) for p in parts[edge(-1):edge(1) + 1])
+
+
+def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[re.Pattern]) -> str:
     """Keep the best row or sentence whole, then add headers and adjacent context if they fit."""
     lines = piece.splitlines()
     heading = ""
@@ -1581,21 +1646,28 @@ def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[
         heading = lines.pop(0) + "\n"
         if not lines[0]:
             lines.pop(0)
-    end = _table_header_end(lines)
+    series = _series_header_end(lines)
+    end = _table_header_end(lines) if series is None else series
     header = "\n".join(lines[:end]) + "\n" if end else ""
     # A numbered entry's position is part of the evidence, not a standalone sentence.
-    units = lines[end:] if end else [
+    units = lines[end:] if end or series is not None else [
         s for line in lines for s in ([line] if NUMBERED_ITEM.match(line) else SENT_SPLIT.split(line))
     ]
     best, value = max(((i, score(unit)) for i, unit in enumerate(units)), key=lambda pair: pair[1], default=(0, 0))
-    if not value:  # only the heading matched
+    if not value and series is None:  # only the heading matched
         return piece[:limit]
     hit = units[best]
     if len(hit) > limit:
         # One very wide cell or run-on sentence: anchor on the actual match.
         low = hit.lower()
-        pos = next((low.index(p) for p in phrases if p in low), None)
-        if pos is None:
+        spans = [m.span() for p in phrases if (m := p.search(low))]
+        if spans:
+            left, right = spans[0]
+            for a, z in spans[1:]:
+                if max(z, right) - min(a, left) <= limit:
+                    left, right = min(a, left), max(z, right)
+            pos = (left + right) // 2
+        else:
             stems = {_stem(w) for w in query if len(w) >= 6}
             pos = next((m.start() for m in WORD.finditer(low) if m[0] in query or _stem(m[0]) in stems), 0)
         start = min(len(hit) - limit, max(0, pos - limit // 2))
@@ -1621,7 +1693,15 @@ def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[
             right += 1
             remaining -= len(units[right]) + 1
     joiner = "\n" if len(lines) > 1 else " "
-    return heading + header + joiner.join(units[left:right + 1]).strip()
+    window = joiner.join(units[left:right + 1])
+    return heading + header + (window if series is not None else window.strip())
+
+
+def _salient_coverage(out: str, salient: set[str]) -> float:
+    out_toks = set(tokens(out))
+    out_stems = {_stem(w) for w in out_toks if len(w) >= 6}
+    hits = sum(1 for t in salient if t in out_toks or (len(t) >= 6 and _stem(t) in out_stems))
+    return hits / len(salient)
 
 
 def focus_with_coverage(
@@ -1645,7 +1725,10 @@ def focus_with_coverage(
         return text[:budget], False, 0.0
     q_stems = {_stem(w) for w in q if len(w) >= 6}
     q_bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
-    q_phrases = [m.group(1).lower().strip() for m in re.finditer(r'"([^"]{3,80})"', objective) if m.group(1).strip()]
+    # A date or identifier must match intact, not just its components in different rows.
+    literals = [p.lower().strip() for p in re.findall(r'"([^"]{3,80})"', objective) if p.strip()]
+    literals.extend(NUMERIC_ID.findall(objective))
+    q_phrases = [re.compile(rf"(?<!\w){re.escape(p)}(?!\w)") for p in dict.fromkeys(literals)]
     q_salient = {m.group(0).lower() for m in PROPER_OR_NUM.finditer(objective)} & q
     salient_eval = q_salient | {w for w in q if len(w) >= 6}
     if not salient_eval:
@@ -1691,7 +1774,11 @@ def focus_with_coverage(
             if q_bigrams:
                 s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
             if q_phrases:
-                s += 4.5 * sum(1 for ph in q_phrases if ph in low)
+                exact = [ph for ph in q_phrases if ph.search(low)]
+                s += 4.5 * len(exact)
+                # A name and ID on different rows are not the same record.
+                if len(exact) > 1 and any(all(ph.search(row) for ph in exact) for row in low.splitlines()):
+                    s += 4.5
         return s
 
     def score_unit(unit: str) -> float:
@@ -1702,6 +1789,13 @@ def focus_with_coverage(
     ranked = [i for s, i in sorted(scores, reverse=True) if s > 0]
     if not ranked:
         return text[:budget], False, 0.0
+    series = _series_header_end(text.split("\n", 4))
+    if series is not None and not re.search(r"\n\s*\n", text):
+        # A single export needs one continuous run of observations, not scattered excerpts.
+        out = _series_context(parts, ranked[0], series, budget)
+        if len(out) > budget:
+            out = _focus_window(out, budget, score_unit, q, q_phrases)
+        return out, True, _salient_coverage(out, salient_eval)
     sep = "\n\n…\n\n"
     keep: list[int] = []
     keep_set: set[int] = set()
@@ -1804,15 +1898,7 @@ def focus_with_coverage(
         prev_idx = idx
     out = lead_prefix + sep.join(rendered)
 
-    # Salient-token coverage of the returned excerpt (used to judge answer completeness).
-    out_toks = set(tokens(out))
-    out_stems = {_stem(w) for w in out_toks if len(w) >= 6}
-    hits = sum(
-        1 for t in salient_eval
-        if t in out_toks or (len(t) >= 6 and _stem(t) in out_stems)
-    )
-    cov = hits / len(salient_eval)
-    return out, True, cov
+    return out, True, _salient_coverage(out, salient_eval)
 
 
 def focus(text: str, objective: str, budget: int) -> tuple[str, bool]:

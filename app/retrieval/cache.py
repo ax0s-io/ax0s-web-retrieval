@@ -42,6 +42,22 @@ class Cache:
         self.hits += 1
         return json.loads(zlib.decompress(row[0]))
 
+    def present(self, ns: str, keys: list[str]) -> set[str]:
+        """Return the subset of keys currently unexpired in `ns` without decompressing or counting misses."""
+        if not keys:
+            return set()
+        prefix = f"{self.version}:{ns}:"
+        full = [prefix + k for k in keys]
+        placeholders = ",".join("?" for _ in full)
+        now = time.time()
+        with self.lock:
+            rows = self.db.execute(
+                f"select k from kv where k in ({placeholders}) and expires >= ?",
+                (*full, now),
+            ).fetchall()
+        plen = len(prefix)
+        return {r[0][plen:] for r in rows}
+
     def set(self, ns: str, key: str, value: Any, ttl: float) -> None:
         if ttl <= 0:
             return

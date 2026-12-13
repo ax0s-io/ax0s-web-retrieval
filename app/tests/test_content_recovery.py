@@ -1,13 +1,55 @@
 """Offline public-page recovery and evidence-preserving focus windows."""
 
+import asyncio
 import json
+from datetime import date, timedelta
+from time import thread_time
+from types import SimpleNamespace
 
 import pytest
 
-from retrieval import content, sources
+from retrieval import content, scholar, sources
 
 
 URL = "https://example.org/help/"
+
+
+@pytest.mark.parametrize("mime", ["text/csv; charset=windows-1252", "application/csv"])
+@pytest.mark.parametrize("export", ["name,city\nJosé,Málaga", "name;city\nA;B", "name\nAlice\nBob"])
+def test_csv_does_not_require_utf8_or_a_specific_delimiter(mime, export):
+    body = export.encode("cp1252")
+    assert content.kind_of(mime, body, URL) == "text"
+    assert content.text_doc(body)["content"] == export
+
+
+@pytest.mark.parametrize("mime", ["text/csv", "text/tab-separated-values", "text/plain"])
+def test_explicit_text_types_skip_binary_checks(mime):
+    assert content.kind_of(mime, b"Jos\xe9\tM\xe1laga\0", URL) == "text"
+
+
+def test_application_csv_checks_for_nuls_in_the_first_8192_bytes():
+    assert content.kind_of("application/csv", b"a" * 8191 + b"\0", URL) == "binary"
+    assert content.kind_of("application/csv", b"a" * 8192 + b"\0", URL) == "text"
+
+
+@pytest.mark.parametrize("delimiter", [",", "\t"])
+def test_excel_mime_accepts_only_valid_delimited_text(delimiter):
+    mime = "application/vnd.ms-excel"
+    body = f"city{delimiter}count\r\nMalmö{delimiter}3\r\n".encode()
+    assert content.kind_of(mime, body, URL) == "text"
+    assert content.kind_of(mime, body + b"\0", URL) == "binary"
+    assert content.kind_of(mime, body + b"\xff", URL) == "binary"
+
+
+def test_excel_mime_does_not_promote_workbooks_or_arbitrary_text():
+    assert content.kind_of("application/vnd.ms-excel", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", URL) == "binary"
+    assert content.kind_of("application/vnd.ms-excel", b"Sorry, not an export.\nPlease try again.", URL) == "binary"
+
+
+@pytest.mark.parametrize("mime", ["application/csv", "text/csv", "text/tab-separated-values", "application/vnd.ms-excel"])
+def test_pdf_and_html_signatures_override_export_mime(mime):
+    assert content.kind_of(mime, b"%PDF-1.7", URL) == "pdf"
+    assert content.kind_of(mime, b"<html>Not a download</html>", URL) == "html"
 
 
 @pytest.mark.parametrize("start,end", [("<main>", "</main>"), ('<div role="main">', "</div>")])
@@ -127,6 +169,24 @@ def test_thin_shells_and_access_walls_are_not_complete(body):
     html = f"<html><body>{body}</body></html>"
     doc, _ = content.extract_html(html, URL)
     assert content.looks_js_shell(html, content.text_len(doc["content"]))
+
+
+@pytest.mark.parametrize("pattern,opener", [
+    (content.MOUNT, b'<div id="root" '),
+    (content.EMBEDDED_WALL, b'<meta content="false" '),
+    (content.EMBEDDED_WALL, b'<meta itemprop="isAccessibleForFree" '),
+])
+def test_unclosed_tags_do_not_rescan_following_openers(pattern, opener):
+    size = 1 << 20
+    raw = (opener * (size // len(opener) + 1))[:size]
+    start = thread_time()
+    assert not pattern.search(raw)
+    assert thread_time() - start < 0.05
+
+
+def test_unclosed_tag_cannot_borrow_attributes_from_the_next_tag():
+    assert not content.MOUNT.search(b'<div class="other" <aside id="root"></div>')
+    assert not content.EMBEDDED_WALL.search(b'<meta content="false" <meta itemprop="isAccessibleForFree">')
 
 
 ANSWER1 = ("To replace a damaged card, bring the original receipt to the transit office. "
@@ -437,6 +497,57 @@ def test_oversized_table_keeps_rare_match_and_column_names(caption, outer):
     assert header in md and rows[58] in md.splitlines()
 
 
+@pytest.mark.parametrize("delimiter", [",", "\t", "  "])
+def test_dated_series_keeps_column_units_and_adjacent_dates_across_splits(delimiter):
+    header = f"observation_date{delimiter}TEDRATE (%)"
+    rows = [f"{date(2007, 1, 1) + timedelta(days=i)}{delimiter}0.25" for i in range(180)]
+    doc = "\n".join([header, *rows])
+    chunks = content.chunks(doc)
+    assert len(chunks) > 2 and all(part.splitlines()[0] == header for part in chunks)
+    # Center on the first observation of the second chunk, which needs the previous chunk too.
+    i = rows.index(chunks[1].splitlines()[1])
+    expected = "\n".join([header, *rows[i - 1:i + 2]])
+    md, matched, cov = content.focus_with_coverage(doc, f"TEDRATE {rows[i][:10]}", len(expected))
+    assert matched and cov == 1 and md == expected
+
+
+def test_headerless_series_does_not_repeat_the_first_observation():
+    rows = [f"{date(2021, 1, 1) + timedelta(days=i)} 12.5" for i in range(130)]
+    doc = "\n".join(rows)
+    assert "\n".join(content.chunks(doc)) == doc
+    expected = "\n".join(rows[104:107])
+    assert content.focus(doc, rows[105][:10], len(expected)) == (expected, True)
+
+
+@pytest.mark.parametrize("delimiter", [",", "\t"])
+def test_quoted_cells_and_identifiers_stay_on_the_matching_row(delimiter):
+    header = delimiter.join(["Office", "Account", "Status"])
+    rows = [delimiter.join(['"Portland, ME"', f"12345{i:03}", "Closed. See notes."]) for i in range(160)]
+    rows[62] = delimiter.join(['"Cedar Falls"', "12345678", "Open. Call today."])
+    # This later chunk has both search terms, but they belong to different accounts.
+    rows[144] = delimiter.join(['"Cedar Falls"', "123456789", "Closed. See notes."])
+    rows[145] = delimiter.join(['"Yellow Falls"', "12345678", "Closed. See notes."])
+    doc = "\n".join([header, *rows])
+    expected = header + "\n" + rows[62]
+    excerpt, matched, cov = content.focus_with_coverage(doc, '"Cedar Falls" 12345678', len(expected))
+    assert matched and cov == 1 and excerpt == expected
+
+
+def test_bare_year_does_not_outrank_the_subject_of_the_query():
+    conference = "The conference was held in Lyon in 2019."
+    gdp = "France reported gross domestic product of $2.7 trillion."
+    doc = f"{conference}\n\n{gdp}" + " Figures are adjusted to account for inflation." * 16
+    excerpt, matched, _ = content.focus_with_coverage(doc, "France gross domestic product 2019", 300)
+    assert matched and gdp in excerpt and "Lyon" not in excerpt
+
+
+def test_wide_record_keeps_the_exact_phrase_and_identifier_in_the_same_window():
+    hit = "North River Water District 394812716"
+    text = "394812717 " + "other notes " * 80 + hit + " more detail" * 40
+    excerpt, matched, cov = content.focus_with_coverage(text, '"North River Water District" 394812716', 44)
+    assert matched and cov == 1 and hit in excerpt and len(excerpt) <= 44
+
+
 def test_short_preamble_does_not_hide_captioned_table_header():
     rows = [f"Town {i} | 2005-05-07" for i in range(15)] + ["Pine Valley | 2022-11-28"]
     table = "Unrelated introduction.\n\nReleases\nTown | Release day\n--- | ---\n" + "\n".join(rows)
@@ -508,3 +619,49 @@ def test_only_exact_raw_file_rewrite_qualifies_for_viewer_fallback():
     assert not sources.is_raw_file_rewrite(target, target)
     export = "https://docs.google.com/document/d/abc/edit"
     assert not sources.is_raw_file_rewrite(export, sources.rewrite_url(export)[0])
+
+
+@pytest.mark.parametrize("query", [
+    "doctoral dissertation on tidal marshes", "MA thesis on dialect change", "eprints archive phonology",
+    "Lopez et al. 2020", "Proceedings of the Royal Society", "NeurIPS proceedings 2021",
+    "latest court proceedings today",  # Preserve the v12 proceedings route.
+])
+def test_scholarly_query_cues(query):
+    assert scholar.is_scholarly_query(query)
+
+
+@pytest.mark.parametrize("query", [
+    "Chicago weather 2024", "Tesla sales 2024", "best paper shredder",
+    "Apple watch prices 2025", "best study desk for kids", "Canis lupus habitat",
+    "Who won the Copa america in 2016?", "Mazda miata 1990 review",
+])
+def test_ordinary_queries_do_not_trigger_scholarly_search(query):
+    assert not scholar.is_scholarly_query(query)
+
+
+def test_scholarly_search_keeps_finished_providers_and_drains_stalled_one():
+    async def run():
+        stopped = asyncio.Event()
+
+        async def get(url, **kwargs):
+            if url.startswith(scholar.PMC_ESEARCH_API):
+                try:
+                    await asyncio.Future()
+                finally:
+                    await asyncio.sleep(0)
+                    stopped.set()
+            elif url.startswith(scholar.OPENALEX_API):
+                data = {"results": [{"title": "Tidal marshes", "id": URL, "publication_year": 2014}]}
+            else:
+                await asyncio.sleep(0)
+                data = {"message": {"items": [{"title": ["Tidal marshes"], "DOI": "10.1000/example",
+                                               "abstract": "Field study of marsh salinity"}]}}
+            return SimpleNamespace(status=200, body=json.dumps(data).encode())
+
+        rows = await asyncio.wait_for(scholar.search_scholarly(
+            SimpleNamespace(get=get), "tidal marshes salinity", "", timeout=0.02,
+        ), timeout=1)
+        assert [r["backend"] for r in rows] == ["crossref", "openalex"]
+        assert stopped.is_set()
+
+    asyncio.run(run())

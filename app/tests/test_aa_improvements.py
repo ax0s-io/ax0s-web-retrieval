@@ -25,6 +25,93 @@ def test_is_query_echo_spam_flags_crossword_and_search_echo():
     assert not search.is_query_echo_spam("https://www.linkedin.com/jobs/view/123", "Job", "python engineer jobs linkedin")
 
 
+def test_is_query_echo_spam_keeps_site_data_portals_and_catches_percent_encoded_echoes():
+    # Data portals targeted via site: with %20 or + in query strings must survive.
+    usgs_url = (
+        "https://planetarynames.wr.usgs.gov/SearchResults?"
+        "Approval%20Date%20Beginning=1973&Target=MOON&Feature%20Type=Crater"
+    )
+    assert not search.is_query_echo_spam(
+        usgs_url, "Gazetteer", "site:planetarynames.wr.usgs.gov 1973 Moon feature literary name approved"
+    )
+    nces_url = "https://nces.ed.gov/collegenavigator/?q=Social+Work&s=CO&id=155681"
+    assert not search.is_query_echo_spam(
+        nces_url, "College Navigator", 'site:nces.ed.gov/collegenavigator "Social Work" Pittsburg State'
+    )
+    census_url = "https://data.census.gov/chart/?d=ACS+5-Year+Estimates+Population&t=Florida"
+    assert not search.is_query_echo_spam(
+        census_url, "Census", 'site:census.gov "Taylor County, Florida" "Population Estimate" "2022"'
+    )
+    # Non-site percent-encoded echo URLs (both %22 and %20-only) must still be caught.
+    echo_url = (
+        "https://onlinebooks.library.upenn.edu/webbin/book/browse?"
+        "key=%22unwanted%20delivery%22%20literary%20magazine%20bio"
+    )
+    assert search.is_query_echo_spam(
+        echo_url, "Browse", '"unwanted delivery" literary magazine bio'
+    )
+    pct20_echo_url = (
+        "https://onlinebooks.library.upenn.edu/webbin/book/browse?"
+        "key=unwanted%20delivery%20literary%20magazine%20bio"
+    )
+    assert search.is_query_echo_spam(
+        pct20_echo_url, "Browse", '"unwanted delivery" literary magazine bio'
+    )
+    # Normal document filenames containing %20 spaces must never be flagged as query-echo spam.
+    assert not search.is_query_echo_spam(
+        "https://ir.tesla.com/_flysystem/s3/sec/Tesla%20Q3%202024%20Update%20Letter.pdf",
+        "Tesla Q3 2024 Update Letter",
+        "Tesla Q3 2024 update letter",
+    )
+    assert not search.is_query_echo_spam(
+        "https://www.sec.gov/Archives/edgar/data/1/Annual%20Report%20Form%2010-K%202023.pdf",
+        "Annual Report",
+        "Apple annual report form 10-K 2023",
+    )
+    # Parenthesized site: operators still grant site_ok.
+    assert not search.is_query_echo_spam(
+        usgs_url, "Gazetteer", "(site:example.org OR site:planetarynames.wr.usgs.gov) 1973 Moon crater"
+    )
+    # Exclusion -site: must NOT grant site_ok exemption, and scheme-less URLs are not exempt.
+    assert search.is_query_echo_spam(
+        "https://www.pinterest.com/p/%22unwanted%20delivery%22%20literary%20magazine%20bio",
+        "Pin",
+        '-site:pinterest.com "unwanted delivery" literary magazine bio',
+    )
+    assert search.is_query_echo_spam(
+        "example.com/search?q=poet+alphabet", "Search", "poet alphabet"
+    )
+
+
+def test_domain_excluded_unwraps_proxy_urls():
+    from retrieval.service import _domain_excluded
+
+    excl = ("huggingface.co", "kaggle.com")
+    assert _domain_excluded("https://datasets-server.huggingface.co/rows?x=1", excl)
+    assert _domain_excluded("https://huggingface.co./datasets/foo", excl)
+    assert _domain_excluded(
+        "https://r.jina.ai/http:/datasets-server.huggingface.co/rows?dataset=LittleSongXX/dsqa", excl
+    )
+    assert _domain_excluded("https://r.jina.ai/https://huggingface.co./datasets/foo", excl)
+    assert _domain_excluded("https://wsrv.nl/?url=https%3A%2F%2Fhuggingface.co%2Fimg.png", excl)
+    assert _domain_excluded("https://wsrv.nl/?url=huggingface.co/img.png", excl)
+    assert _domain_excluded("https://docs.google.com/viewer?url=https://kaggle.com/datasets/x", excl)
+    assert _domain_excluded("https://web.archive.org/web/20261201/https://huggingface.co/datasets/x", excl)
+    assert _domain_excluded(
+        "https://r.jina.ai/https://web.archive.org/web/20261201/https://huggingface.co/datasets/x", excl
+    )
+    assert not _domain_excluded("https://en.wikipedia.org/wiki/Hugging_Face", excl)
+    assert not _domain_excluded("https://r.jina.ai/https://en.wikipedia.org/wiki/Python", excl)
+    # Malformed inner URLs must never raise ValueError.
+    for bad in (
+        "https://wsrv.nl/?url=http://[bad",
+        "https://example.com/?u=https://[::1",
+        "https://r.jina.ai/http://[x",
+        "https://wsrv.nl/?url=https://ex\u2100ample.com",
+    ):
+        assert not _domain_excluded(bad, excl)
+
+
 def test_sanitize_query_for_ddg_web():
     raw = 'site:en.wikipedia.org/wiki/Foo "exact phrase" bar'
     assert search.sanitize_query_for_engine(raw, "duckduckgo web") == "en.wikipedia.org exact phrase bar"

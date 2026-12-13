@@ -254,11 +254,11 @@ def _documents(query: str, rows: list[dict], ready: list[dict] | None = None,
         if excluded and (excluded(url) or canon != url and excluded(canon)):
             continue
         try:
-            if is_query_echo_spam(canon, title, query):
+            if is_query_echo_spam(url, title, query):
                 continue
         except ValueError:  # malformed URL, not a source
             continue
-        if mirror and mirror(canon, title, query):
+        if mirror and mirror(url, title, query):
             continue
         rank = i if i < min(15, len(rows)) else -1
         article = (row.get("full_text") or "")[:64000] if full_wiki and (rank == -1 or row.get("wiki_title")) else ""
