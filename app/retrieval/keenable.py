@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 import re
+import string
 import time
 from urllib.parse import urlsplit
 
 import httpx
 
-from . import content
+from . import content, routing
 from .config import Settings
 from .search import RECENCY_QUERY, result
 
@@ -24,7 +26,8 @@ KEENABLE_BASE = "https://api.keenable.ai"
 KEENABLE_TITLE = "ax0s-web-retrieval/0.1"
 MIN_EXCERPT_CHARS = 160
 HEDGE_PRO_AFTER_S = 0.65
-QUOTED_PHRASE_RE = re.compile(r'"([^"]{3,80})"')
+WORD_SEPARATORS = str.maketrans(dict.fromkeys(string.punctuation, " "))
+QUOTED_PHRASE_RE = re.compile(r'"([^"]{1,80})"')
 MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 MD_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\((?:https?://|/)[^)\s]+\)")
 WIKI_NOISE_RE = re.compile(r"Jump to navigation\s*Jump to search|\[edit\]", re.I)
@@ -42,6 +45,101 @@ def _clean_snippet(text: str) -> str:
     s = WIKI_NOISE_RE.sub("", s)
     s = MULTI_NL_RE.sub("\n\n", s)
     return s.strip()
+
+
+def _extra_fact(primary: str, secondary: str, *, focused: bool) -> str:
+    """Keep at most one short, distinct sentence from the other field."""
+    if not secondary or secondary in primary:
+        return ""
+    known = set(_words(primary))
+    for sentence in content.SENT_SPLIT.split(secondary):
+        if len(sentence) > 180:
+            continue
+        words = set(content.tokens(sentence))
+        new = words - known
+        if not new or len(new) * 2 < len(words):
+            continue
+        if focused and len(new) >= 3:
+            return sentence
+        # Initial capitals alone are weak evidence ("Read more", "Generic description").
+        for match in content.PROPER_OR_NUM.finditer(sentence):
+            word = match.group()
+            if word.lower() in new and (match.start() or word.isdigit() or word.isupper()):
+                return sentence
+    return ""
+
+
+def _words(text: str) -> list[str]:
+    if text.isascii():
+        return text.lower().translate(WORD_SEPARATORS).split()
+    return content.WORD.findall(text.casefold().replace("_", " "))
+
+
+def _normalized(text: str) -> str:
+    # Boundaries keep e.g. "York" from matching "Yorkshire".
+    return " " + " ".join(_words(text)) + " "
+
+
+def _has_phrase(row: dict, phrase: str) -> bool:
+    return any(phrase in _normalized(field) for field in [row.get("title") or "", *routing.evidence_passages(row)])
+
+
+def _head_size(visible: int) -> int:
+    return 7 if visible >= 10 else max(visible - 2, 1)
+
+
+class _Passage:
+    def __init__(self, words: list[str]):
+        self.words = words
+        self.sample = set(words[:32] + words[-32:])
+
+    @cached_property
+    def pairs(self) -> set[tuple[str, str]]:
+        return set(zip(self.words, self.words[1:]))
+
+    def matches(self, other: _Passage) -> bool:
+        # Screen cheaply, then check the entire passage. A repeated introduction
+        # alone shouldn't displace an article with independent evidence.
+        if len(self.sample & other.sample) < 0.5 * max(len(self.sample), len(other.sample)):
+            return False
+        return len(self.pairs & other.pairs) >= 0.82 * max(len(self.pairs), len(other.pairs))
+
+
+def _rank_candidates(rows: list[dict], *, realtime: list[dict] | None = None) -> list[dict]:
+    """Keep neural order within each group. Independent pro evidence always leads on escalation."""
+    primary, extras, copies, stubs = [], [], [], []
+    passages = []
+    short_texts = set()
+    for i, row in enumerate([*rows, *(realtime or [])]):
+        extra = i >= len(rows)
+        words = [word for passage in routing.evidence_passages(row) for word in _words(passage)]
+        if not words:
+            if not extra:
+                stubs.append(row)
+            continue
+        # Only demote substantial syndicated copies; short encyclopedia/species stubs share boilerplate.
+        url_l = (row.get("canonical_url") or row.get("url") or "").lower()
+        is_wiki_stub = ("wikipedia.org/" in url_l or "wikimedia.org/" in url_l) and len(words) < 90
+        if realtime and len(words) < 12 and not is_wiki_stub:
+            # Different URLs may still repeat a short pro answer verbatim.
+            if extra and tuple(words) in short_texts:
+                continue
+            short_texts.add(tuple(words))
+        if len(words) >= 12 and not is_wiki_stub:
+            candidate = _Passage(words)
+            if any(candidate.matches(prev) for prev in passages):
+                if not extra:
+                    copies.append(row)
+                continue
+            passages.append(candidate)
+
+        if extra:
+            extras.append(row)
+            if len(extras) == 2:
+                break
+        else:
+            primary.append(row)
+    return [*primary, *extras, *copies, *stubs]
 
 
 def _dedup_key(canon_url: str) -> tuple[str, str, str]:
@@ -76,7 +174,7 @@ class KeenableSearch:
         self.client = httpx.AsyncClient(
             proxy=s.egress_proxy or None,
             trust_env=False,
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
         )
         # Token-bucket rate limiter matching Keenable's documented 10 req/s cap: allows an agent's
         # 1-4 parallel tool calls in one turn to fire immediately (0ms sleep!) while smoothly pacing
@@ -181,9 +279,14 @@ class KeenableSearch:
             raw_snip = _clean_snippet((item.get("snippet") or "").strip())
             desc = _clean_snippet((item.get("description") or "").strip())
             # Prefer Keenable's query-focused snippet over generic meta description.
-            best_text = raw_snip if len(raw_snip) >= 60 else (desc or raw_snip)
+            use_desc = len(raw_snip) < 60 and bool(desc)
+            primary, other = (desc, raw_snip) if use_desc else (raw_snip, desc)
+            extra = _extra_fact(primary, other, focused=use_desc)
+            suffix = f"\n\n{extra}" if extra else ""
+            best_text = primary + suffix
+            snippet = primary[:400 - len(suffix)].rstrip() + suffix
             pub = item.get("published_at")
-            row = result(raw_url, title, best_text[:400], "keenable", ["keenable"], pub)
+            row = result(raw_url, title, snippet, "keenable", ["keenable"], pub)
             if not row:
                 continue
             dkey = _dedup_key(row["canonical_url"])
@@ -197,8 +300,8 @@ class KeenableSearch:
                 # never drops indirect BrowseComp/Omniscience clues or forces extra web_fetch calls.
                 cap = max(excerpt_chars, 4000) if idx < 5 else max(excerpt_chars, 2400)
                 if len(best_text) > cap:
-                    focused, matched, cov = content.focus_with_coverage(best_text, focus_obj, cap)
-                    row["excerpts"] = [focused]
+                    focused, matched, cov = content.focus_with_coverage(primary, focus_obj, cap - len(suffix))
+                    row["excerpts"] = [focused + suffix]
                     row["excerpt_matched"] = matched
                     row["_cov"] = round(cov, 4)
                 else:
@@ -218,11 +321,14 @@ class KeenableSearch:
         mode: str | None = None,
         objective: str | None = None,
         max_results: int = 10,
+        visible_results: int | None = None,
         time_range: str | None = None,
         excerpts: bool = False,
         excerpt_chars: int = 1600,
         timeout: float = 6.0,
+        allow_rescue: bool = True,
     ) -> tuple[list[dict], list[str]]:
+        """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
             return [], ["keenable: cooling down"]
         api_key = (self.s.keenable_api_key or "").strip()
@@ -234,21 +340,27 @@ class KeenableSearch:
         }
         if api_key:
             headers["X-API-KEY"] = api_key
-        eff_mode = (mode or self.s.keenable_mode or "pro").strip().lower()
+        straight_query = query.replace("“", '"').replace("”", '"')
+        if "‘" in straight_query or "'" in straight_query:
+            straight_query = re.sub(r"(?<!\w)['‘](.{1,80}?)['’](?!\w)", r'"\1"', straight_query)
+        eff_mode = (mode or self.s.keenable_mode or "auto").strip().lower()
         if eff_mode not in ("pro", "realtime", "auto"):
-            eff_mode = "pro"
+            eff_mode = "auto"
+        routed_realtime = False
         if eff_mode == "auto":
-            # Use fast `realtime` (~200ms) for concise lookups & recency queries, and hedged `pro`
-            # for multi-clue / quoted / site: queries that benefit from deeper indexing.
-            is_complex = ('"' in query or "site:" in query.lower() or len(query.split()) >= 6)
-            eff_mode = "pro" if (is_complex and not RECENCY_QUERY.search(query)) else "realtime"
+            eff_mode = routing.classify_fast_first(query, explicit_mode="auto", has_api_key=bool(api_key))
+            routed_realtime = eff_mode == "realtime"
         elif not mode and eff_mode == "pro" and RECENCY_QUERY.search(query):
             eff_mode = "realtime"
         # Keyless endpoint only supports `pro`.
         if not api_key:
             eff_mode = "pro"
+            routed_realtime = False
 
-        req_n = max(10, min(int(max_results) + 2, 15))
+        if visible_results is None:
+            visible_results = 10
+        vis_n = min(visible_results or max_results, max_results)
+        req_n = 15 if eff_mode == "pro" else max(10, min(int(max_results) + 2, 15))
         payload: dict = {"query": query, "mode": eff_mode, "max_results": req_n}
         if time_range and (days := TIME_RANGE_DAYS.get(time_range)):
             after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -258,20 +370,22 @@ class KeenableSearch:
         # ~10% stall for 1.5-3.8s. If `pro` hasn't finished by HEDGE_PRO_AFTER_S, race a fast
         # `realtime` (~200ms) backup and return whichever answers first with HTTP 200.
         if api_key and eff_mode == "pro":
-            pro_task = asyncio.create_task(self._post_once(url, payload, headers, api_key=api_key, timeout=timeout))
-            done, _ = await asyncio.wait({pro_task}, timeout=HEDGE_PRO_AFTER_S)
-            if pro_task in done:
-                r, errs = pro_task.result()
-            else:
-                rt_payload = {**payload, "mode": "realtime"}
-                rt_task = asyncio.create_task(self._post_once(url, rt_payload, headers, api_key=api_key, timeout=timeout))
-                r, errs = None, []
-                pending = {pro_task, rt_task}
-                try:
+            pending = set()
+            try:
+                pro = self._post_once(url, payload, headers, api_key=api_key, timeout=timeout)
+                pending.add(asyncio.create_task(pro))
+                done, pending = await asyncio.wait(pending, timeout=HEDGE_PRO_AFTER_S)
+                if done:
+                    r, errs = done.pop().result()
+                else:
+                    rt_payload = {**payload, "mode": "realtime"}
+                    realtime = self._post_once(url, rt_payload, headers, api_key=api_key, timeout=timeout)
+                    pending.add(asyncio.create_task(realtime))
+                    r, errs = None, []
                     while pending:
-                        done2, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                        for t in done2:
-                            cand_r, cand_errs = t.result()
+                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            cand_r, cand_errs = task.result()
                             if cand_r is not None and cand_r.status_code == 200:
                                 r, errs = cand_r, []
                                 break
@@ -279,11 +393,11 @@ class KeenableSearch:
                                 r, errs = cand_r, cand_errs
                         if r is not None and r.status_code == 200:
                             break
-                finally:
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
         else:
             r, errs = await self._post_once(url, payload, headers, api_key=api_key, timeout=timeout)
 
@@ -311,30 +425,50 @@ class KeenableSearch:
         out = self._parse_items(
             items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=seen_keys,
         )
-        # Demote empty-snippet stubs (e.g. video/media pages with 0 text) behind text-bearing hits
-        # so the extra headroom results (max_results + 2) fill the caller's top N with real content.
-        if len(out) > max_results:
-            with_text = [row for row in out if row.get("excerpts") or len(row.get("snippet") or "") >= 40]
-            stubs = [row for row in out if not (row.get("excerpts") or len(row.get("snippet") or "") >= 40)]
-            if with_text:
-                out = [*with_text, *stubs]
+        out = _rank_candidates(out)
 
-        # Selective unquoted semantic rescue: ONLY when a multi-word quoted query failed to match
-        # ANY quoted phrase in the returned results (or returned <5 hits), fire one fast unquoted
-        # `realtime` query (~180ms) and blend its top unique hits into the tail slots. Zero extra
-        # calls or latency on the ~92% of queries that already matched cleanly.
-        quoted_phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
-        relaxed_q = " ".join(query.replace('"', " ").split())
-        if api_key and quoted_phrases and len(relaxed_q.split()) >= 5 and self._tokens >= 1.5:
-            phrase_hits = sum(
-                1
-                for row in out[:max_results]
-                if any(
-                    ph in f"{row.get('title', '')} {' '.join(row.get('excerpts') or [])} {row.get('snippet', '')}".lower()
-                    for ph in quoted_phrases
-                )
-            )
-            if phrase_hits == 0 or len(out) < 5:
+        # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
+        # misses salient entities/numbers, escalate once to `pro` and keep the richer pool.
+        if (
+            routed_realtime
+            and allow_rescue
+            and api_key
+            and self._tokens >= 1.5
+            and routing.needs_pro_escalation(query, out, visible_results=vis_n)
+        ):
+            pro_payload = {**payload, "mode": "pro", "max_results": 15}
+            pr, _ = await self._post_once(url, pro_payload, headers, api_key=api_key, timeout=min(timeout, 2.5))
+            if pr is not None and pr.status_code == 200:
+                try:
+                    pdata = pr.json()
+                    pro_items = pdata.get("results") or []
+                except Exception:
+                    pro_items = []
+                if isinstance(pro_items, list) and pro_items:
+                    pro_seen: set[tuple[str, str, str]] = set()
+                    pro_rows = self._parse_items(
+                        pro_items,
+                        focus_obj=focus_obj,
+                        excerpts=excerpts,
+                        excerpt_chars=excerpt_chars,
+                        seen_keys=pro_seen,
+                    )
+                    if pro_rows:
+                        complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
+                        out = _rank_candidates(pro_rows, realtime=complementary)
+                        seen_keys = {_dedup_key(row["canonical_url"]) for row in out}
+
+        # Relax only one quoted phrase. Hidden overfetch rows cannot satisfy a visible match.
+        if (
+            allow_rescue and api_key and self._tokens >= 1.5
+            and straight_query.count('"') == 2
+            and (quoted := QUOTED_PHRASE_RE.search(straight_query))
+        ):
+            phrase = _normalized(quoted[1])
+            relaxed_q = " ".join(straight_query.replace('"', " ").split())
+            if phrase.strip() and len(relaxed_q.split()) >= 5 and (
+                len(out) < 5 or not any(_has_phrase(row, phrase) for row in out[:vis_n])
+            ):
                 comp_payload = {**payload, "query": relaxed_q, "mode": "realtime", "max_results": 6}
                 cr, _ = await self._post_once(url, comp_payload, headers, api_key=api_key, timeout=min(timeout, 2.0))
                 if cr is not None and cr.status_code == 200:
@@ -350,11 +484,14 @@ class KeenableSearch:
                             excerpts=excerpts,
                             excerpt_chars=excerpt_chars,
                             seen_keys=seen_keys,
-                            rank_offset=min(len(out), 7),
+                            rank_offset=min(len(out), _head_size(vis_n)),
                         )
                         comp_good = [row for row in comp_rows if row.get("excerpts") or len(row.get("snippet") or "") >= 80]
                         if comp_good:
-                            keep_primary = min(len(out), max(max_results - 3, 7))
-                            take_comp = comp_good[: max(1, max_results - keep_primary)]
+                            keep_primary = min(len(out), _head_size(vis_n))
+                            # Sparse responses can contain stubs even within the protected head.
+                            while keep_primary and not out[keep_primary - 1]["snippet"]:
+                                keep_primary -= 1
+                            take_comp = comp_good[: max(1, vis_n - keep_primary)]
                             out = [*out[:keep_primary], *take_comp, *out[keep_primary:]]
         return out, []

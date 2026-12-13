@@ -72,7 +72,17 @@ HISTORICAL_ANCHOR_RE = re.compile(
 
 # Wikitext cleaning regexes
 RE_COMMENT = re.compile(r"<!--[\s\S]*?-->")
-RE_REF = re.compile(r"<ref\b[^>]*>[\s\S]*?</ref>|<ref\b[^>]*/\s*>", re.I)
+REF_START = r"""<ref\b(?>=\s*(?:"[^"<]*"|'[^'<]*')|[^<>])*"""
+RE_REF_REUSE = re.compile(REF_START + r"/\s*>", re.I)
+RE_REF = re.compile(REF_START + r">.*?</ref\s*>", re.I | re.S)
+RE_REF_REUSE_LOOSE = re.compile(r"<ref\b[^>]*/\s*>", re.I)
+RE_REF_LOOSE = re.compile(r"<ref\b[^>]*>.*?</ref\s*>", re.I | re.S)
+RE_TABLE = re.compile(r"^[ \t]*\{\|[^\n]*\n(.*?)^[ \t]*\|\}", re.M | re.S)
+CELL_ATTR = (
+    r"(?:style|class|align|colspan|rowspan|scope|width|data-[\w-]+|bg(?:color)?|valign)"
+    r"""\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'|]+)"""
+)
+RE_CELL_ATTRS = re.compile(rf"^{CELL_ATTR}(?:\s+{CELL_ATTR})*\s*\|", re.I)
 RE_FILE = re.compile(r"\[\[(?:File|Image|Category):[^\]]*(?:\[\[[^\]]*\]\][^\]]*)*\]\]", re.I)
 RE_WIKILINK = re.compile(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]")
 RE_EXTLINK = re.compile(r"\[https?://\S+\s+([^\]]+)\]|\[https?://\S+\]")
@@ -81,8 +91,9 @@ RE_HTML_TAG = re.compile(
     re.I,
 )
 RE_INNER_TPL = re.compile(r"\{\{([^{}]*)\}\}")
+RE_NUMBERED_LIST = re.compile(r"(?m)^#+(?![#:;*]|REDIRECT\b)[^\n]*(?:\n#+(?![#:;*])[^\n]*)*")
 RE_TAIL_SECTION = re.compile(
-    r"\n==\s*(?:References|External links|Further reading|Notes|Sources|See also|Bibliography)\s*==",
+    r"(?:\A|\n)==\s*(?:References|External links|Further reading|Notes|Sources|See also|Bibliography)\s*==",
     re.I,
 )
 RE_DISAMBIG = re.compile(r"\{\{(?:disambiguation|disambig|hndis|geodis|dab)\b|may refer to:", re.I)
@@ -232,17 +243,179 @@ def _strip_media_links(text: str) -> str:
     return "".join(out)
 
 
-def clean_wikitext(wt: str) -> str:
-    """Fast, lossless-for-facts MediaWiki wikitext -> Markdown converter preserving infoboxes,
-    dates, unit conversions, headings, and Markdown tables."""
-    if not wt:
-        return ""
+def _wiki_table(match: re.Match) -> str:
+    """Join physical lines into rows before emitting a separate Markdown table paragraph."""
+    rows: list[list[str]] = []
+    caption = ""
+    has_header = False
+    for block in re.split(r"(?m)^[ \t]*\|-[^\n]*", match[1]):
+        row: list[str] = []
+        header = True
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith("|+"):
+                caption = RE_CELL_ATTRS.sub("", line[2:].strip()).strip()
+            elif line.startswith(("!", "|")):
+                if line.startswith("!"):
+                    cells = re.split(r"!!|\|\|", line[1:])
+                else:
+                    header = False
+                    cells = line[1:].split("||")
+                row.extend(RE_CELL_ATTRS.sub("", cell.strip()).strip() for cell in cells)
+            elif line and row:
+                row[-1] = f"{row[-1]} {line}".strip()
+        if row:
+            if not rows:
+                has_header = header
+            rows.append(row)
+
+    prefix = f"\n\n{caption}\n\n" if caption else "\n\n"
+    if not rows:
+        return prefix
+    # Markdown takes its column count from the header. Never promote data to a repeated header.
+    width = max(map(len, rows))
+    if not has_header:
+        rows.insert(0, [])
+    rows[0].extend([""] * (width - len(rows[0])))
+    rows.insert(1, ["---"] * width)
+    lines = ["| " + " | ".join(cell.replace("|", r"\|") for cell in row) + " |" for row in rows]
+    return prefix + "\n".join(lines) + "\n\n"
+
+
+def _numbered_list(match: re.Match) -> str:
+    """Give each MediaWiki # item a stable position before splitting into excerpts."""
+    counts: list[int] = []
+    lines = []
+    for line in match[0].split("\n"):
+        item = line.lstrip("#")
+        depth = len(line) - len(item)
+        del counts[depth:]
+        counts.extend([0] * (depth - len(counts)))
+        counts[-1] += 1
+        lines.append(f"{'   ' * (depth - 1)}{counts[-1]}. {item.strip()}")
+    return "\n".join(lines)
+
+
+def _compact_value(value: str, limit: int = 600) -> str:
+    """Keep complete facts where possible, including a useful prefix of oversized fields."""
+    if len(value) <= limit:
+        return value
+    prefix = value[:limit - 1]
+    cut = max(prefix.rfind(sep) for sep in (", ", "; ", ". "))
+    if cut < 0:
+        cut = prefix.rfind(" ")
+    return (prefix[:cut] if cut > 0 else prefix).rstrip() + "…"
+
+
+def _article_body(wt: str) -> str:
+    """Drop citations and media once, while article links still have their destinations."""
     s = RE_COMMENT.sub("", wt)
+    # A reused citation must not pair with a later citation's closing tag.
+    s = RE_REF_REUSE.sub("", s)
     s = RE_REF.sub("", s)
+    s = RE_REF_REUSE_LOOSE.sub("", s)
+    s = RE_REF_LOOSE.sub("", s)
     s = RE_TAIL_SECTION.split(s, maxsplit=1)[0]
     # Strip balanced File/Image/Category blocks first, then resolve wikilinks BEFORE splitting
     # templates on `|`, so piped links inside infoboxes or cabinet tables never corrupt fields.
-    s = _strip_media_links(s)
+    return _strip_media_links(s)
+
+
+# Match whole links before interpreting pipes, punctuation or braces as row boundaries.
+RE_LINK_PART = re.compile(
+    r"\[\[([^\[\]|\n]+)(?:\|([^\[\]\n]*))?\]\]"
+    r"|\{\{\s*infobox(?=[\s_|}])|\{\{|\}\}|\|[ \t]*(\w[\w .()-]*)="
+    r"|^[ \t]*(?:\{\||\|-|\|\})[^\n]*|\n|(?<=[.!?])[ \t]+",
+    re.I | re.M,
+)
+RE_NON_ARTICLE = re.compile(
+    r"^(?:file|image|category|wikipedia|wp|help|template|special|talk|user|portal|module|draft|media)\s*:",
+    re.I,
+)
+
+
+def extract_wikitext_links(wikitext: str, *, max_links: int = 120) -> list[dict]:
+    """Keep article titles and the sentence, infobox field or table row containing each link."""
+    return _body_links(_article_body(wikitext), max_links)
+
+
+def _body_links(body: str, max_links: int = 120) -> list[dict]:
+    if max_links <= 0 or "[[" not in body:
+        return []
+    links: list[dict] = []
+    start = first = depth = box = 0
+    field = ""
+    table = False
+
+    def finish(end: int) -> None:
+        nonlocal first
+        if first == len(links):
+            return
+        line = RE_WIKILINK.sub(r"\1", body[start:end]).replace("_", " ")
+        line = RE_EXTLINK.sub(lambda m: m[1] or "", line)
+        line = RE_HTML_TAG.sub(" ", line).replace("''", "")
+        for _ in range(4):
+            if "{{" not in line:
+                break
+            line = RE_INNER_TPL.sub(lambda m: ", ".join(m[1].split("|")[1:]), line)
+        if table:
+            cells = re.split(r"\n[ \t]*[!|]|\|\||!!", line.strip().lstrip("!|"))
+            line = "| " + " | ".join(RE_CELL_ATTRS.sub("", c.strip()) for c in cells) + " |"
+        elif box and field:
+            line = f"{field}: {line.strip()}"
+        context = " ".join(line.split())
+        for link in links[first:]:
+            link["context"] = context
+        first = len(links)
+
+    for m in RE_LINK_PART.finditer(body):
+        if m[1] is not None:
+            if len(links) < max_links:
+                dest = m[1].partition("#")[0].replace("_", " ").strip().lstrip(":").strip()
+                if dest and not RE_NON_ARTICLE.match(dest):
+                    display = (m[2] or dest).replace("''", "").strip()
+                    links.append({"dest": dest, "display": display, "in_infobox": bool(box)})
+            continue
+        part = m[0].strip()
+        if part.startswith("{{"):
+            depth += 1
+            if part == "{{" or box:
+                continue
+            finish(m.start())
+            box = depth
+        elif part == "}}":
+            depth = max(0, depth - 1)
+            if not box or depth >= box:
+                continue
+            finish(m.start())
+            box, field = 0, ""
+        elif m[3]:
+            if not box or depth != box:
+                continue
+            finish(m.start())
+            field = m[3].strip().replace("_", " ")
+        elif part.startswith(("{|", "|-", "|}")):
+            finish(m.start())
+            table = not part.startswith("|}")
+        elif box or table:
+            continue
+        else:
+            finish(m.start())
+        if len(links) >= max_links:
+            break
+        start = m.end()
+    else:
+        finish(len(body))
+    return links
+
+
+def clean_wikitext(wt: str) -> str:
+    """Fast, lossless-for-facts MediaWiki wikitext -> Markdown converter preserving infoboxes,
+    dates, unit conversions, headings, and Markdown tables."""
+    return _clean_body(_article_body(wt)) if wt else ""
+
+
+def _clean_body(s: str) -> str:
     s = RE_WIKILINK.sub(r"\1", s)
 
     # Skip pure citation / maintenance / layout templates; preserve text content of inline templates.
@@ -264,7 +437,7 @@ def clean_wikitext(wt: str) -> str:
         "native_name_lang", "minorplanet",
     )
 
-    infobox_lines: list[str] = []
+    infobox_lines: list[tuple[str, str]] = []
 
     def repl_tpl(m: re.Match) -> str:
         inner = m.group(1)
@@ -272,6 +445,10 @@ def clean_wikitext(wt: str) -> str:
         name = parts[0].lower().strip()
         if not name:
             return ""
+        if name in ("ordinal", "ord") and len(parts) > 1 and re.fullmatch(r"\d{1,9}", parts[1]):
+            n = int(parts[1])
+            suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+            return f"{n}{suffix}"
         if any(k in name for k in ("date", "birth", "death", "start", "end")):
             nums = [p for p in parts[1:] if re.fullmatch(r"\d{1,4}", p)]
             if len(nums) >= 3:
@@ -279,17 +456,36 @@ def clean_wikitext(wt: str) -> str:
             vals = [p for p in parts[1:] if p and "=" not in p]
             return " ".join(vals[:4])[:60]
         if name in ("convert", "cvt") and len(parts) >= 3:
+            if len(parts) >= 5 and parts[2].lower() in ("to", "-", "–", "&ndash;", "and", "by", "x"):
+                return " ".join(parts[1:5])
             return f"{parts[1]} {parts[2]}"
         if name.startswith("infobox"):
             for p in parts[1:]:
                 if "=" in p:
                     k, v = p.split("=", 1)
                     k, v = k.strip(), v.strip()
-                    if v and len(v) <= 220 and not k.lower().startswith(SKIP_FIELD_PREFIX):
-                        infobox_lines.append(f"{k}: {v}")
+                    if v and not k.lower().startswith(SKIP_FIELD_PREFIX):
+                        infobox_lines.append((k, v))
             return ""
         if name.startswith(DROP_TPL_PREFIX):
             return ""
+        if name in ("hlist", "horizontal list", "ubl", "unbulleted list", "flatlist", "ordered list"):
+            # Explicit positions can be out of order. Layout arguments do not consume a slot.
+            entries: dict[int, str] = {}
+            position = start = 1
+            for part in parts[1:]:
+                key, sep, value = part.partition("=")
+                if not sep:
+                    entries[position] = part
+                    position += 1
+                elif re.fullmatch(r"[1-9]\d?", key.strip()):
+                    entries[int(key)] = value.strip()
+                elif key.strip() == "start" and re.fullmatch(r"\d{1,9}", value.strip()):
+                    start = int(value)
+            items = [v for _, v in sorted(entries.items()) if v and not v.startswith(("http://", "https://"))][:24]
+            if name == "ordered list":
+                return "\n".join(f"{i}. {v}" for i, v in enumerate(items, start))
+            return _compact_value(", ".join(items), 1200)
         # Non-infobox structured multi-line templates (Cabinet table, Election box, Track listing,
         # Episode list, etc.): render their key=value facts inline in the body with no line cap.
         if re.search(r"\n\s*\|", inner) and "=" in inner and len(parts) >= 3:
@@ -298,8 +494,8 @@ def clean_wikitext(wt: str) -> str:
                 if "=" in p:
                     k, v = p.split("=", 1)
                     k, v = k.strip(), v.strip()
-                    if v and len(v) <= 220 and not k.lower().startswith(SKIP_FIELD_PREFIX):
-                        pairs.append(f"{k}: {v}")
+                    if v and not k.lower().startswith(SKIP_FIELD_PREFIX):
+                        pairs.append(f"{k}: {_compact_value(v)}")
                 elif p and not p.startswith(("http://", "https://")):
                     pairs.append(p)
             return "\n".join(pairs)
@@ -309,7 +505,7 @@ def clean_wikitext(wt: str) -> str:
         if name in ("lang", "nihongo") and len(vals) >= 2:
             return vals[1]
         if vals:
-            return ", ".join(vals[:8])[:160]
+            return _compact_value(", ".join(vals[:24]), 1200)
         return ""
 
     for _ in range(16):
@@ -318,37 +514,35 @@ def clean_wikitext(wt: str) -> str:
             break
         s = ns
 
-    # Drop any leftover unclosed/deeply-nested template fragments or raw `| key = value` lines
+    # Drop any leftover unclosed/deeply-nested template fragments.
     s = re.sub(r"\{\{[^}]*$", "", s)
-    s = re.sub(r"(?m)^\|\s*[a-z0-9_]+\s*=\s*.*$", "", s)
     s = _strip_media_links(s)
     s = RE_WIKILINK.sub(r"\1", s)
     s = RE_EXTLINK.sub(lambda m: m.group(1) or "", s)
     s = RE_HTML_TAG.sub(" ", s)
     s = s.replace("&nbsp;", " ").replace("&ndash;", "–").replace("&mdash;", "—")
     s = s.replace("'''", "").replace("''", "")
-    # Normalize wiki tables into compact Markdown pipe rows.
-    s = re.sub(r"^\{\|.*$", "", s, flags=re.M)
-    s = re.sub(r"^\|\}$", "", s, flags=re.M)
-    s = re.sub(r"^\|-.*$", "", s, flags=re.M)
-    s = re.sub(r"^[|!]\s*(?:[^|\n]*\|)?\s*", "| ", s, flags=re.M)
-    s = re.sub(r"\|\|", " | ", s)
+    # Attributed cells look like template fields until the table has been rendered.
+    s = RE_TABLE.sub(_wiki_table, s)
+    s = re.sub(r"(?m)^[ \t]*(?:\{\|[^\n]*|\|\}|\|-.*)$", "", s)
+    s = re.sub(r"(?m)^\|[ \t]*[a-z0-9_]+[ \t]*=[^|\n]*$", "", s)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = RE_NUMBERED_LIST.sub(_numbered_list, s)
     # Headings == H == -> ## H
     s = re.sub(r"^====\s*(.+?)\s*====$", r"#### \1", s, flags=re.M)
     s = re.sub(r"^===\s*(.+?)\s*===$", r"### \1", s, flags=re.M)
     s = re.sub(r"^==\s*(.+?)\s*==$", r"## \1", s, flags=re.M)
-    s = re.sub(r"[ \t]+", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
 
     # Place compact infobox key-value facts right AFTER the opening lead paragraph so chunk 0
     # is always the clean encyclopedic definition and infoboxes never crowd out lead prose.
     if infobox_lines:
         clean_ib = []
-        for ln in infobox_lines[:50]:
+        for key, ln in infobox_lines[:50]:
             ln = RE_WIKILINK.sub(r"\1", RE_EXTLINK.sub(lambda m: m.group(1) or "", RE_HTML_TAG.sub(" ", ln)))
             ln = re.sub(r"\s+", " ", ln.replace("'''", "").replace("''", "")).strip()
-            if ln and not ln.endswith(":"):
-                clean_ib.append(ln)
+            if ln:
+                clean_ib.append(f"{key}: {_compact_value(ln)}")
         if clean_ib:
             ib_block = "## Infobox\n" + "\n".join(clean_ib)
             parts_p = s.split("\n\n", 1)
@@ -359,12 +553,19 @@ def clean_wikitext(wt: str) -> str:
     return s.strip()
 
 
-def _parse_pages(raw_json: bytes, objective: str, excerpt_chars: int) -> list[dict]:
+def _title_key(title: str) -> str:
+    return " ".join(title.partition("#")[0].replace("_", " ").casefold().split())
+
+
+def _parse_pages(
+    raw_json: bytes, objective: str, excerpt_chars: int, *, objectives: dict[str, str] | None = None,
+) -> list[dict]:
     try:
         data = json.loads(raw_json)
     except ValueError:
         return []
     qdata = data.get("query") or {}
+    by_title = {_title_key(k): v for k, v in (objectives or {}).items()}
     # Preserve Wikipedia redirect aliases (e.g. "James Brain" -> "Jimmy Brain",
     # "Anna Yuryevna Netrebko" -> "Anna Netrebko", "Kamaʻehuakanaloa" -> "Kamaʻehuakanaloa Seamount").
     aliases_by_to: dict[str, list[str]] = {}
@@ -392,15 +593,28 @@ def _parse_pages(raw_json: bytes, objective: str, excerpt_chars: int) -> list[di
         if not wt or len(wt) < 80:
             continue
         is_disambig = bool(RE_DISAMBIG.search(wt[:1200]))
-        cleaned = clean_wikitext(wt)
+        body = _article_body(wt)
+        links = _body_links(body)
+        cleaned = _clean_body(body)
         if not cleaned:
             continue
-        focused, matched, cov = content.focus_with_coverage(cleaned, objective, excerpt_chars, include_lead=True)
+        focus = objective
+        if by_title:
+            # MediaWiki may normalize a request before redirecting it. Prefer the
+            # resolved title, then walk back through redirect and normalization sources.
+            names = [title]
+            for name in names:
+                key = _title_key(name)
+                if key in by_title:
+                    focus = by_title[key]
+                    break
+                names.extend(a for a in aliases_by_to.get(name, ()) if a not in names)
+        focused, matched, cov = content.focus_with_coverage(cleaned, focus, excerpt_chars, include_lead=True)
         # Compute predicate coverage: fraction of NON-title content tokens (plus ALL codes/numbers)
         # from the query that appear in the focused excerpt. Prevents false early-commit when a
         # Wikipedia article matches the entity name but lacks the specific asked-for attribute.
         title_toks = set(content.tokens(title))
-        obj_toks = [w for w in content.tokens(objective) if w not in CIRRUS_FILLER]
+        obj_toks = [w for w in content.tokens(focus) if w not in CIRRUS_FILLER]
         pred_toks = {w for w in obj_toks if w not in title_toks and (len(w) >= 4 or any(c.isdigit() for c in w))}
         ex_toks = set(content.tokens(focused))
         ex_stems = {content._stem(w) for w in ex_toks if len(w) >= 6}
@@ -418,7 +632,7 @@ def _parse_pages(raw_json: bytes, objective: str, excerpt_chars: int) -> list[di
         else:
             pred_cov = 0.0
         tl = title.lower()
-        obj_l = objective.lower()
+        obj_l = focus.lower()
         is_generic_list = (
             (tl.startswith("list of ") and "list" not in obj_l)
             or (tl.endswith("(surname)") and "surname" not in obj_l)
@@ -436,6 +650,7 @@ def _parse_pages(raw_json: bytes, objective: str, excerpt_chars: int) -> list[di
             "title": f"{title} - Wikipedia",
             "wiki_title": title,
             "wiki_aliases": aliases_by_to.get(title, []),
+            "_wiki_links": links,
             "snippet": snippet,
             "source": "en.wikipedia.org",
             "published_at": None,
@@ -559,6 +774,115 @@ RELAXED_GENERIC = frozenset((
     "wife", "husband", "mother", "father", "parents", "retired", "died", "born", "military",
     "service", "press", "release", "resigned", "resignation", "appointed", "former",
 ))
+
+
+_GENERIC_LINKS = frozenset((
+    "united states", "english language", "history", "world war ii", "human", "earth", "internet",
+    "smartphone", "country", "city", "music", "film", "television", "book", "album", "university",
+))
+_MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+_NON_TARGET = re.compile(
+    r"(?:lists? of |index of |outline of |timeline of |disambiguation$|.* \(disambiguation\)$)"
+    r"|(?:\d{3,4}|\d+(?:st|nd|rd|th) century(?: bc| bce| ce)?"
+    rf"|(?:{_MONTH} \d{{1,2}}|\d{{1,2}} {_MONTH})(?:,? \d{{3,4}})?|{_MONTH} \d{{3,4}}|\d{{4}}-\d{{2}}-\d{{2}})$"
+)
+
+# Use the same vocabulary for prose predicates and infobox keys.
+_RELATION = {
+    word: group.split()[0]
+    for group in (
+        "founder founders founded", "spouse spouses wife husband married", "director directors directed",
+        "author authors writer writers wrote written", "parent parents father mother", "headquarters headquartered",
+        "location located", "river rivers", "capital", "birthplace birth born", "alma mater",
+        "successor succeeded", "predecessor preceded", "language languages", "country countries",
+        "label labels", "club clubs", "team teams", "composer composed", "creator created",
+    )
+    for word in group.split()
+}
+
+
+def rank_clue_links(
+    wiki_rows: list[dict], query: str, *, seen_titles: set[str] | None = None, limit: int = 4,
+) -> list[tuple[str, str]]:
+    """Rank outgoing articles by local evidence and focus each follow-up on the remaining question."""
+    if not wiki_rows or limit <= 0:
+        return []
+    sources = {
+        _title_key(name) for row in wiki_rows
+        for name in (row.get("wiki_title"), *(row.get("wiki_aliases") or [])) if name
+    }
+    seen = sources | {_title_key(t) for t in seen_titles or ()}
+    source_words = set(content.tokens(" ".join(sources)))
+    terms = [w for w in dict.fromkeys(content.tokens(query)) if w not in source_words and w not in STOP_START_LOWER]
+    if not terms:
+        return []
+    visible = set(content.tokens(" ".join(ex for r in wiki_rows for ex in r.get("excerpts") or ())))
+    missing = set(terms) - visible
+    proper = {_title_key(t) for t in extract_entity_queries(query, limit=8)} - seen
+    anchors = set(content.tokens(" ".join(proper)))
+    clues = {_RELATION.get(w, w) for w in terms}
+    roles = {_RELATION[w] for w in terms if w in _RELATION}
+    strong = (roles - {"birthplace", "country", "location"}) | {
+        w for w in terms if w in anchors or w.isdigit()
+        or (len(w) >= 6 and w not in CIRRUS_FILLER and w not in RELAXED_GENERIC)
+    }
+    # Search only for query terms and their relational equivalents in each context.
+    needles = clues | {w for w, role in _RELATION.items() if role in roles}
+    match_clues = re.compile(r"\b(?:" + "|".join(map(re.escape, needles)) + r")\b")
+    weights = {w: 1 if w in RELAXED_GENERIC or w in CIRRUS_FILLER else 2 for w in clues}
+    weights.update(dict.fromkeys(strong, 3))
+
+    def evidence(context: str, in_box: bool) -> tuple[int, set[str], bool]:
+        lower = context.lower().replace("_", " ")
+        hits = {_RELATION.get(w, w) for w in match_clues.findall(lower)}
+        field = False
+        if roles and (in_box or lower.startswith("|")):
+            parts = re.split(r"[:=|]", lower.lstrip("| "), maxsplit=1)
+            if len(parts) > 1:
+                # Numbered fields such as founder1 and clubs2 carry the same relation.
+                keys = parts[0].rstrip("0123456789 ").split()
+                matched = roles.intersection(_RELATION.get(k) for k in keys)
+                hits.update(matched)
+                field = bool(matched)
+        # A matching field or one distinctive clue suffices. Common words need support.
+        return 5 * field + sum(weights[w] for w in hits), hits, field
+
+    best: dict[str, tuple[int, str, set[str]]] = {}
+    supporting: dict[str, set[str]] = {}
+    for row in wiki_rows:
+        source = _title_key(row.get("wiki_title") or "")
+        contexts = {}
+        for link in row.get("_wiki_links") or ():
+            context = link.get("context") or ""
+            in_box = bool(link.get("in_infobox"))
+            if (context, in_box) not in contexts:
+                contexts[context, in_box] = evidence(context, in_box)
+            score, hits, field = contexts[context, in_box]
+            if not hits:
+                continue
+            dest = link.get("dest") or ""
+            key = _title_key(dest)
+            if not key or key in seen or _NON_TARGET.match(key) or (":" in key and RE_NON_ARTICLE.match(key)):
+                continue
+            if key in _GENERIC_LINKS and not (field and in_box):
+                continue
+            display = link.get("display")
+            if key in proper or (display and display != dest and _title_key(display) in proper):
+                score += 2
+            if score < 3:
+                continue
+            supporting.setdefault(key, set()).add(source)
+            if key not in best or score > best[key][0]:
+                best[key] = score, dest, hits
+
+    ranked = sorted(best, key=lambda k: best[k][0] + 2 * (len(supporting[k]) - 1), reverse=True)
+    result = []
+    for key in ranked[:limit]:
+        _, dest, hits = best[key]
+        remaining = [w for w in terms if _RELATION.get(w, w) not in hits]
+        focus = [w for w in remaining if w in missing] or remaining or terms
+        result.append((dest, " ".join([dest, *focus])))
+    return result
 
 
 def cirrus_relaxed_query(query: str, limit: int = 4) -> str:
@@ -724,7 +1048,7 @@ async def search_wikipedia(
                 except Exception:
                     body = None
                 if isinstance(body, (bytes, bytearray)):
-                    for row in _parse_pages(body, objective, excerpt_chars):
+                    for row in await asyncio.to_thread(_parse_pages, body, objective, excerpt_chars):
                         c = row["canonical_url"]
                         if c not in merged:
                             merged[c] = row
@@ -768,8 +1092,9 @@ async def fetch_wikipedia_titles(
     excerpt_chars: int,
     *,
     timeout: float = 1.5,
+    objectives: dict[str, str] | None = None,
 ) -> dict[str, dict]:
-    """Batch-fetch up to 4 Wikipedia articles by title in ONE ~70ms MediaWiki API call."""
+    """Batch-fetch up to four articles. Resolved titles or request aliases may override objective."""
     clean_titles = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))[:4]
     if not clean_titles:
         return {}
@@ -787,7 +1112,7 @@ async def fetch_wikipedia_titles(
     if not body:
         return {}
     out: dict[str, dict] = {}
-    for row in _parse_pages(body, objective, excerpt_chars):
+    for row in await asyncio.to_thread(_parse_pages, body, objective, excerpt_chars, objectives=objectives):
         out[row["canonical_url"]] = row
         if wt := row.get("wiki_title"):
             out[wt.lower().replace(" ", "_")] = row

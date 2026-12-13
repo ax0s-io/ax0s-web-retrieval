@@ -43,7 +43,7 @@ class Settings:
     wikipedia_fast_path: bool = True  # parallel MediaWiki API fast-path when excerpts=True
     keenable_enabled: bool = True  # official Keenable search API (keyless public or optional API key)
     keenable_api_key: str = ""  # optional free-tier key (100k req/mo); empty uses keyless public endpoint
-    keenable_mode: str = "pro"  # pro (auto-realtime on recency) | realtime | auto
+    keenable_mode: str = "auto"  # auto (single-hop questions -> realtime + pro escalation; keyword/agent/multi-hop -> pro) | pro | realtime
     fetch_concurrency: int = 24
     host_concurrency: int = 1  # simultaneous requests to one host
     domain_interval: float = 1.0  # minimum seconds between request starts to one host

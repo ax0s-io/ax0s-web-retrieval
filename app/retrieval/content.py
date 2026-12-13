@@ -281,8 +281,8 @@ def meta_refresh_target(html: str, base_url: str) -> str | None:
 # Note: <form> is NOT dropped unconditionally because ASP.NET WebForms wraps the entire <body> in
 # one <form>; small sign-up/search forms are stripped separately below.
 CHROME = (
-    "//script|//style|//noscript|//svg|//template|//iframe|//nav|//header|//footer|//aside"
-    "|//*[@role='navigation' or @role='banner' or @role='contentinfo' or @aria-hidden='true' or @hidden]"
+    "//script|//style|//noscript|//svg|//template|//iframe|//nav|//footer|//aside"
+    "|//*[@role='navigation' or (@role='banner' and not(self::header)) or @role='contentinfo' or @aria-hidden='true' or @hidden]"
     "|//a[contains(concat(' ', @class, ' '), ' headerlink ') or normalize-space()='¶']"  # heading permalinks
 )
 # Small cookie/consent banners and div-based site chrome (sidebars, nav menus, related posts,
@@ -360,7 +360,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
                 continue
             try:
                 data = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             stack = data if isinstance(data, list) else [data]
             while stack:
@@ -384,10 +384,18 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
                         author = a.strip() or None
 
     if not date:
+        # An inline date can describe a historical event rather than publication.
+        header_date = None
         for t in tree.xpath(".//time[@datetime] | .//relative-time[@datetime]"):
-            if m := DATE_ISO.search(t.get("datetime") or ""):
+            if not (m := DATE_ISO.search(t.get("datetime") or "")):
+                continue
+            key = (t.get("itemprop") or t.get("property") or "").lower()
+            if "pubdate" in t.attrib or key in META_DATE_KEYS:
                 date = m.group(1)
                 break
+            if not key and not header_date and t.xpath("ancestor::header"):
+                header_date = m.group(1)
+        date = date or header_date
 
     for lnk in tree.xpath(".//head/link[@rel='canonical']"):
         if href := (lnk.get("href") or "").strip():
@@ -484,53 +492,160 @@ def _has_article_prose(tree: lxml.html.HtmlElement) -> bool:
     return prose_ps >= 2 and prose_chars >= 400
 
 
-def _extract_embedded_json(tree: lxml.html.HtmlElement) -> str:
-    """Recover readable page text from __NEXT_DATA__ or JSON-LD when the HTML body is an empty
-    JS shell (e.g. Next.js SSR data blobs). Returns empty string unless substantial prose exists."""
+STATE_ASSIGNMENT = re.compile(r"^(?:window\.)?__(?:INITIAL_STATE|NUXT)__\s*=\s*")
+ARTICLE_ARRAY_FIELDS = ("articleBody", "paragraphs", "body", "content")
+ARTICLE_TYPES = frozenset(("Article", "NewsArticle", "BlogPosting", "TechArticle", "ScholarlyArticle"))
+
+
+def _article_nodes(data):
+    """Follow only known page wrappers, never account/config trees or collections of posts."""
+    stack = [("", data)]
+    while stack:
+        key, obj = stack.pop()
+        if isinstance(obj, list) and len(obj) == 1:
+            obj = obj[0]
+        if not isinstance(obj, dict):
+            continue
+        yield obj, key in ("article", "post")
+        for field in ("state", "data", "props", "pageProps", "page", "article", "post"):
+            if field in obj:
+                stack.append((field, obj[field]))
+
+
+def _article_text(body: str) -> str:
+    if "<" in body and ">" in body:
+        fragment = parse_tree(f"<div>{body}</div>")
+        if fragment is None:
+            return ""
+        _strip_chrome(fragment)
+        body = " ".join(fragment.itertext())
+    return HTML_SPACE.sub(" ", body).strip()
+
+
+def _article_paragraphs(obj: dict, thin_chars: int, named: bool = False) -> str:
+    """Accept one complete bounded array of prose, never a prefix of mixed application data."""
+    types = obj.get("@type", [])
+    if not isinstance(types, list):
+        types = [types]
+    typed = any(isinstance(t, str) and t.rsplit("/", 1)[-1] in ARTICLE_TYPES for t in types)
+    if types and not typed:
+        return ""
+    fields = ARTICLE_ARRAY_FIELDS if named or typed else ("articleBody",)
+    for field in fields:
+        values = obj.get(field)
+        if not isinstance(values, list) or not 1 <= len(values) <= 80:
+            continue
+        if not all(isinstance(v, str) for v in values) or sum(map(len, values)) > 100_000:
+            continue
+        paragraphs = [_article_text(v) for v in values]
+        if any(len(p) < 20 or " " not in p or p.startswith(("{", "[", "/", "http:", "https:"))
+               for p in paragraphs):
+            continue
+        body = "\n\n".join(paragraphs)
+        if text_len(body) >= thin_chars:
+            return body
+    return ""
+
+
+def _state_article(tree: lxml.html.HtmlElement, thin_chars: int) -> str:
+    """Read literal JSON only. Never walk arbitrary application state (accounts,
+    configuration, related posts) looking for strings that resemble prose."""
+    remaining = 2_000_000
+    for script in tree.xpath(".//script[not(@src)]"):
+        raw = (script.text or "").strip()
+        if not raw or len(raw) > remaining or script.get("id") == "__NEXT_DATA__":
+            continue
+        if match := STATE_ASSIGNMENT.match(raw):
+            raw = raw[match.end():].removesuffix(";")
+        elif script.get("type") != "application/json":
+            continue
+        remaining -= len(raw)
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        for obj, named in _article_nodes(data):
+            if paragraphs := _article_paragraphs(obj, thin_chars, named):
+                return paragraphs
+            body = obj.get("articleBody")
+            if not body and named:
+                body = obj.get("body") or obj.get("content")
+            if isinstance(body, str) and len(body) >= thin_chars:
+                body = _article_text(body)
+                if text_len(body) >= thin_chars and not body.startswith(("{", "[", "http:", "https:")):
+                    return body
+    return ""
+
+
+def _extract_embedded_json(tree: lxml.html.HtmlElement, thin_chars: int = 200) -> str:
+    """Recover public page text from structured data when the HTML body is a JS shell."""
     parts: list[str] = []
     seen: set[str] = set()
 
-    def push(val: str, heading: bool = False):
+    def push(val: str, heading: bool = False, minimum: int = 20):
         s = HTML_SPACE.sub(" ", val).strip()
-        if len(s) < 20 or s in seen:
+        if len(s) < (5 if heading else minimum) or s in seen:
             return
         # Skip URLs, code/CSS/path tokens, and raw JSON strings.
-        if s.startswith(("http://", "https://", "/", "{", "[")) or " " not in s:
+        if s.startswith(("http://", "https://", "/", "{", "[")) or (" " not in s and not heading):
             return
         seen.add(s)
         parts.append(f"## {s}" if heading else s)
 
     # 1. JSON-LD articleBody / description / mainEntity
-    for sc in tree.xpath(".//script[@type='application/ld+json']"):
+    for sc in tree.xpath(".//script[@type='application/ld+json' and not(@src)]"):
         raw = (sc.text or "").strip()
         if not raw or len(raw) > 500_000:
             continue
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        stack = data if isinstance(data, list) else [data]
+        stack = [data]
         while stack:
             obj = stack.pop()
+            if isinstance(obj, list):
+                stack.extend(reversed(obj))
+                continue
             if not isinstance(obj, dict):
                 continue
-            if isinstance(obj.get("@graph"), list):
-                stack.extend(obj["@graph"])
+            for field in ("@graph", "mainEntity", "acceptedAnswer"):
+                if field in obj:
+                    stack.append(obj[field])
+            if ("acceptedAnswer" in obj or obj.get("@type") == "Product") and isinstance(obj.get("name"), str):
+                push(obj["name"], heading=True)
+            if obj.get("@type") == "Product" and "offers" in obj:
+                stack.append(obj["offers"])
+            if obj.get("@type") == "Offer":
+                price, currency = obj.get("price"), obj.get("priceCurrency")
+                if isinstance(price, (int, float, str)) and isinstance(currency, str):
+                    availability = obj.get("availability")
+                    status = availability.rsplit("/", 1)[-1] if isinstance(availability, str) else ""
+                    push(f"{price} {currency} {status}", minimum=3)
             if isinstance(obj.get("headline"), str):
                 push(obj["headline"], heading=True)
             for k in ("articleBody", "text", "description"):
                 if isinstance(obj.get(k), str):
                     push(obj[k])
+            if body := _article_paragraphs(obj, thin_chars):
+                # Hydration often repeats this same article. Keep just one bounded body.
+                return "\n\n".join([*parts, body])
 
     # 2. Next.js __NEXT_DATA__ payload
-    nd = tree.xpath(".//script[@id='__NEXT_DATA__']")
+    nd = tree.xpath(".//script[@id='__NEXT_DATA__' and not(@src)]")
     if nd and (raw := (nd[0].text or "").strip()) and len(raw) <= 2_000_000:
         try:
             payload = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             payload = None
-        if isinstance(payload, dict):
-            page_props = (payload.get("props") or {}).get("pageProps")
+        if isinstance(payload, dict) and isinstance(payload.get("props"), dict):
+            page_props = payload["props"].get("pageProps")
+            for obj, named in _article_nodes(page_props):
+                if body := _article_paragraphs(obj, thin_chars, named):
+                    title = obj.get("headline") or obj.get("title")
+                    if isinstance(title, str):
+                        push(title, heading=True)
+                    return "\n\n".join([*parts, body])
             skip_keys = frozenset((
                 "cookies", "cookie", "consent", "privacy", "legal", "footer", "header",
                 "navigation", "nav", "menu", "menus", "seo", "meta", "locale", "locales",
@@ -564,16 +679,23 @@ def _extract_embedded_json(tree: lxml.html.HtmlElement) -> str:
                             continue
                         stack.append((v, k, depth + 1))
                 elif isinstance(cur, list):
+                    # The guarded article path above owns these fields. Generic traversal
+                    # must not re-admit mixed, oversized or unrelated paragraph arrays.
+                    if key in ARTICLE_ARRAY_FIELDS:
+                        continue
                     for item in reversed(cur[:80]):
                         stack.append((item, key, depth + 1))
 
-    # 3. Next.js App Router RSC flight chunks (`self.__next_f.push([1,"..."])`)
-    if not parts:
+    if text_len("\n\n".join(parts)) < thin_chars:
+        if body := _state_article(tree, thin_chars):
+            return body
+
+        # Next.js App Router RSC flight chunks (`self.__next_f.push([1,"..."])`)
         for sc in tree.xpath(".//script"):
             raw = sc.text or ""
             if "__next_f.push" not in raw or len(raw) > 500_000:
                 continue
-            for m in re.finditer(r'__next_f\.push\(\[1,"((?:\\.|[^"\\]){20,})"\]\)', raw):
+            for m in re.finditer(r'__next_f\.push\(\[1,\s*"((?:\\.|[^"\\]){20,})"\]\)', raw):
                 try:
                     chunk = json.loads(f'"{m.group(1)}"')
                 except ValueError:
@@ -588,22 +710,10 @@ def _extract_embedded_json(tree: lxml.html.HtmlElement) -> str:
     return "\n\n".join(parts)
 
 
-def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
-    # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
-    for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
-        if hdr.xpath(".//h1|.//h2|.//h3") and not hdr.xpath(".//nav|.//*[@role='navigation']"):
-            hdr.drop_tag()
-    # Strip small forms (search/newsletter/login); unwrap whole-page WebForms <form> wrappers so
-    # html_to_markdown doesn't drop their contents.
-    for form in tree.xpath("//form"):
-        if form.getparent() is None:
-            continue
-        if (len(form.text_content().strip()) < 500
-                and not form.xpath(".//h1|.//h2|.//article|.//main|.//table|.//pre")
-                and len(form.xpath(".//p")) < 3):
-            form.drop_tree()
-        else:
-            form.drop_tag()
+HIDDEN_STYLE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.I)
+
+
+def _strip_chrome(tree: lxml.html.HtmlElement) -> None:
     # Strip cookie/consent overlays and div-based sidebars/menus/share/related/comment widgets
     # without touching containers that wrap real content.
     doomed = []
@@ -622,15 +732,83 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
     for node in tree.xpath(CHROME):
         if node.getparent() is not None:
             node.drop_tree()
-    tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
+    for node in tree.xpath("//*[@style]"):
+        if node.getparent() is not None and HIDDEN_STYLE.search(node.get("style")):
+            node.drop_tree()
+
+
+def _drop_hidden_microdata(tree: lxml.html.HtmlElement) -> None:
+    # Publishers sometimes repeat the entire article in hidden schema.org
+    # scopes. They are metadata, not additional chunks of the article body.
+    for node in tree.xpath("//*[@itemscope and (@hidden or @aria-hidden='true' or @style)]"):
+        if ("hidden" in node.attrib or node.get("aria-hidden") == "true"
+                or HIDDEN_STYLE.search(node.get("style", ""))):
+            if node.getparent() is not None:
+                node.drop_tree()
+
+
+def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
+    # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
+    for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
+        if ("hidden" not in hdr.attrib and hdr.get("aria-hidden") != "true"
+                and hdr.xpath(".//h1|.//h2|.//h3") and not hdr.xpath(".//nav|.//*[@role='navigation']")):
+            hdr.drop_tag()
+    # Strip small forms (search/newsletter/login); unwrap whole-page WebForms <form> wrappers so
+    # html_to_markdown doesn't drop their contents.
+    for form in tree.xpath("//form"):
+        if form.getparent() is None:
+            continue
+        if (len(form.text_content().strip()) < 500
+                and not form.xpath(".//h1|.//h2|.//article|.//main|.//table|.//pre")
+                and len(form.xpath(".//p")) < 3):
+            form.drop_tree()
+        else:
+            form.drop_tag()
+    _strip_chrome(tree)
+    # Broken markup can put the entire main region inside a site header. Strip
+    # headers inside the sole visible main, not its ancestors: we emit only main.
     mains = tree.xpath("//main|//*[@role='main']")
+    scope = mains[0] if len(mains) == 1 else tree
+    for hdr in scope.xpath(".//header"):
+        hdr.drop_tree()
+    if len(mains) > 1:
+        mains = tree.xpath("//main|//*[@role='main']")
+    tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
     root = mains[0] if len(mains) == 1 else tree.find("body")
     if root is None:
         root = tree
     _trim_edge_nav(root)
     page = lxml.html.tostring(root, encoding="unicode")
     md = html_to_markdown.convert(page).content
-    return BLANKS.sub("\n\n", md).strip()
+    return _trim_leading_link_bars(BLANKS.sub("\n\n", md).strip())
+
+
+BAR_LINK = re.compile(r"\[([^\]\n]{1,30})\]\([^#)\n]+\)")
+BLOCK_MARKER = re.compile(r"^[ \t]*(?:#{1,6}\s|```|~~~|>|\||(?:[-+*]|\d+[.)])\s)", re.M)
+COPYRIGHT_LINE = re.compile(r"(?:©|\(c\)|copyright\b|all rights reserved\b)", re.I)
+
+
+def _trim_leading_link_bars(md: str) -> str:
+    """Leave indexes, in-body links and fragment tables of contents intact."""
+    if len(md) < 1200 or md.count("](") < 5:
+        return md
+    blocks = md.split("\n\n")
+
+    def prose(block: str) -> bool:
+        return _is_prose_block(block) and ("\n" in block or not COPYRIGHT_LINE.match(block))
+
+    drop = set()
+    for i, block in enumerate(blocks):
+        if BLOCK_MARKER.search(block) or prose(block):
+            break
+        if "\n" in block or not block.startswith("[") or BAR_LINK.sub("", block).strip():
+            continue
+        labels = BAR_LINK.findall(block)
+        if len(labels) >= 5 and sum(map(len, labels)) <= 16 * len(labels):
+            drop.add(i)
+    if drop and sum(prose(b) and not BLOCK_MARKER.search(b) for b in blocks) >= 2:
+        return "\n\n".join(b for i, b in enumerate(blocks) if i not in drop)
+    return md
 
 
 def page_markdown(html: bytes | str, url: str) -> str:
@@ -643,7 +821,7 @@ def page_markdown(html: bytes | str, url: str) -> str:
     return _page_markdown_tree(tree, url)
 
 
-PAGE_LINK = re.compile(r"\[([^\]]*)\]\((?!#)[^)]*\)")
+PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\((?!#)[^)]*\)")
 
 
 def link_share(md: str) -> float:
@@ -662,7 +840,44 @@ def text_len(md: str) -> int:
     return len(re.sub(r"[|\-\s]+", " ", LINK_TARGET.sub("]", md)))
 
 
-MOUNT = re.compile(rb"""<(div|main|section)\b[^>]*\bid=["']?(root|app|__next|__nuxt|svelte|main-app)\b[^>]*>\s*</\1>|<app-root""", re.I)
+MOUNT = re.compile(rb"""<(div|main|section)\b[^>]{0,1024}\bid\s*=\s*["']?(root|app|__next|__nuxt|svelte|main-app)\b[^>]{0,1024}>\s*</\1>|<app-root""", re.I)
+PASS_INPUT = re.compile(rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b""", re.I)
+ACCESS_WALL = re.compile(
+    rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b|"isAccessibleForFree"\s*:\s*"?false\b"""
+    rb"|\b(?:log(?:ged)?\s*in|sign(?:ed)?\s*in|subscribe)\b[^<>.]{0,48}?\s+to\s+(?:continue|read|view|access|see)\b"
+    rb"|<(?:h1|title)\b[^>]{0,1024}>\s*(?:log\s*in|sign\s*in)\s*</",
+    re.I,
+)
+EMBEDDED_WALL = re.compile(
+    ACCESS_WALL.pattern
+    + rb"""|["']?isAccessibleForFree["']?\s*:\s*["']?false\b"""
+    + rb"""|["']?(?:isPremium|paywall|requiresSubscription)["']?\s*:\s*true\b"""
+    + rb"""|["']?contentTier["']?\s*:\s*["']locked["']"""
+    + rb"""|<meta\b[^>]{0,1024}\b(?:itemprop\s*=\s*["']?isAccessibleForFree["']?[^>]{0,1024}\bcontent\s*=\s*["']?false\b|content\s*=\s*["']?false\b[^>]{0,1024}\bitemprop\s*=\s*["']?isAccessibleForFree["']?)"""
+    + rb"""|\b(?:subscribers?|members?)[ -]only\b""",
+    re.I,
+)
+ACCESS_WALL_NO_PASS = re.compile(
+    rb""""isAccessibleForFree"\s*:\s*"?false\b"""
+    rb"|\b(?:log(?:ged)?\s*in|sign(?:ed)?\s*in|subscribe)\b[^<>.]{0,48}?\s+to\s+(?:continue|read|view|access|see)\b"
+    rb"|<(?:h1|title)\b[^>]{0,1024}>\s*(?:log\s*in|sign\s*in)\s*</",
+    re.I,
+)
+
+
+def _has_body_access_wall(tree, raw: bytes) -> bool:
+    """True when a login/paywall sits in page content, ignoring header/nav login bars."""
+    if ACCESS_WALL_NO_PASS.search(raw):
+        return True
+    if not PASS_INPUT.search(raw):
+        return False
+    if tree is None:
+        return True
+    return bool(tree.xpath("//input[translate(@type,'PASSWORD','password')='password' and not(ancestor::header or ancestor::nav or ancestor::footer or ancestor::aside)]"))
+LOADING = re.compile(
+    rb">\s*(?:loading\b|please wait\b|redirecting\b|(?:please )?enable javascript\b"
+    rb"|you(?:'re| are| will be) (?:being )?redirected\b)", re.I,
+)
 NOSCRIPT_JS = re.compile(rb"<noscript[\s\S]{0,400}?javascript", re.I)
 INLINE_SCRIPT = re.compile(rb"<script\b[^>]*>([\s\S]*?)</script>", re.I)
 
@@ -674,8 +889,43 @@ def looks_js_shell(html: bytes | str, text_chars: int, thin: int = 200) -> bool:
     if text_chars >= thin:
         return False
     raw = html.encode() if isinstance(html, str) else html
-    inline = sum(len(m) for m in INLINE_SCRIPT.findall(raw[:2_000_000]))
-    return bool(MOUNT.search(raw) or NOSCRIPT_JS.search(raw) or inline >= 2000 or raw.lower().count(b"<script") >= 4)
+    if MOUNT.search(raw) or NOSCRIPT_JS.search(raw) or LOADING.search(raw) or ACCESS_WALL_NO_PASS.search(raw):
+        return True
+    if PASS_INPUT.search(raw):
+        if _has_body_access_wall(parse_tree(decode(raw[:2_000_000])), raw):
+            return True
+    script_count = raw.lower().count(b"<script")
+    if script_count < 4 and sum(len(m) for m in INLINE_SCRIPT.findall(raw[:2_000_000])) < 2000:
+        return not text_chars and script_count > 0
+    # Analytics and inline data are common even on complete, short pages.
+    # Require substantial evidence in the body itself, not a 45-char error/redirect stub.
+    if text_chars < 40 or looks_blocked(html, thin):
+        return True
+    tree = parse_tree(decode(raw[:2_000_000]))
+    if tree is None:
+        return True
+    _strip_chrome(tree)
+    for node in tree.xpath("//head|//header|//form|//button|//*[@role='dialog' or @role='alert']"):
+        if node.getparent() is not None:
+            node.drop_tree()
+    mains = tree.xpath("//main|//*[@role='main']")
+    root = mains[0] if len(mains) == 1 else tree
+    labels = set()
+    for link in root.xpath(".//a"):
+        href = link.get("href", "").strip()
+        label = " ".join(link.text_content().split())
+        if label and href and not href.lower().startswith(("#", "javascript:")):
+            labels.add(label)
+        link.drop_tree()
+    copy_text = " ".join(" ".join(root.itertext()).split())
+    words = len(WORD.findall(copy_text))
+    if len(labels) >= 3:
+        # A directory has descriptive entries; a contact card may have just
+        # a name and job title followed by several short profile links.
+        if (len(mains) == 1 and sum(map(len, labels)) >= 40) or (len(copy_text) >= 16 and words >= 3):
+            return False
+    structured = len(mains) == 1 or root.xpath(".//article|.//p|.//dd")
+    return not structured or len(copy_text) < 60 or words < 6
 
 
 FRONTMATTER = re.compile(r"\A(?:<!--[\s\S]*?-->\s*)*---\r?\n[\s\S]*?\r?\n---\r?\n*")
@@ -884,6 +1134,15 @@ def _normalize_article_tree(tree: lxml.html.HtmlElement) -> bool:
 
     Returns True when a primary article-body selector matched (strong signal of an article page).
     """
+    _drop_hidden_microdata(tree)
+    # An inline profile link may have a hover card with a list of unrelated
+    # headlines between two more copies of the same profile link.
+    for card in tree.xpath("//span/a[@href]/following-sibling::*[1][self::span]"):
+        href = card.getprevious().get("href")
+        links = card.xpath(".//a")
+        if len(links) >= 3 and href and href == links[0].get("href") == links[-1].get("href"):
+            card.drop_tree()
+
     # 1. Drop nested <article> recommendation cards inside a prose-bearing outer <article>.
     for nested in tree.xpath("//article//article"):
         if nested.getparent() is not None:
@@ -1009,6 +1268,8 @@ def extract_html(
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     tree = parse_tree(cleaned)
     embedded = ""
+    discussion = False
+    links = 0.0
     has_prose = False
     prose_ps = 0
     prose_chars = 0
@@ -1026,6 +1287,12 @@ def extract_html(
         has_prose = prose_ps >= 2 and prose_chars >= 400
         mains = tree.xpath("//main|//*[@role='main']")
         has_main = len(mains) == 1
+        if has_main:
+            discussion = any(
+                re.search(r"(?:^|[\s_-])(?:thread|discussion|forum)(?:$|[\s_-])", node.get("class", ""), re.I)
+                or node.get("itemtype", "").endswith("/DiscussionForumPosting")
+                for node in (mains[0], *mains[0].iterancestors())
+            )
         og_type = next(
             ((el.get("content") or "").strip().lower() for el in tree.xpath(".//head/meta[@property='og:type']")),
             "",
@@ -1035,25 +1302,34 @@ def extract_html(
         strict_article_meta = og_type.startswith("article") or (
             len(article_els) == 1 and og_type != "website" and prose_ps >= 3
         )
-        # Extract embedded hydration JSON before CHROME drops <script> tags, only if page may be thin.
-        if not has_prose:
-            embedded = _extract_embedded_json(tree)
     if not meta["title"]:
         m = TITLE.search(cleaned[:200_000].encode())
         meta["title"] = HTML_SPACE.sub(" ", decode(m.group(1))).strip() if m else None
 
-    # Non-prose pages (potential hubs, lists, landing/pricing pages): build page Markdown first
-    # so link-heavy hubs can skip Trafilatura cleanly.
+    # A link-heavy main can be a narrow index beside a much larger article.
+    # Compare the two extractions before treating it as the whole document.
     if tree is not None and not has_prose:
         traf_tree = copy.deepcopy(tree)
         page = _page_markdown_tree(tree, url)
         p = text_len(page)
-        links = link_share(page)
-        if p and not force_article and ((has_main and links >= hub_link_share) or links >= 0.70):
-            why = f"a list or hub page: {links:.0%} of its text is links"
-            doc = {**meta, "variants": {"article": None, "page": page}, "content": page, "backend": "page-markdown"}
-            step = {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page", "why": why}
-            return doc, step
+        if p >= thin_chars and not force_article:
+            links = link_share(page)
+            hub = (has_main and links >= hub_link_share) or links >= 0.70
+            # Keep the fast path only when even the unfiltered document
+            # has no more text than the index already captured.
+            if hub and sum(len(s) + 1 for t in traf_tree.itertext() if (s := t.strip())) <= p:
+                why = f"a list or hub page: {links:.0%} of its text is links"
+                doc = {**meta, "variants": {"article": None, "page": page}, "content": page, "backend": "page-markdown"}
+                step = {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page", "why": why}
+                return doc, step
+        if p < thin_chars and traf_tree.find(".//script") is not None:
+            # Trafilatura itself can read JSON-LD on thin pages. Don't let
+            # either extractor promote script data behind an access wall.
+            if EMBEDDED_WALL.search(cleaned.encode()) or looks_blocked(cleaned, thin_chars):
+                for script in traf_tree.xpath(".//script"):
+                    script.drop_tree()
+            elif not force_article:
+                embedded = _extract_embedded_json(traf_tree, thin_chars)
         _normalize_article_tree(traf_tree)
         article = _trafilatura_text(traf_tree, url, favor_precision=False)
     elif tree is not None:
@@ -1112,16 +1388,29 @@ def extract_html(
     a = text_len(article)
     p = text_len(page) if page else 0
 
-    # If the DOM rendered almost nothing (JS/Next.js shell) but embedded JSON carried real content, use it.
-    if max(a, p) < thin_chars and text_len(embedded) >= thin_chars and not force_article:
+    # On shells, Trafilatura may itself return a JSON-LD description. Keep
+    # additional structured facts only when the whole description survives.
+    if (embedded and text_len(embedded) >= thin_chars
+            and (a < thin_chars or (len(embedded) > len(article) and article in embedded))):
         doc = {**meta, "variants": {"article": article, "page": embedded}, "content": embedded, "backend": "embedded-json"}
         step = {"step": "html", "article_chars": len(article), "page_chars": len(embedded), "picked": "embedded-json",
                 "why": "recovered content from embedded page JSON"}
         return doc, step
 
     why = None
-    if page:
-        links = link_share(page)
+    links = link_share(page) if page else 0
+    # Prefer article over a link-heavy page ONLY when article is dramatically larger (>2x readable text),
+    # protecting healthy link-hub pages (where links are the content) from regression to thin article text.
+    keep_article = a >= thin_chars and a > 2.0 * max(p, 1) and (p < thin_chars or links >= hub_link_share)
+    # Link-heavy replies still belong to other authors. Explicit page reads keep them.
+    if discussion and page and a >= thin_chars and any(
+        _is_prose_block(block) and block in page for block in article.split("\n\n")
+    ):
+        keep_article = True
+    # Login instructions and account links are not a recovery, but ignore header/nav login bars.
+    if a < thin_chars <= p and _has_body_access_wall(tree, cleaned.encode()):
+        keep_article = True
+    if page and not force_article and not keep_article:
         ev_a, ev_p = evidence(article), evidence(page)
         # Only fall back to whole-page Markdown for dropped structure when it's real page evidence:
         # code blocks always count; prices only on non-prose pages (pricing/catalog pages, never
@@ -1134,14 +1423,14 @@ def extract_html(
                 lost = "prices"
             elif p <= 2.5 * max(a, 1) and ev_p["table rows"] >= 6 and ev_a["table rows"] < 0.6 * ev_p["table rows"]:
                 lost = "table rows"
-        if a < thin_chars and p >= 3 * thin_chars:
+        if a < thin_chars and (p >= thin_chars or p >= max(40, 1.5 * a)):
             why = f"article extraction kept {a} of {p} text chars"
-        elif has_main and links >= hub_link_share and (not has_prose or a <= article_keep_ratio * p):
+        elif links >= 0.70 or (has_main and links >= hub_link_share):
             why = f"a list or hub page: {links:.0%} of its text is links"
-        elif has_main and a < article_keep_ratio * p:
-            why = f"article extraction kept {a} of {p} text chars"
         elif lost:
             why = f"article extraction kept {ev_a[lost]} of {ev_p[lost]} {lost}"
+        elif has_main and a < article_keep_ratio * p:
+            why = f"article extraction kept {a} of {p} text chars"
     pick = "page" if why else "article"
     doc = {**meta, "variants": {"article": article, "page": page}, "content": page if pick == "page" else article,
            "backend": "trafilatura" if pick == "article" else "page-markdown"}
@@ -1208,6 +1497,7 @@ STOP = set(
 WORD = re.compile(r"\w+", re.U)
 PROPER_OR_NUM = re.compile(r"\b(?:[A-Z][a-z]{2,}|[A-Z]{2,}|\d{2,})\b")
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])")
+NUMBERED_ITEM = re.compile(r"^\s*\d+[.)]\s+")
 
 
 def tokens(text: str) -> list[str]:
@@ -1218,23 +1508,29 @@ def _stem(w: str) -> str:
     return w[:5] if len(w) >= 6 else w
 
 
+def _table_header_end(lines: list[str]) -> int:
+    """Index after a pipe header and delimiter, with optional caption and outer pipes."""
+    for i in range(min(2, len(lines) - 2)):
+        delimiter = lines[i + 1].strip()
+        if "|" in lines[i] and "|" in delimiter and all(
+            re.fullmatch(r":?-+:?", cell.strip()) for cell in delimiter.strip("|").split("|")
+        ):
+            return i + 2
+    # Some conversions emit rows without a Markdown delimiter.
+    if len(lines) >= 3 and all(line.lstrip().startswith("|") for line in lines[:2]):
+        return 1
+    return 0
+
+
 def _split_long(para: str, target: int) -> list[str]:
     """Break oversized paragraphs or Markdown tables into target-sized pieces without mid-line cuts,
     repeating Markdown table headers on every split table chunk so column meanings are never lost."""
     if len(para) <= int(target * 1.4):
         return [para]
     lines = para.splitlines()
-    # Detect Markdown pipe table header (first pipe row + optional separator row)
-    table_header = ""
-    body_lines = lines
-    if len(lines) >= 3 and lines[0].lstrip().startswith("|") and lines[1].lstrip().startswith("|"):
-        if re.fullmatch(r"[\s|:\-]+", lines[1]):
-            table_header = f"{lines[0]}\n{lines[1]}"
-            body_lines = lines[2:]
-        else:
-            table_header = lines[0]
-            body_lines = lines[1:]
-    units = body_lines if len(lines) > 1 else SENT_SPLIT.split(para)
+    header_end = _table_header_end(lines)
+    table_header = "\n".join(lines[:header_end])
+    units = lines[header_end:] if len(lines) > 1 else SENT_SPLIT.split(para)
     out, cur = [], ""
     hdr_prefix = f"{table_header}\n" if table_header else ""
     eff_target = max(250, target - len(hdr_prefix))
@@ -1253,6 +1549,10 @@ def _split_long(para: str, target: int) -> list[str]:
     return out or [para]
 
 
+def _is_table(block: str) -> bool:
+    return block.startswith("|") or ("|" in block and bool(_table_header_end(block.split("\n", 4))))
+
+
 def chunks(text: str, target: int = 700) -> list[str]:
     """Paragraph-ish chunks of about `target` chars; a heading stays with the text below it, and
     oversized tables or walls of text split cleanly on line or sentence boundaries."""
@@ -1263,9 +1563,7 @@ def chunks(text: str, target: int = 700) -> list[str]:
             continue
         for para in _split_long(raw_para, target):
             only_heading = cur.startswith("#") and "\n" not in cur
-            cur_is_table = bool(cur) and cur.lstrip().startswith("|")
-            para_is_table = para.lstrip().startswith("|")
-            if cur and not only_heading and (len(cur) + len(para) > target or cur_is_table != para_is_table):
+            if cur and not only_heading and (len(cur) + len(para) > target or _is_table(cur) != _is_table(para)):
                 out.append(cur)
                 cur = para
             else:
@@ -1273,6 +1571,57 @@ def chunks(text: str, target: int = 700) -> list[str]:
     if cur:
         out.append(cur)
     return out
+
+
+def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[str]) -> str:
+    """Keep the best row or sentence whole, then add headers and adjacent context if they fit."""
+    lines = piece.splitlines()
+    heading = ""
+    if len(lines) > 1 and lines[0].startswith("#"):
+        heading = lines.pop(0) + "\n"
+        if not lines[0]:
+            lines.pop(0)
+    end = _table_header_end(lines)
+    header = "\n".join(lines[:end]) + "\n" if end else ""
+    # A numbered entry's position is part of the evidence, not a standalone sentence.
+    units = lines[end:] if end else [
+        s for line in lines for s in ([line] if NUMBERED_ITEM.match(line) else SENT_SPLIT.split(line))
+    ]
+    best, value = max(((i, score(unit)) for i, unit in enumerate(units)), key=lambda pair: pair[1], default=(0, 0))
+    if not value:  # only the heading matched
+        return piece[:limit]
+    hit = units[best]
+    if len(hit) > limit:
+        # One very wide cell or run-on sentence: anchor on the actual match.
+        low = hit.lower()
+        pos = next((low.index(p) for p in phrases if p in low), None)
+        if pos is None:
+            stems = {_stem(w) for w in query if len(w) >= 6}
+            pos = next((m.start() for m in WORD.finditer(low) if m[0] in query or _stem(m[0]) in stems), 0)
+        start = min(len(hit) - limit, max(0, pos - limit // 2))
+        return hit[start:start + limit]
+
+    if end == 3 and len(header) + len(hit) > limit:
+        header = header.split("\n", 1)[1]  # sacrifice the caption before column names
+    if len(header) + len(hit) > limit:
+        header = ""
+    if len(heading) + len(header) + len(hit) > limit:
+        heading = ""
+    remaining = limit - len(heading) - len(header) - len(hit)
+    left = right = best
+    while True:
+        before = left > 0 and len(units[left - 1]) + 1 <= remaining
+        after = right + 1 < len(units) and len(units[right + 1]) + 1 <= remaining
+        if not before and not after:
+            break
+        if before and (not after or best - left < right - best):
+            left -= 1
+            remaining -= len(units[left]) + 1
+        else:
+            right += 1
+            remaining -= len(units[right]) + 1
+    joiner = "\n" if len(lines) > 1 else " "
+    return heading + header + joiner.join(units[left:right + 1]).strip()
 
 
 def focus_with_coverage(
@@ -1319,8 +1668,8 @@ def focus_with_coverage(
     df = Counter(t for d in docs for t in q if t in d)
     df_s = Counter(s for ds in doc_stems for s in q_stems if s in ds) if q_stems else Counter()
     k1, b = 1.4, 0.75
-    scores: list[tuple[float, int]] = []
-    for i, d in enumerate(docs):
+
+    def score(passage: str, d: Counter, ds: Counter | None) -> float:
         length = sum(d.values()) or 1
         norm = k1 * (1 - b + b * length / avg)
         s = 0.0
@@ -1330,8 +1679,7 @@ def focus_with_coverage(
                 idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
                 weight = 1.6 if t in q_salient else 1.0
                 s += weight * idf * tf * (k1 + 1) / (tf + norm)
-        if q_stems:
-            ds = doc_stems[i]
+        if ds:
             for st in q_stems:
                 if st not in d:  # partial credit only when exact token wasn't already counted
                     tf = ds.get(st, 0)
@@ -1339,13 +1687,18 @@ def focus_with_coverage(
                         idf = math.log(1 + (n - df_s[st] + 0.5) / (df_s[st] + 0.5))
                         s += 0.45 * idf * tf * (k1 + 1) / (tf + norm)
         if s > 0 and (q_bigrams or q_phrases):
-            low = parts[i].lower()
+            low = passage.lower()
             if q_bigrams:
                 s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
             if q_phrases:
                 s += 4.5 * sum(1 for ph in q_phrases if ph in low)
-        scores.append((s, i))
+        return s
 
+    def score_unit(unit: str) -> float:
+        words = tokens(unit)
+        return score(unit, Counter(words), Counter(map(_stem, words)) if q_stems else None)
+
+    scores = [(score(p, docs[i], doc_stems[i] if q_stems else None), i) for i, p in enumerate(parts)]
     ranked = [i for s, i in sorted(scores, reverse=True) if s > 0]
     if not ranked:
         return text[:budget], False, 0.0
@@ -1359,15 +1712,17 @@ def focus_with_coverage(
         if idx in keep_set or idx < 0 or idx >= len(parts):
             return False
         piece = parts[idx]
-        need = len(piece) + (len(sep) if keep else 0)
+        # Reserve any heading before packing, even if a later neighboring hit
+        # makes it redundant. A final slice could otherwise lop off the best row.
+        h = chunk_heading[idx]
+        prefix = f"{h}\n" if h and not piece.lstrip().startswith("#") else ""
+        need = len(prefix) + len(piece) + (len(sep) if keep else 0)
         if used + need > budget:
-            if not keep:
-                keep.append(idx)
-                keep_set.add(idx)
-                parts[idx] = piece[:budget]
-                used = len(parts[idx])
-                return True
-            return False
+            if keep:
+                return False
+            parts[idx] = _focus_window(prefix + piece, budget - used, score_unit, q, q_phrases)
+            chunk_heading[idx] = ""
+            need = len(parts[idx])
         keep.append(idx)
         keep_set.add(idx)
         used += need
@@ -1418,7 +1773,7 @@ def focus_with_coverage(
         # Preserve contiguous Markdown tables and bulleted/numbered lists so multi-item answers
         # (e.g. cabinet lists, spec tables, species lists) are not cut in half.
         best_txt = parts[best].lstrip()
-        is_structured = best_txt.startswith(("|", "- ", "* ", "1. "))
+        is_structured = best_txt.startswith(("- ", "* ")) or NUMBERED_ITEM.match(best_txt) or _is_table(best_txt)
         if is_structured:
             try_add(best + 1)
             try_add(best + 2)
@@ -1447,7 +1802,7 @@ def focus_with_coverage(
             last_heading_emitted = h
         rendered.append(piece)
         prev_idx = idx
-    out = (lead_prefix + sep.join(rendered))[:budget]
+    out = lead_prefix + sep.join(rendered)
 
     # Salient-token coverage of the returned excerpt (used to judge answer completeness).
     out_toks = set(tokens(out))

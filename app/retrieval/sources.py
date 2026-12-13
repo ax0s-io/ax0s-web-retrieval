@@ -45,6 +45,12 @@ def github_raw(url: str) -> str | None:
     return None
 
 
+def is_raw_file_rewrite(original: str, target: str) -> bool:
+    """True only for the exact raw file derived from this public viewer URL."""
+    raw = github_raw(original)
+    return raw is not None and raw == target
+
+
 def rewrite_url(url: str) -> tuple[str, str] | None:
     """Deterministic rewrite of a viewer/wrapper URL to its clean export or raw file."""
     if raw := github_raw(url):

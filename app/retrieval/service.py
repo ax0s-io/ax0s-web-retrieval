@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import content, extract, scholar, sources, wiki
+from . import content, extract, multihop, routing, scholar, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .keenable import KeenableSearch
@@ -542,7 +542,8 @@ class Service:
             k: v for k, v in r.items()
             if k not in (
                 "wiki_coverage", "wiki_pred_coverage", "wiki_pred_count",
-                "wiki_disambig", "wiki_generic", "wiki_title", "wiki_aliases", "full_text",
+                "wiki_disambig", "wiki_generic", "wiki_title", "wiki_aliases",
+                "full_text", "_wiki_links",
             )
         }
 
@@ -593,6 +594,19 @@ class Service:
             ex for r in non_dab[:2] for ex in (r.get("excerpts") or [])
         ).lower()
         ex_toks = set(content.tokens(ex_text_l))
+        # Standalone numeric / model identifier guard (content.tokens drops single digits like "9" in "iPhone 9").
+        title_and_ex = f"{' '.join(names).lower()} {ex_text_l}"
+        for num in re.findall(r"\b\d+\b", query):
+            if not re.search(rf"\b{re.escape(num)}\b", title_and_ex):
+                return False
+        # Reject short current-status / premise questions when the excerpt lacks concrete local evidence
+        # or refers to superseded/historical state (e.g. "headquarters", "IPO", "still", "CEO").
+        ql = query.lower()
+        if re.search(r"\b(headquarters|hq|ceo|president|prime minister|ipo|went public|publicly traded|currently|still|does .* have|is there|release date|released)\b", ql):
+            if not re.search(r"\b(?:19|20)\d{2}\b", ex_text_l) and not re.search(r"\b(headquartered|based in|located in|went public|ipo|released)\b", ex_text_l):
+                return False
+            if re.search(r"\b(former|formerly|previously|moved|relocated|old headquarters)\b", ex_text_l):
+                return False
         # Quoted/italicized work guard: when the query asks about a specific quoted work (e.g.
         # "UMBRAGE Component Library" or *Pause*), don't short-circuit on a broader entity page
         # (e.g. WikiLeaks or P-Model) unless the quoted title matches the article OR pred_cov>=0.92.
@@ -638,6 +652,35 @@ class Service:
             etoks = [w for w in content.tokens(ent) if len(w) >= 3]
             if etoks and not all(w in all_ex_toks or w in ex_text_l for w in etoks):
                 return False
+        # Local sentence/infobox-line co-location: require the asked-for answer type (date/year or
+        # numeric count) and at least one predicate term to appear in the same sentence/line so
+        # sparse Wikipedia stubs don't prematurely cancel the already-running web search.
+        title_toks = {w for nm in names for w in content.tokens(nm)}
+        ec_filler = {"year", "date", "time", "many", "much", "long", "tall", "old", "number", "name"}
+        pred_toks = [w for w in content.tokens(focus_obj) if w not in title_toks and w not in ec_filler and len(w) >= 3]
+        lines = [
+            seg.strip().lower()
+            for ex in (best.get("excerpts") or [])
+            for line in ex.splitlines()
+            for seg in re.split(r"(?<=[.!?])\s+", line)
+            if seg.strip()
+        ]
+        if lines and (pred_toks or re.search(r"\b(?:when|what year|what date|which year|how many|how much|how old)\b", ql)):
+            needs_year = bool(re.search(r"\b(?:when|what year|what date|which year|born|died|founded|released)\b", ql))
+            needs_num = bool(re.search(r"\b(?:how many|how much|how old|how long|how tall|population|age)\b", ql))
+            has_local = False
+            for seg in lines:
+                seg_toks = set(content.tokens(seg))
+                if pred_toks and not any(pt in seg_toks or pt in seg for pt in pred_toks):
+                    continue
+                if needs_year and not re.search(r"\b(?:1[0-9]{3}|20\d{2})\b", seg):
+                    continue
+                if needs_num and not re.search(r"\b\d[\d,.]*\b", seg):
+                    continue
+                has_local = True
+                break
+            if not has_local:
+                return False
         return True
 
     async def _attach_excerpts(
@@ -651,6 +694,7 @@ class Service:
         objective: str | None = None,
         prefetched_tasks: dict[str, asyncio.Task] | None = None,
         first_batch_at: float | None = None,
+        ready_wiki: dict[str, dict] | None = None,
     ) -> list[dict]:
         """Fetch top diverse candidate pages in parallel and attach BM25 query-focused excerpts.
 
@@ -676,12 +720,32 @@ class Service:
         # When Keenable already supplied >=5 rich excerpts, only batch-fetch if rank #1 is a
         # Wikipedia URL missing an excerpt so secondary stubs never add +150ms after Keenable.
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
-        wiki_scan = 1 if (is_neural_pre and pre_ok >= 5) else (3 if (is_neural_pre and pre_ok >= 3) else len(enriched))
+        missing_wiki_top8 = sum(
+            1 for r in enriched[:8]
+            if not r.get("excerpts") and wiki.wikipedia_title_from_url(r.get("url") or "")
+        )
+        if is_neural_pre and pre_ok >= 5:
+            wiki_scan = 8 if (missing_wiki_top8 >= 2 or multihop.is_multihop_query(query)) else 1
+        elif is_neural_pre and pre_ok >= 3:
+            wiki_scan = 8 if (missing_wiki_top8 >= 2 or multihop.is_multihop_query(query)) else 3
+        else:
+            wiki_scan = len(enriched)
+        ready_map = ready_wiki or {}
         wiki_indices: list[tuple[int, str]] = []
         for i, r in enumerate(enriched[:wiki_scan]):
             if r.get("excerpts"):
                 continue
             if wt := wiki.wikipedia_title_from_url(r.get("url") or ""):
+                canon = r.get("canonical_url") or ""
+                cached_w = ready_map.get(canon) or ready_map.get(wt.lower().replace(" ", "_"))
+                if cached_w and cached_w.get("excerpts"):
+                    enriched[i]["excerpts"] = list(cached_w["excerpts"])
+                    m = bool(cached_w.get("excerpt_matched"))
+                    enriched[i]["excerpt_matched"] = m
+                    pre_ok += 1
+                    if m:
+                        pre_matched += 1
+                    continue
                 wiki_indices.append((i, wt))
 
         wiki_batch_task: asyncio.Task | None = None
@@ -694,21 +758,46 @@ class Service:
 
         # Pick diverse non-Wikipedia URLs to fetch (reusing speculative tasks already in flight).
         # When Keenable already supplied >=2 rich excerpts, skip live HTML fetching (0ms overhead!)
-        # except for explicit direct URLs (e.g. site:host/file.pdf) or full-text PMC hits in top 3.
+        # except for explicit direct URLs (e.g. site:host/file.pdf), full-text PMC hits, or a high-rank
+        # primary PDF whose upstream snippet is thin/low-coverage (compensates for non-PDF web fetchers).
         rich_pre = pre_ok >= 2 if is_neural_pre else pre_ok >= 3
         max_live = 1 if rich_pre else EXCERPT_MAX_PAGES
-        scan_limit = 3 if rich_pre else len(enriched)
+        scan_limit = 5 if rich_pre else len(enriched)
+        is_fast_single = routing.classify_fast_first(query) == "realtime"
+        q_phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
         picked: list[int] = []
         per_host: dict[str, int] = {}
         wiki_idx_set = {i for i, _ in wiki_indices[:4]} if wiki_batch_task is not None else set()
         for i, r in enumerate(enriched[:scan_limit]):
             if len(picked) >= max_live:
                 break
-            if r.get("excerpts") or i in wiki_idx_set:
-                continue
-            if is_neural_pre and rich_pre and r.get("backend") not in ("direct", "pmc") and i > 0:
+            if i in wiki_idx_set:
                 continue
             url = r.get("url") or ""
+            is_pdf_url = bool(re.search(r"\.pdf(?:$|[?#])", url, re.I))
+            is_structured_doc = is_pdf_url or bool(re.search(r"\.(?:json|csv)(?:$|[?#])", url, re.I))
+            ex_len = sum(len(x) for x in (r.get("excerpts") or []))
+            cov_val = float(r.get("_cov") or 0.0)
+            if is_fast_single:
+                allow_pdf_upgrade = (
+                    is_neural_pre and rich_pre and is_pdf_url
+                    and ((i == 0 and pre_matched < 5) or (i < 5 and pre_matched < 3))
+                    and (ex_len < 500 or cov_val < 0.35)
+                )
+            else:
+                # On pro/keyword/agent searches, enrich at most one genuinely thin/low-coverage
+                # top-3 PDF/JSON/CSV primary document (compensating for text-only web_fetchers
+                # without firing on already-rich PDFs that stall at the 650ms deadline).
+                allow_pdf_upgrade = (
+                    is_neural_pre and rich_pre and is_structured_doc
+                    and i < 3 and (ex_len < 300 or cov_val < 0.25)
+                )
+            if r.get("excerpts") and not allow_pdf_upgrade:
+                continue
+            if is_neural_pre and rich_pre and not allow_pdf_upgrade and r.get("backend") not in ("direct", "pmc"):
+                # Skip filling an ordinary rank-1 HTML stub when >=5 other rich excerpts already match.
+                if i > 0 or pre_matched >= 5:
+                    continue
             if not url or not _can_excerpt(url):
                 continue
             host = host_of(url).removeprefix("www.")
@@ -781,8 +870,25 @@ class Service:
                     text = (doc.get("content") or "").strip()
                     if not text:
                         continue
-                    web_ok += 1
                     matched = bool(doc.get("focused"))
+                    old_exs = enriched[idx].get("excerpts") or []
+                    if old_exs:
+                        old_len = sum(len(x) for x in old_exs)
+                        old_cov = float(enriched[idx].get("_cov") or 0.0)
+                        new_cov = float(doc.get("_focus_cov") or 0.0)
+                        old_low = " ".join(old_exs).lower()
+                        new_low = text.lower()
+                        phrase_gain = bool(
+                            q_phrases
+                            and sum(p in new_low for p in q_phrases) > sum(p in old_low for p in q_phrases)
+                        )
+                        if not (
+                            new_cov > old_cov + 0.05
+                            or phrase_gain
+                            or (len(text) > old_len + 120 and (matched or not enriched[idx].get("excerpt_matched")))
+                        ):
+                            continue
+                    web_ok += 1
                     if matched:
                         web_matched += 1
                     enriched[idx]["excerpts"] = [text]
@@ -841,8 +947,8 @@ class Service:
         route.append({
             "step": "excerpts",
             "attempted": len(picked) + len(wiki_indices[:4]),
-            "ok": pre_ok + web_ok,
-            "matched": pre_matched + web_matched,
+            "ok": sum(1 for r in enriched if r.get("excerpts")),
+            "matched": sum(1 for r in enriched if r.get("excerpts") and r.get("excerpt_matched")),
             "ms": ms(t),
         })
         return enriched
@@ -900,6 +1006,7 @@ class Service:
                         query, news, 20, time_range, region, lang, backend,
                         objective=focus_obj if objective else None,
                         excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded,
+                        visible_results=max_results,
                     )
                 return self._search_uncached(query, news, 20, time_range, region, lang, backend)
 
@@ -1017,7 +1124,15 @@ class Service:
                     )
                 )
 
+        ready_wiki_by_key: dict[str, dict] = {}
+
         def _early_wiki_ok(wrows: list[dict]) -> bool:
+            for wr in wrows:
+                if wr.get("excerpts"):
+                    if c := wr.get("canonical_url"):
+                        ready_wiki_by_key[c] = wr
+                    if wt := wr.get("wiki_title"):
+                        ready_wiki_by_key[wt.lower().replace(" ", "_")] = wr
             return self._wiki_can_early_commit(query, focus_obj, wrows)
 
         wiki_task = asyncio.create_task(
@@ -1036,6 +1151,7 @@ class Service:
                     query, False, 20, time_range, region, lang, backend,
                     objective=focus_obj, on_batch=on_batch,
                     excerpts=True, excerpt_chars=excerpt_chars, excluded=excluded,
+                    visible_results=max_results,
                 )
             )
         else:
@@ -1073,14 +1189,28 @@ class Service:
                     if is_k_single:
                         wiki_task.cancel()
                         await asyncio.gather(wiki_task, return_exceptions=True)
+                        # Preserve any Wikipedia articles that already finished before cancellation
+                        # (0ms extra wait!) so fast realtime hits still get Wikipedia infoboxes.
+                        seen_rw: set[str] = set()
                         wiki_rows = []
+                        for wr in ready_wiki_by_key.values():
+                            wc = wr.get("canonical_url") or wr.get("url") or ""
+                            if wc and wc not in seen_rw:
+                                seen_rw.add(wc)
+                                wiki_rows.append(wr)
                     else:
                         try:
                             wiki_rows = await asyncio.wait_for(wiki_task, timeout=0.14)
                         except Exception:
                             wiki_task.cancel()
                             await asyncio.gather(wiki_task, return_exceptions=True)
+                            seen_rw = set()
                             wiki_rows = []
+                            for wr in ready_wiki_by_key.values():
+                                wc = wr.get("canonical_url") or wr.get("url") or ""
+                                if wc and wc not in seen_rw:
+                                    seen_rw.add(wc)
+                                    wiki_rows.append(wr)
                 else:
                     try:
                         wiki_rows = wiki_task.result() or []
@@ -1145,7 +1275,11 @@ class Service:
                             or float(er.get("wiki_pred_coverage") or 0.0) >= 0.80
                             or (w_cov >= 0.55 and w_cov > cur_cov + 0.10)
                         ):
-                            by_canon[c]["excerpts"] = er["excerpts"]
+                            orig_exs = list(by_canon[c].get("excerpts") or [])
+                            new_exs = list(er["excerpts"])
+                            if orig_exs and sum(len(x) for x in new_exs) + sum(len(x) for x in orig_exs) <= excerpt_chars + 400:
+                                new_exs = list(dict.fromkeys([*new_exs, *orig_exs]))
+                            by_canon[c]["excerpts"] = new_exs
                             by_canon[c]["excerpt_matched"] = bool(er.get("excerpt_matched"))
                     elif float(er.get("wiki_coverage") or 0.0) >= 0.55 and not er.get("wiki_disambig") and er.get("excerpt_matched") and len(appends) < 1:
                         appends.append(self._clean_wiki_row(er))
@@ -1155,7 +1289,7 @@ class Service:
                         if sr.get("excerpts") and not by_canon[c].get("excerpts"):
                             by_canon[c]["excerpts"] = sr["excerpts"]
                             by_canon[c]["excerpt_matched"] = bool(sr.get("excerpt_matched"))
-                    elif len(appends) < 2:
+                    elif len(appends) < 2 and (sr.get("excerpts") or (sr.get("snippet") or "").strip()):
                         appends.append(sr)
                 if appends:
                     if len(combined) >= max_results:
@@ -1167,10 +1301,398 @@ class Service:
             else:
                 combined = merge_rrf([*raw_web, *extra], query=query, objective=focus_obj) if extra else raw_web
             rows = [{**r, "rank": i} for i, r in enumerate(combined[:max_results], 1)]
+            # Bounded zero-LLM multi-hop follow-up: Tier 0 (unsliced tail promotion) ->
+            # Tier 1 (one batched MediaWiki lookup) -> Tier 2 (at most ONE targeted realtime Keenable query).
+            if (
+                any(r.get("backend") == "keenable" for r in combined)
+                and max_results >= 6
+                and not time_range
+                and not SITE_URL_RE.search(query)
+                and multihop.is_multihop_query(query)
+            ):
+                excl_fn = (lambda u: _domain_excluded(u, excluded)) if excluded else None
+                initial_ready_wiki = list({
+                    (w.get("canonical_url") or w.get("url") or id(w)): w
+                    for w in [*ready_wiki_by_key.values(), *wiki_rows]
+                }.values())
+                mh_plan = multihop.plan_followup(
+                    query, combined,
+                    ready_wiki=initial_ready_wiki,
+                    excluded_fn=excl_fn,
+                    mirror_fn=is_query_echo_spam,
+                )
+                first_plan = mh_plan
+                # Expose any missing fact already present in hidden full_text of ready Wikipedia
+                # articles (0ms network wait, 0 extra calls) before issuing follow-up I/O.
+                if mh_plan.hidden_wiki_hits and initial_ready_wiki:
+                    exposed = multihop.expose_hidden_wiki_passages(
+                        rows, initial_ready_wiki, query, mh_plan, excerpt_chars=excerpt_chars,
+                    )
+                    n_base = len(rows)
+                    rows = exposed[:n_base]
+                    extra_exposed = [self._clean_wiki_row(x) for x in exposed[n_base:]]
+                    if extra_exposed:
+                        rows = multihop.merge_followup_evidence(
+                            rows, extra_exposed,
+                            max_results=max_results,
+                            query=query,
+                            target_predicate=mh_plan.target_predicate or focus_obj,
+                            bridge_entity=mh_plan.bridge_entity,
+                            max_injected=2,
+                            trusted_followup=mh_plan.trusted_followup,
+                            extra_needs=mh_plan.wiki_titles,
+                        )
+                    mh_plan = multihop.plan_followup(
+                        query, rows,
+                        ready_wiki=initial_ready_wiki,
+                        excluded_fn=excl_fn,
+                        mirror_fn=is_query_echo_spam,
+                    )
+                # Tier 0: promote verified unsliced tail witnesses (indices >= 8) into redundant tail slots.
+                if mh_plan.tail_promotions and len(combined) > max_results:
+                    cur_canons = {r.get("canonical_url") for r in rows}
+                    promo_rows = [
+                        combined[idx] for idx in mh_plan.tail_promotions
+                        if 0 <= idx < len(combined) and combined[idx].get("canonical_url") not in cur_canons
+                    ][:2]
+                    if promo_rows:
+                        rows = multihop.merge_followup_evidence(
+                            rows, promo_rows,
+                            max_results=max_results,
+                            query=query,
+                            target_predicate=mh_plan.target_predicate or focus_obj,
+                            bridge_entity=mh_plan.bridge_entity,
+                            max_injected=2,
+                            trusted_followup=False,
+                            extra_needs=mh_plan.wiki_titles,
+                        )
+                # Tier 1: one batched MediaWiki lookup for bound bridge entities / typed seeds / comparisons.
+                w_targets: list[tuple[str, str]] = list(mh_plan.wiki_titles)
+                used_typed_targets = False
+                if len(w_targets) < 4:
+                    seen_wt = {wt.casefold() for wt, _ in w_targets}
+                    existing_wiki_titles = {
+                        (wiki.wikipedia_title_from_url(r.get("url") or "") or "").replace("_", " ").casefold()
+                        for r in rows if r.get("excerpts")
+                    }
+                    existing_wiki_titles.update(
+                        (v.get("wiki_title") or "").replace("_", " ").casefold()
+                        for v in initial_ready_wiki if v.get("excerpts")
+                    )
+                    for wt, wf in [*multihop.extract_typed_wiki_targets(query, limit=4), *multihop.extract_comparison_wiki_targets(query, limit=4)]:
+                        wk = wt.casefold()
+                        if wk not in seen_wt and wk not in existing_wiki_titles and len(w_targets) < 4:
+                            seen_wt.add(wk)
+                            w_targets.append((wt, wf))
+                            used_typed_targets = True
+                w_raw_follow: list[dict] = []
+                if (
+                    w_targets
+                    and self.s.wikipedia_fast_path
+                    and "_read_one" not in self.__dict__
+                ):
+                    t_mh_w = time.monotonic()
+                    w_err: str | None = None
+                    try:
+                        w_batch = w_targets[:4]
+                        w_titles = [wt for wt, _ in w_batch]
+                        w_obj = mh_plan.target_predicate or focus_obj
+                        wmap = await wiki.fetch_wikipedia_titles(
+                            self.fetcher, w_titles, w_obj, min(excerpt_chars, 1400),
+                            timeout=0.35, objectives=dict(w_batch),
+                        )
+                    except Exception as e:
+                        wmap = {}
+                        w_err = type(e).__name__
+                    seen_wf: set[str] = set()
+                    w_follow: list[dict] = []
+                    for v in (wmap or {}).values():
+                        if not isinstance(v, dict) or not v.get("excerpts"):
+                            continue
+                        c = v.get("canonical_url") or v.get("url") or ""
+                        if not c or c in seen_wf or (excl_fn and excl_fn(c)):
+                            continue
+                        seen_wf.add(c)
+                        w_raw_follow.append(v)
+                        w_follow.append(self._clean_wiki_row(v))
+                    mh_w_step = {"step": "multihop_wiki", "titles": len(w_targets[:4]), "fetched": len(w_follow), "ms": ms(t_mh_w)}
+                    if w_err:
+                        mh_w_step["error"] = w_err
+                    res["route"].append(mh_w_step)
+                    if w_follow:
+                        rows = multihop.merge_followup_evidence(
+                            rows, w_follow,
+                            max_results=max_results,
+                            query=query,
+                            target_predicate=mh_plan.target_predicate or focus_obj,
+                            bridge_entity=mh_plan.bridge_entity,
+                            max_injected=2,
+                            trusted_followup=bool(mh_plan.trusted_followup or used_typed_targets),
+                            extra_needs=w_targets,
+                        )
+                    # Always recompute post-Wiki plan with ready_wiki=[...] (even when empty)
+                    # so v2 can bind newly fetched Wiki infoboxes or emit 2 independent operand queries.
+                    all_ready_wiki = list({
+                        (w.get("canonical_url") or w.get("url") or id(w)): w
+                        for w in [*initial_ready_wiki, *w_raw_follow]
+                    }.values())
+                    mh_plan = multihop.plan_followup(
+                        query, rows,
+                        ready_wiki=all_ready_wiki,
+                        excluded_fn=excl_fn,
+                        mirror_fn=is_query_echo_spam,
+                    )
+                    if mh_plan.hidden_wiki_hits and all_ready_wiki:
+                        exposed = multihop.expose_hidden_wiki_passages(
+                            rows, all_ready_wiki, query, mh_plan, excerpt_chars=excerpt_chars,
+                        )
+                        n_base = len(rows)
+                        rows = exposed[:n_base]
+                        extra_exposed = [self._clean_wiki_row(x) for x in exposed[n_base:]]
+                        if extra_exposed:
+                            rows = multihop.merge_followup_evidence(
+                                rows, extra_exposed,
+                                max_results=max_results,
+                                query=query,
+                                target_predicate=mh_plan.target_predicate or focus_obj,
+                                bridge_entity=mh_plan.bridge_entity,
+                                max_injected=2,
+                                trusted_followup=mh_plan.trusted_followup,
+                                extra_needs=mh_plan.wiki_titles,
+                            )
+                        mh_plan = multihop.plan_followup(
+                            query, rows,
+                            ready_wiki=all_ready_wiki,
+                            excluded_fn=excl_fn,
+                            mirror_fn=is_query_echo_spam,
+                        )
+                else:
+                    all_ready_wiki = initial_ready_wiki
+
+                # Tier 1b: Clue-guided 1-hop Wikipedia [[WikiLink]] Graph Expansion (0 Keenable calls!).
+                # Strictly gated to forced-pro multi-hop queries when coverage is still open so
+                # <230ms single-hop fast-paths and AA keyword searches incur zero overhead.
+                if (
+                    routing.is_forced_multihop_pro(query)
+                    and mh_plan.coverage < 0.67
+                    and all_ready_wiki
+                    and self.s.wikipedia_fast_path
+                    and "_read_one" not in self.__dict__
+                ):
+                    seen_graph = {
+                        (wiki.wikipedia_title_from_url(r.get("url") or "") or "").replace("_", " ").casefold()
+                        for r in rows if r.get("excerpts")
+                    }
+                    seen_graph.update(
+                        (v.get("wiki_title") or "").replace("_", " ").casefold()
+                        for v in all_ready_wiki if v.get("wiki_title")
+                    )
+                    graph_plan = wiki.rank_clue_links(all_ready_wiki, query, seen_titles=seen_graph, limit=4)
+                    if graph_plan:
+                        t_g = time.monotonic()
+                        g_err: str | None = None
+                        try:
+                            gmap = await wiki.fetch_wikipedia_titles(
+                                self.fetcher,
+                                [t for t, _ in graph_plan],
+                                focus_obj,
+                                min(excerpt_chars, 1400),
+                                timeout=0.35,
+                                objectives=dict(graph_plan),
+                            )
+                        except Exception as e:
+                            gmap = {}
+                            g_err = type(e).__name__
+                        seen_gf: set[str] = set()
+                        g_follow: list[dict] = []
+                        for v in (gmap or {}).values():
+                            if not isinstance(v, dict) or not v.get("excerpts"):
+                                continue
+                            c = v.get("canonical_url") or v.get("url") or ""
+                            if not c or c in seen_gf or (excl_fn and excl_fn(c)):
+                                continue
+                            seen_gf.add(c)
+                            w_raw_follow.append(v)
+                            g_follow.append(self._clean_wiki_row(v))
+                        g_step = {"step": "multihop_wikigraph", "titles": len(graph_plan), "fetched": len(g_follow), "ms": ms(t_g)}
+                        if g_err:
+                            g_step["error"] = g_err
+                        res["route"].append(g_step)
+                        if g_follow:
+                            rows = multihop.merge_followup_evidence(
+                                rows, g_follow,
+                                max_results=max_results,
+                                query=query,
+                                target_predicate=mh_plan.target_predicate or focus_obj,
+                                bridge_entity=mh_plan.bridge_entity,
+                                max_injected=2,
+                                trusted_followup=False,
+                                extra_needs=graph_plan,
+                            )
+                            all_ready_wiki = list({
+                                (w.get("canonical_url") or w.get("url") or id(w)): w
+                                for w in [*all_ready_wiki, *w_raw_follow]
+                            }.values())
+                            mh_plan = multihop.plan_followup(
+                                query, rows,
+                                ready_wiki=all_ready_wiki,
+                                excluded_fn=excl_fn,
+                                mirror_fn=is_query_echo_spam,
+                            )
+                            if mh_plan.hidden_wiki_hits and all_ready_wiki:
+                                exposed = multihop.expose_hidden_wiki_passages(
+                                    rows, all_ready_wiki, query, mh_plan, excerpt_chars=excerpt_chars,
+                                )
+                                n_base = len(rows)
+                                rows = exposed[:n_base]
+                                extra_exposed = [self._clean_wiki_row(x) for x in exposed[n_base:]]
+                                if extra_exposed:
+                                    rows = multihop.merge_followup_evidence(
+                                        rows, extra_exposed,
+                                        max_results=max_results,
+                                        query=query,
+                                        target_predicate=mh_plan.target_predicate or focus_obj,
+                                        bridge_entity=mh_plan.bridge_entity,
+                                        max_injected=2,
+                                        trusted_followup=mh_plan.trusted_followup,
+                                        extra_needs=mh_plan.wiki_titles,
+                                    )
+                                mh_plan = multihop.plan_followup(
+                                    query, rows,
+                                    ready_wiki=all_ready_wiki,
+                                    excluded_fn=excl_fn,
+                                    mirror_fn=is_query_echo_spam,
+                                )
+                # Bounded residual Wiki bridge (at most ONCE, 0 extra Keenable calls): e.g. founder -> spouse,
+                # abbreviated initial -> full birth name, or scoped table language -> native country.
+                residual_ran = False
+
+                async def _run_residual_wiki(evidence_rows: list[dict]) -> bool:
+                    nonlocal rows, mh_plan, residual_ran
+                    if residual_ran or not self.s.wikipedia_fast_path or "_read_one" in self.__dict__:
+                        return False
+                    res_targets = multihop.plan_residual_wiki_bridge(query, rows, evidence_rows, first_plan)
+                    if not res_targets:
+                        return False
+                    residual_ran = True
+                    t_res = time.monotonic()
+                    r_title, r_focus = res_targets[0]
+                    r_err: str | None = None
+                    try:
+                        rmap = await wiki.fetch_wikipedia_titles(
+                            self.fetcher, [r_title], r_focus, min(excerpt_chars, 1400), timeout=0.35,
+                        )
+                    except Exception as e:
+                        rmap = {}
+                        r_err = type(e).__name__
+                    seen_rf: set[str] = set()
+                    r_follow: list[dict] = []
+                    for v in (rmap or {}).values():
+                        if not isinstance(v, dict) or not v.get("excerpts"):
+                            continue
+                        c = v.get("canonical_url") or v.get("url") or ""
+                        if not c or c in seen_rf or (excl_fn and excl_fn(c)):
+                            continue
+                        seen_rf.add(c)
+                        r_follow.append(self._clean_wiki_row(v))
+                    mh_r_step = {"step": "multihop_residual_wiki", "title": r_title, "fetched": len(r_follow), "ms": ms(t_res)}
+                    if r_err:
+                        mh_r_step["error"] = r_err
+                    res["route"].append(mh_r_step)
+                    if r_follow:
+                        rows = multihop.merge_followup_evidence(
+                            rows, r_follow,
+                            max_results=max_results,
+                            query=query,
+                            target_predicate=r_focus,
+                            bridge_entity=r_title,
+                            max_injected=1,
+                            trusted_followup=True,
+                            extra_needs=res_targets,
+                        )
+                        mh_plan = multihop.plan_followup(
+                            query, rows,
+                            ready_wiki=[*ready_wiki_by_key.values(), *w_raw_follow],
+                            excluded_fn=excl_fn,
+                            mirror_fn=is_query_echo_spam,
+                        )
+                    return bool(r_follow)
+
+                await _run_residual_wiki(w_raw_follow)
+                # Tier 2: up to 2 concurrent targeted realtime Keenable calls for remaining strict gaps
+                # (2 only when two independently grounded comparison operands are both missing post-Wiki).
+                rt_queries = (
+                    list(mh_plan.realtime_queries[:2])
+                    if mh_plan.realtime_queries
+                    else ([mh_plan.realtime_query] if mh_plan.realtime_query else [])
+                )
+                if rt_queries and self._can_keenable(False, backend):
+                    t_mh_k = time.monotonic()
+
+                    async def _run_rt(rtq: str) -> tuple[str, list[dict], str | None]:
+                        try:
+                            k_rows, k_errs = await self.keenable.search(
+                                rtq,
+                                mode="realtime",
+                                objective=mh_plan.target_predicate or focus_obj,
+                                max_results=6,
+                                visible_results=6,
+                                excerpts=True,
+                                excerpt_chars=min(excerpt_chars, 1600),
+                                timeout=0.65,
+                                allow_rescue=False,
+                            )
+                            return rtq, k_rows, ("; ".join(k_errs) if k_errs else None)
+                        except Exception as e:
+                            return rtq, [], type(e).__name__
+
+                    rt_results = await asyncio.gather(*(_run_rt(q2) for q2 in rt_queries))
+                    clean_k2: list[dict] = []
+                    seen_k2: set[str] = set()
+                    k2_errs: list[str] = []
+                    for rtq, k2_rows, k2_err in rt_results:
+                        if k2_err:
+                            k2_errs.append(k2_err)
+                        for r in k2_rows:
+                            canon = r.get("canonical_url") or r.get("url") or ""
+                            if not canon or canon in seen_k2:
+                                continue
+                            if (excl_fn and excl_fn(r.get("url") or "")):
+                                continue
+                            if is_query_echo_spam(canon, r.get("title") or "", query) or is_query_echo_spam(canon, r.get("title") or "", rtq):
+                                continue
+                            seen_k2.add(canon)
+                            clean_k2.append(r)
+                    if clean_k2:
+                        rows = multihop.merge_followup_evidence(
+                            rows, clean_k2,
+                            max_results=max_results,
+                            query=query,
+                            target_predicate=mh_plan.target_predicate,
+                            bridge_entity=mh_plan.bridge_entity,
+                            max_injected=2,
+                            trusted_followup=mh_plan.trusted_followup,
+                            extra_needs=mh_plan.wiki_titles,
+                        )
+                    mh_k_step = {
+                        "step": "multihop_realtime",
+                        "query": rt_queries[0],
+                        "queries": len(rt_queries),
+                        "bridge": mh_plan.bridge_entity,
+                        "results": len(clean_k2),
+                        "ms": ms(t_mh_k),
+                    }
+                    if k2_errs:
+                        mh_k_step["error"] = ",".join(k2_errs)
+                    res["route"].append(mh_k_step)
+                    if clean_k2 and not residual_ran:
+                        await _run_residual_wiki(clean_k2)
+                rows = [{**self._clean_wiki_row(r), "rank": i} for i, r in enumerate(rows[:max_results], 1)]
             if rows:
                 rows = await self._attach_excerpts(
                     query, rows, excerpt_chars, res["route"], fresh,
                     objective=focus_obj, prefetched_tasks=spec_tasks, first_batch_at=first_batch_at,
+                    ready_wiki=ready_wiki_by_key,
                 )
             res["query"] = query
             res["results"] = rows
@@ -1203,6 +1725,7 @@ class Service:
         excerpts: bool = False,
         excerpt_chars: int = 1600,
         excluded: tuple[str, ...] = (),
+        visible_results: int | None = None,
     ) -> dict:
         route, merged, seen = [], [], {}
         failed_engines: set[str] = set()  # any SearXNG engine failure: makes the outcome degraded
@@ -1229,6 +1752,7 @@ class Service:
                 query,
                 objective=objective,
                 max_results=max_results,
+                visible_results=visible_results,
                 time_range=time_range,
                 excerpts=excerpts,
                 excerpt_chars=excerpt_chars,
@@ -1603,8 +2127,10 @@ class Service:
             except FetchError as e:
                 route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "error": e.kind, "fallback": True})
         target = canon
+        raw_rewritten = False
         if rw := sources.rewrite_url(canon):
             target, why = rw
+            raw_rewritten = sources.is_raw_file_rewrite(canon, target)
             route.append({"step": "rewrite", "to": target, "why": why})
 
         # 2. Plain HTTP (following instant <meta http-equiv="refresh"> redirects safely).
@@ -1623,6 +2149,14 @@ class Service:
                     reason = f"http failed ({e.kind})"
                     resp = None
                     break
+                if raw_rewritten and resp.status in (404, 410) and target != canon:
+                    # Deterministic raw-file rewrite (e.g. GitHub /blob/ pointing to a directory)
+                    # returned 404/410; fall back to the original public viewer with normal robots check.
+                    raw_rewritten = False
+                    route.append({"step": "rewrite_fallback", "to": canon, "from_status": resp.status})
+                    target = canon
+                    await self._robots(target, route, timeout=robots_to)
+                    continue
                 if hop < 3 and resp.status < 400 and content.kind_of(resp.content_type, resp.body, resp.final_url) == "html":
                     if nxt := content.meta_refresh_target(content.decode_html(resp.body, resp.headers.get("content-type", "")), resp.final_url):
                         nxt_canon = self._canon(nxt)
@@ -1668,14 +2202,15 @@ class Service:
                         ch = content.looks_blocked(resp.body, self.s.thin_chars)
                         h = content.decode_html(resp.body, resp.headers.get("content-type", ""))
                         d, st = self._html(h, resp.final_url, force_article=force_article)
-                        return ch, h, d, st
+                        n_chars = content.text_len(d.get("content") or "")
+                        js_shell = False if ch else content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
+                        return ch, h, d, st, n_chars, js_shell
 
-                    challenge, html, doc, step = await asyncio.to_thread(parse_html)
+                    challenge, html, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
                     self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=challenge)
                     route.append({**step, "challenge": challenge})
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
-                    chars = content.text_len(http_doc["content"])
-                    if not challenge and not content.looks_js_shell(resp.body, chars, self.s.thin_chars):
+                    if not challenge and not js_shell:
                         return http_doc
                     why = "an anti-bot challenge" if challenge else "a page that builds its content with JavaScript"
                     http_doc["incomplete"] = True
@@ -1705,7 +2240,7 @@ class Service:
             route.append({"step": "choose", "picked": "http extraction", "why": "longer than the rendered one"})
             return http_doc
         chars = content.text_len(doc.get("content") or "")
-        if content.looks_js_shell(r["html"], chars, self.s.thin_chars):
+        if await asyncio.to_thread(content.looks_js_shell, r["html"], chars, self.s.thin_chars):
             doc["incomplete"] = True
             doc["warning"] = f"the rendered page still needs JavaScript: {chars} chars of text came back; {BROWSER_HINT}"
         else:

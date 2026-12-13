@@ -26,6 +26,7 @@ SCHOLAR_CUE_RE = re.compile(
 OPENALEX_API = "https://api.openalex.org/works"
 CROSSREF_API = "https://api.crossref.org/works"
 PMC_ESEARCH_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+PMC_ESUMMARY_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 HEADERS = {
     "User-Agent": "ax0s-web-retrieval/0.1 (mailto:open@ax0s.io)",
     "Accept": "application/json",
@@ -89,9 +90,11 @@ async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
         year = w.get("publication_year")
         venue = (((w.get("primary_location") or {}).get("source") or {}).get("display_name") or "").strip()
         cited = w.get("cited_by_count")
-        abstract = _decode_inverted_abstract(w.get("abstract_inverted_index"))
+        abstract = _decode_inverted_abstract(w.get("abstract_inverted_index")).strip()
         meta = " | ".join(p for p in [authors_s, venue, str(year) if year else "", f"cited {cited}" if cited is not None else ""] if p)
         body = f"{meta}\n{abstract}".strip() if abstract else meta
+        if not body:
+            continue
         out.append({
             "url": raw_url,
             "canonical_url": canon,
@@ -143,11 +146,13 @@ async def _query_crossref(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
         meta = " | ".join(
             p for p in [
                 ", ".join(authors),
-                f"{venue} vol.{vol} pp.{pg}".strip() if venue else "",
+                " ".join(filter(None, [venue, f"vol.{vol}" if vol else "", f"pp.{pg}" if pg else ""])),
                 str(year) if year else "",
             ] if p
         )
         body = f"{meta}\n{abstract}".strip() if abstract else meta
+        if not body:
+            continue
         out.append({
             "url": raw_url,
             "canonical_url": canon,
@@ -169,20 +174,37 @@ async def _query_pmc(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dic
     toks = [w for w in content.tokens(clean_q) if len(w) >= 3 or w.isdigit()][:7]
     if len(toks) < 2:
         return []
-    term = " ".join(toks)
-    url = f"{PMC_ESEARCH_API}?{urlencode({'db': 'pmc', 'term': term, 'retmode': 'json', 'retmax': 3})}"
-    try:
+
+    async def request(endpoint, **params):
+        url = f"{endpoint}?{urlencode(dict(db='pmc', retmode='json', **params))}"
         r = await fetcher.get(url, timeout=timeout, retries=0, paced=False, headers=HEADERS, exclusive_host=False)
-        if r.status != 200:
-            return []
-        data = json.loads(r.body)
+        return json.loads(r.body) if r.status == 200 else {}
+
+    # ESearch IDs alone are not evidence. Batch the summaries under the original time budget.
+    try:
+        async with asyncio.timeout(timeout):
+            data = await request(PMC_ESEARCH_API, term=" ".join(toks), retmax=3)
+            hits = (data.get("esearchresult") or {}).get("idlist") or []
+            ids = [str(i).strip().upper().removeprefix("PMC") for i in hits[:3]]
+            ids = [sid for sid in ids if sid.isdigit()]
+            if not ids:
+                return []
+            summaries = (await request(PMC_ESUMMARY_API, id=",".join(ids))).get("result") or {}
     except Exception:
         return []
-    ids = ((data.get("esearchresult") or {}).get("idlist") or [])[:3]
     out: list[dict] = []
-    for pmcid in ids:
-        sid = str(pmcid).strip().upper().removeprefix("PMC")
-        if not sid.isdigit():
+    for sid in ids:
+        item = summaries.get(sid) or {}
+        title = (item.get("title") or "").strip()
+        authors = ", ".join(
+            name for a in (item.get("authors") or [])[:6] if (name := (a.get("name") or "").strip())
+        )
+        venue = (item.get("fulljournalname") or item.get("source") or "").strip()
+        date = (item.get("pubdate") or item.get("epubdate") or "").strip()
+        meta = " | ".join(filter(None, (authors, venue, date)))
+        abstract = " ".join((item.get("abstract") or item.get("summary") or "").split())[:1200]
+        body = f"{meta}\n{abstract}".strip()
+        if not title or not body:
             continue
         raw_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{sid}/"
         try:
@@ -192,13 +214,14 @@ async def _query_pmc(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dic
         out.append({
             "url": raw_url,
             "canonical_url": canon,
-            "title": f"PubMed Central article PMC{sid}",
-            "snippet": f"Full-text PMC match for: {term}",
+            "title": title,
+            "snippet": body[:320],
             "source": "pmc.ncbi.nlm.nih.gov",
             "published_at": None,
             "backend": "pmc",
             "engines": ["pmc"],
-            "_pmc_fulltext": True,
+            "excerpts": [body] if abstract else [],
+            "excerpt_matched": bool(abstract),
         })
     return out
 
@@ -221,16 +244,14 @@ async def search_scholarly(fetcher: Fetcher, query: str, objective: str, *, time
         if not isinstance(batch, list):
             continue
         for row in batch:
+            snippet = (row.get("snippet") or "").strip()
+            if not snippet and not any(p.strip() for p in row.get("excerpts") or []):
+                continue
             c = row["canonical_url"]
             if c in seen:
                 continue
             seen.add(c)
-            if row.pop("_pmc_fulltext", False):
-                # PMC esearch already matched all query terms in the full text; let excerpt fetch score it.
-                row["_cov"] = 0.55
-                kept.append((0.55, row))
-                continue
-            hay = f"{row.get('title', '')} {row.get('snippet', '')}".lower()
+            hay = f"{row.get('title', '')} {snippet}".lower()
             cov = (len(q_toks & set(content.tokens(hay))) / len(q_toks)) if q_toks else 0.0
             if cov >= 0.30:
                 row["_cov"] = round(cov, 4)
