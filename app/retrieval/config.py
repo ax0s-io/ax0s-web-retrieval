@@ -44,6 +44,9 @@ class Settings:
     keenable_enabled: bool = True  # official Keenable search API (keyless public or optional API key)
     keenable_api_key: str = ""  # optional free-tier key (100k req/mo); empty uses keyless public endpoint
     keenable_mode: str = "auto"  # auto (single-hop questions -> realtime + pro escalation; keyword/agent/multi-hop -> pro) | pro | realtime
+    keenable_hedge_enabled: bool = True  # race slow keyed Pro against realtime
+    keenable_rescue_enabled: bool = True  # query variants and automatic Pro escalation
+    fused_branch_reserve: bool = False  # opt-in: reserve speculative reads for slower subqueries
     fetch_concurrency: int = 24
     host_concurrency: int = 1  # simultaneous requests to one host
     domain_interval: float = 1.0  # minimum seconds between request starts to one host

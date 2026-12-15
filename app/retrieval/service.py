@@ -8,6 +8,7 @@ failed), so a surprising answer can be traced to the step that produced it.
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -23,7 +24,8 @@ import httpx
 from . import content, extract, multihop, routing, scholar, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
-from .keenable import KeenableSearch
+from .excerpts import BranchReserve, Start, cap_service
+from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, retry_after_seconds
 from .render import Crawl4AI, RenderError
 from .search import CODE_QUERY, DDGSearch, SITE_OP, SearchError, SearXNG, is_query_echo_spam, merge_rrf
@@ -49,9 +51,23 @@ QUESTION_START = re.compile(
 DIRECT_FILE_EXT = (".pdf", ".xml", ".json", ".csv", ".tsv", ".txt", ".doc", ".docx", ".xls", ".xlsx")
 
 
-def _search_cache_key(query, mode, time_range, region, backend, excerpts, excerpt_chars, objective, excluded) -> str:
-    # Cache the overfetch pool across result counts, but not across different passage selections.
+def _search_cache_key(
+    query, mode, time_range, region, backend, excerpts, excerpt_chars, objective, excluded,
+    *, settings: Settings, max_results: int, fused: bool = False,
+) -> str:
+    # The visible window affects rescue ranking. Fused branches also have a smaller fetch pool.
+    # Never write a provider credential to the SQLite key.
+    key = (settings.keenable_api_key or "").strip()
+    active = settings.keenable_enabled and backend == "auto" and mode != "news" and bool(key or settings.egress_proxy)
+    tenant = hmac.digest(key.encode(), b"retrieval/search-cache/v16", "sha256")[:16].hex() if active and key else None
+    # SearXNG/DDGS cache the whole pool. Explicit Wikipedia fast-path hits
+    # instead cache an already sliced list, and keyed rescue uses the window.
+    wiki_window = (not fused and excerpts and mode != "news" and backend != "ddgs"
+                   and settings.wikipedia_fast_path and wiki.strip_wiki_site(query)[1])
     return json.dumps([
+        "v16", max_results if tenant or wiki_window else None, fused, active, tenant, bool(settings.egress_proxy),
+        settings.keenable_mode.strip().lower(), initial_mode(query, settings) if active else None,
+        settings.keenable_hedge_enabled, settings.keenable_rescue_enabled, settings.wikipedia_fast_path,
         " ".join(query.lower().split()), mode, time_range, region, backend,
         bool(excerpts), int(excerpt_chars) if excerpts else 0,
         " ".join((objective or "").split()), sorted(excluded),
@@ -456,12 +472,24 @@ class Service:
         first_batch_at: float | None = None
         spec_view = {"objective": focus_obj, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
 
-        def on_batch(batch_rows: list[dict]) -> None:
+        reserve = BranchReserve(len(queries), EXCERPT_MAX_PAGES) if excerpts and self.s.fused_branch_reserve else None
+
+        def start_read(item: Start) -> None:
+            spec_tasks[item.canonical] = asyncio.create_task(
+                self._read_one(
+                    item.url, spec_view, "never", fresh,
+                    http_timeout=EXCERPT_FETCH_TIMEOUT, http_retries=0,
+                    http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES,
+                )
+            )
+
+        def on_batch(index: int, batch_rows: list[dict]) -> None:
             nonlocal first_batch_at
             if not excerpts:
                 return
             if first_batch_at is None:
                 first_batch_at = time.monotonic()
+            candidates = []
             for r in batch_rows:
                 if len(spec_tasks) >= EXCERPT_MAX_PAGES:
                     break
@@ -474,19 +502,21 @@ class Service:
                 if is_query_echo_spam(url, r.get("title") or "", combined_q):
                     continue
                 host = host_of(url).removeprefix("www.")
-                if spec_hosts.get(host, 0) >= 2:
-                    continue
-                spec_hosts[host] = spec_hosts.get(host, 0) + 1
-                spec_tasks[canon] = asyncio.create_task(
-                    self._read_one(
-                        url, spec_view, "never", fresh,
-                        http_timeout=EXCERPT_FETCH_TIMEOUT, http_retries=0,
-                        http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES,
-                    )
-                )
+                item = Start(url, canon, host)
+                if reserve:
+                    candidates.append(item)
+                elif spec_hosts.get(host, 0) < 2:
+                    spec_hosts[host] = spec_hosts.get(host, 0) + 1
+                    start_read(item)
+            if reserve:
+                for item in reserve.offer(index, candidates):
+                    start_read(item)
 
-        async def run_one_sub(q: str) -> dict:
-            ckey = _search_cache_key(q, mode, time_range, region, backend, excerpts, excerpt_chars, focus_obj, excluded)
+        async def fetch_sub(index: int, q: str) -> dict:
+            ckey = _search_cache_key(
+                q, mode, time_range, region, backend, excerpts, excerpt_chars, focus_obj, excluded,
+                settings=self.s, max_results=max_results, fused=True,
+            )
             if not fresh and (hit := self.cache.get("search", ckey)):
                 r = dict(hit)
                 r["route"] = list(r.get("route") or [])
@@ -495,8 +525,9 @@ class Service:
             if uncached_is_default:
                 r = await self._search_uncached(
                     q, news, 16, time_range, region, lang, backend,
-                    objective=focus_obj, on_batch=on_batch,
+                    objective=focus_obj, on_batch=lambda rows: on_batch(index, rows),
                     excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded,
+                    visible_results=max_results,
                 )
             else:
                 r = await self._search_uncached(q, news, 16, time_range, region, lang, backend)
@@ -506,8 +537,18 @@ class Service:
                 self.cache.set("search", ckey, r, self.s.degraded_ttl)
             return r
 
+        async def run_one_sub(index: int, q: str) -> dict:
+            try:
+                return await fetch_sub(index, q)
+            finally:
+                # Cache hits, errors and empty searches also release their unused slots.
+                # Cancellation is teardown: don't add tasks after the cleanup snapshot.
+                if reserve and not asyncio.current_task().cancelling():
+                    for item in reserve.finish(index):
+                        start_read(item)
+
         # Launch all web queries + parallel Wikipedia + parallel Scholarly lanes concurrently.
-        web_tasks = [asyncio.create_task(run_one_sub(q)) for q in queries]
+        web_tasks = [asyncio.create_task(run_one_sub(i, q)) for i, q in enumerate(queries)]
         wiki_tasks: list[asyncio.Task] = []
         scholar_tasks: list[asyncio.Task] = []
         if (
@@ -1061,7 +1102,7 @@ class Service:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
         # Preserve neural ranking order when Keenable supplied the primary results; only apply
-        # bag-of-words post-fetch re-ranking & lower-rank excerpt dropping on SearXNG results.
+        # bag-of-words post-fetch reranking and excerpt redistribution on non-neural results.
         is_neural = any(r.get("backend") == "keenable" for r in enriched)
         if not is_neural:
             q_phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
@@ -1079,28 +1120,7 @@ class Service:
 
             enriched.sort(key=_post_score)
 
-        for rank, r in enumerate(enriched, 1):
-            r.pop("_cov", None)
-            r["rank"] = rank
-            if is_neural:
-                continue
-            exs = r.get("excerpts") or []
-            if exs:
-                if rank >= 6 or (rank >= 5 and not r.get("excerpt_matched")):
-                    r.pop("excerpts", None)
-                    r.pop("excerpt_matched", None)
-                elif rank == 5:
-                    lim = max(450, int(excerpt_chars * 0.45))
-                    if len(exs[0]) > lim:
-                        r["excerpts"] = [exs[0][:lim]]
-                elif rank == 4:
-                    lim = max(550, min(900, int(excerpt_chars * 0.58)))
-                    if len(exs[0]) > lim:
-                        r["excerpts"] = [exs[0][:lim]]
-                elif rank == 3:
-                    lim = max(750, min(1250, int(excerpt_chars * 0.78)))
-                    if len(exs[0]) > lim:
-                        r["excerpts"] = [exs[0][:lim]]
+        cap_service(enriched, excerpt_chars, is_neural=is_neural)
         route.append({
             "step": "excerpts",
             "attempted": len(picked) + len(wiki_indices[:4]),
@@ -1120,7 +1140,10 @@ class Service:
         news = mode == "news"
         site, terms = _site_query(query)
         focus_obj = objective or terms
-        key = _search_cache_key(query, mode, time_range, region, backend, excerpts, excerpt_chars, objective, excluded)
+        key = _search_cache_key(
+            query, mode, time_range, region, backend, excerpts, excerpt_chars, objective, excluded,
+            settings=self.s, max_results=max_results,
+        )
 
         # Fast-path streaming pipeline for uncached general searches with excerpts=True:
         # runs Wikipedia MediaWiki API in parallel with unbundled per-engine SearXNG calls,
@@ -2188,6 +2211,11 @@ class Service:
             return {"url": url, "outcome": "failed", "duration_ms": ms(start),
                     "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
         doc["url"] = url
+        if view["objective"]:
+            # Ranking large tables can otherwise block unrelated reads on this loop.
+            variant = (doc.get("variants") or {}).get(view["format"])
+            if len(variant or doc.get("content") or "") >= 200_000:
+                return await asyncio.to_thread(self._shape, doc, view, start)
         return self._shape(doc, view, start)
 
     def _shape(self, doc: dict, view: dict, start: float) -> dict:
@@ -2211,17 +2239,22 @@ class Service:
             text, doc["section"] = part, view["section"]
         budget = view["max_chars"]
         doc["chars_total"] = len(text)
+        piece = ""
         if view["objective"]:
             if view.get("include_lead"):
                 piece, matched, cov = content.focus_with_coverage(text, view["objective"], budget, include_lead=True)
             else:
                 piece, matched, cov = content.focus_with_coverage(text, view["objective"], budget)
+            if not piece and text:
+                matched = False
+                doc["warning"] = ("No complete focused passage fit. Showing a document window; "
+                                  "qualifying notes may be outside it.")
             doc["focused"] = matched
             if matched and view.get("_track_cov"):
                 doc["_focus_cov"] = round(cov, 4)
             doc["truncated"] = not matched and len(text) > budget
-        else:
-            off = min(view["offset"], len(text))
+        if not piece:
+            off = min(view.get("offset", 0), len(text))
             piece = text[off:off + budget]
             if off:
                 doc["offset"] = off

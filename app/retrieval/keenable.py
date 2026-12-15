@@ -325,6 +325,19 @@ def _reset_delay_seconds(reset_hdr: str | None, default_s: float = 120.0) -> flo
         return default_s
 
 
+def initial_mode(query: str, settings: Settings, mode: str | None = None) -> tuple[str, bool]:
+    """Resolve the wire mode and whether realtime may auto-escalate, also used for caching."""
+    if not (settings.keenable_api_key or "").strip():
+        return "pro", False
+    effective = (mode or settings.keenable_mode or "auto").strip().lower()
+    if effective not in ("pro", "realtime"):
+        effective = routing.classify_fast_first(query, explicit_mode="auto", has_api_key=True)
+        return effective, effective == "realtime"
+    if not mode and effective == "pro" and RECENCY_QUERY.search(query):
+        effective = "realtime"
+    return effective, False
+
+
 class KeenableSearch:
     def __init__(self, s: Settings):
         self.s = s
@@ -434,7 +447,10 @@ class KeenableSearch:
         phrases = _phrases(_straight_quotes(focus_obj))
         q_toks = set(content.tokens(focus_obj))
         for item in items:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or any(
+                value is not None and not isinstance(value, str)
+                for value in (item.get("url"), item.get("title"), item.get("snippet"), item.get("description"))
+            ):
                 continue
             raw_url = (item.get("url") or "").strip()
             title = (item.get("title") or "").strip()
@@ -471,16 +487,18 @@ class KeenableSearch:
             seen_keys.add(dkey)
             idx = rank_offset + len(out)
             if excerpts:
-                has_text = len(best_text) >= MIN_EXCERPT_CHARS
                 cap = max(excerpt_chars, 6500 if idx < 5 else 4500)
                 if len(best_text) > cap:
-                    focused, _, cov = content.focus_with_coverage(primary, focus_obj, cap - len(prefix) - len(suffix))
-                    best_text = prefix + focused + suffix
+                    budget = max(0, cap - len(prefix) - len(suffix))
+                    focused, _, cov = content.focus_with_coverage(primary, focus_obj, budget)
+                    if not focused and primary.strip() and budget > 0:
+                        focused, cov = primary[:budget].rstrip(), 0.0
+                    best_text = (prefix + focused + suffix)[:cap]
                 else:
                     t_toks = set(content.tokens(f"{title} {best_text}"))
                     cov = len(q_toks & t_toks) / len(q_toks) if q_toks else 0.0
                 row["_cov"] = round(cov, 4)
-                if has_text:
+                if len(best_text.strip()) >= MIN_EXCERPT_CHARS:
                     exact = _matches(best_text, phrases)
                     if exact and len(best_text) > excerpt_chars:
                         best_text = _promote_late_match(best_text, exact, excerpt_chars)[:cap]
@@ -502,6 +520,7 @@ class KeenableSearch:
         excerpt_chars: int = 1600,
         timeout: float = 6.0,
         allow_rescue: bool = True,
+        allow_hedge: bool = True,
     ) -> tuple[list[dict], list[str]]:
         """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
@@ -515,19 +534,7 @@ class KeenableSearch:
         }
         if api_key:
             headers["X-API-KEY"] = api_key
-        eff_mode = (mode or self.s.keenable_mode or "auto").strip().lower()
-        if eff_mode not in ("pro", "realtime", "auto"):
-            eff_mode = "auto"
-        routed_realtime = False
-        if eff_mode == "auto":
-            eff_mode = routing.classify_fast_first(query, explicit_mode="auto", has_api_key=bool(api_key))
-            routed_realtime = eff_mode == "realtime"
-        elif not mode and eff_mode == "pro" and RECENCY_QUERY.search(query):
-            eff_mode = "realtime"
-        # Keyless endpoint only supports `pro`.
-        if not api_key:
-            eff_mode = "pro"
-            routed_realtime = False
+        eff_mode, routed_realtime = initial_mode(query, self.s, mode)
 
         if visible_results is None:
             visible_results = 10
@@ -538,9 +545,26 @@ class KeenableSearch:
             after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
             payload["published_after"] = after
 
+        focus_obj = objective or query
+
+        def parse(response: httpx.Response) -> list[dict] | None:
+            # Each contender owns its dedup state. Distinguish malformed from a valid empty pool.
+            try:
+                items = response.json().get("results")
+                if items is None:
+                    return []
+                if not isinstance(items, list):
+                    return None
+                return self._parse_items(
+                    items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=set(),
+                )
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                return None
+
         # Start the upstream timer after local pacing. Keep an absolute deadline for a stalled queue.
         hedged_realtime = False
-        if api_key and eff_mode == "pro":
+        parsed = None
+        if allow_hedge and self.s.keenable_hedge_enabled and api_key and eff_mode == "pro":
             dispatched = asyncio.Event()
             try:
                 request = self._post_once(
@@ -569,16 +593,21 @@ class KeenableSearch:
                         for task in sorted(done, key=lambda t: t is realtime_task):
                             cand_r, cand_errs = task.result()
                             if cand_r is not None and cand_r.status_code == 200:
-                                hedged_realtime = task is realtime_task
-                                r, errs = cand_r, []
-                                # A simultaneous loser isn't in pending for the cleanup below.
-                                for other in done - {task}:
-                                    if not other.cancelled():
-                                        other.exception()
-                                break
-                            if r is None:
+                                rows = parse(cand_r)
+                                if rows:
+                                    hedged_realtime = task is realtime_task
+                                    r, errs, parsed = cand_r, [], rows
+                                    # A simultaneous loser isn't in pending for the cleanup below.
+                                    for other in done - {task}:
+                                        if not other.cancelled():
+                                            other.exception()
+                                    break
+                                # Prefer a well-formed empty result to a failed request if both miss.
+                                if rows is not None or r is None:
+                                    r, errs, parsed = cand_r, [], rows
+                            elif r is None:
                                 r, errs = cand_r, cand_errs
-                        if r is not None and r.status_code == 200:
+                        if parsed:
                             break
             finally:
                 for task in pending:
@@ -597,22 +626,16 @@ class KeenableSearch:
                 self.cooldown_until = time.monotonic() + (300.0 if r.status_code in (401, 403) else 60.0)
             return [], [f"keenable: HTTP {r.status_code}"]
 
-        try:
-            data = r.json()
-            items = data.get("results") or []
-            if not isinstance(items, list):
-                raise ValueError("results not a list")
-        except Exception:
+        if parsed is None:
+            parsed = parse(r)
+        if parsed is None:
             self.consecutive_errors += 1
             return [], ["keenable: malformed JSON"]
 
         self.consecutive_errors = 0
-        focus_obj = objective or query
-        seen_keys: set[tuple[str, str, str]] = set()
-        out = self._parse_items(
-            items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=seen_keys,
-        )
-        out = _rank_candidates(out)
+        seen_keys = {_dedup_key(row["canonical_url"]) for row in parsed}
+        out = _rank_candidates(parsed)
+        allow_rescue = allow_rescue and self.s.keenable_rescue_enabled
 
         # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
         # misses salient entities/numbers, escalate once to `pro` and keep the richer pool.
