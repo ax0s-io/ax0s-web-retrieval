@@ -3,9 +3,11 @@
 import asyncio
 from collections import defaultdict
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import posixpath
 import re
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 import httpx
 from ddgs import DDGS
@@ -38,6 +40,68 @@ SPAM_PATH_RE = re.compile(
 JOB_QUERY_RE = re.compile(r"\b(?:job|jobs|career|hiring|salary|vacancy|recruiter|linkedin)\b", re.I)
 ECHO_ENC_RE = re.compile(r"(?:%22|%2b|\+[^/]+\+[^/]+\+)", re.I)
 ECHO_QUERY_SPACE_RE = re.compile(r"%20[^&]*%20[^&]*%20", re.I)
+
+
+SITE_URL_RE = re.compile(r'(?<!\S)site:([\w.-]+\.[\w-]{2,}\.?(?:/[^\s"]*)?)(?=\s|$)', re.I)
+STRAGGLER_SECONDS = 0.60
+
+
+def site_query(query: str) -> tuple[str | None, str]:
+    """Only a single unquoted positive site: constrains the whole query, not OR or -site:."""
+    site = SITE_URL_RE.search(query)
+    if (
+        not site or query.count('"', 0, site.start()) % 2
+        or len(re.findall(r"\bsite:", query, re.I)) != 1
+        or re.search(r"(?<!\S)OR(?!\S)|\|", query)
+    ):
+        return None, query
+    terms = " ".join((query[:site.start()] + query[site.end():]).split())
+    return site.group(1).rstrip(".,;)"), terms or query
+
+
+def _scope_host(host: str) -> str:
+    return host.encode("idna").decode("ascii").lower().rstrip(".").removeprefix("www.")
+
+
+def _scope_path(path: str) -> str:
+    decoded = unquote(path).replace("\\", "/")
+    return posixpath.normpath("/" + decoded.lstrip("/")).rstrip("/")
+
+
+@dataclass(frozen=True)
+class SiteScope:
+    host: str
+    path: str
+
+    @classmethod
+    def parse(cls, query: str):
+        target, _ = site_query(query)
+        if not target:
+            return None
+        parts = urlsplit("https://" + target)
+        try:
+            return cls(_scope_host(parts.hostname), _scope_path(parts.path))
+        except UnicodeError:
+            return cls("", "")  # invalid IDNA must not silently broaden the search
+
+    def matches(self, url: str) -> bool:
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in ("https", "http") or not parts.hostname or not self.host:
+                return False
+            host = _scope_host(parts.hostname)
+            path = _scope_path(parts.path)
+        except ValueError:
+            return False
+        return (host == self.host or host.endswith("." + self.host)) and (
+            path == self.path or path.startswith(self.path + "/")
+        )
+
+
+def scoped(rows: list[dict], scope: SiteScope | None) -> list[dict]:
+    if scope is None:
+        return rows
+    return [r for r in rows if scope.matches(r.get("url") or r.get("canonical_url") or "")]
 
 
 def is_query_echo_spam(url: str, title: str, query: str) -> bool:
@@ -207,6 +271,8 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
     URLs corroborated by multiple independent engines rise to the top while single-engine
     ordering is preserved verbatim when `query` and `objective` are omitted.
     """
+    if query:
+        rows = scoped(rows, SiteScope.parse(query))
     if len(rows) <= 1:
         return rows
     per_engine_rank: defaultdict[str, int] = defaultdict(int)
@@ -499,6 +565,7 @@ class SearXNG:
     ) -> tuple[list[dict], list[str]]:
         if news:
             rows, err = await self._search(query, news=True, time_range=time_range, language=language, page=page)
+            rows = scoped(rows, SiteScope.parse(query))
             if len(rows) < 4 and (subs := distill_queries(query)):
                 more, more_err = await self._search(subs[0], news=True, time_range=time_range, language=language, page=page)
                 rows = merge_rrf([*rows, *more], query=query, objective=objective)
@@ -531,20 +598,13 @@ class SearXNG:
         tried = set(chosen)
         sub_queries = distill_queries(query)
 
-        # Always run `duckduckgo web` independently when quotes are present so it receives its
-        # quote-sanitized query without degrading exact-phrase support on companion engines.
-        split_ddg = (
-            len(chosen) > 1
-            and "duckduckgo web" in chosen
-            and ('"' in query or SITE_OP.search(query))
-        )
-        if (on_batch is not None or split_ddg) and len(chosen) > 1:
-            tasks = [
-                asyncio.create_task(self._run_engines(query, [e], time_range=time_range, language=language, page=page))
-                for e in chosen
-            ]
-        else:
-            tasks = [asyncio.create_task(self._run_engines(query, chosen, time_range=time_range, language=language, page=page))]
+        # Request engines independently: one slow engine must not hold the entire
+        # SearXNG response, and only DDG should receive a sanitized query.
+        scope = SiteScope.parse(query)
+        tasks = [
+            asyncio.create_task(self._run_engines(query, [e], time_range=time_range, language=language, page=page))
+            for e in chosen
+        ]
         # On `site:` queries where only 1 non-DDG engine was picked (e.g. yandex), fire a companion
         # sanitized domain query on `duckduckgo web` when healthy so English/US recall stays high.
         if (
@@ -558,7 +618,8 @@ class SearXNG:
             if ddg_q and ddg_q != query:
                 tried.add("duckduckgo web")
                 tasks.append(asyncio.create_task(self._run_engines(ddg_q, ["duckduckgo web"], time_range=time_range, language=language, page=page)))
-        used_for_subs = set(chosen)
+        primary = set(tasks)
+        used_for_subs = set(tried)
         now_t = asyncio.get_running_loop().time()
         for sq in sub_queries:
             # Only fire optional distilled sub-queries on an engine that isn't mid-cooldown, so
@@ -571,43 +632,46 @@ class SearXNG:
                 used_for_subs.update(sub_eng)
                 tasks.append(asyncio.create_task(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page)))
 
-        rows: list[dict] = []
-        live_err: list[str] = []
-        if on_batch is not None:
-            pending = set(tasks)
-            first_hit_at: float | None = None
-            loop = asyncio.get_running_loop()
-            try:
-                while pending:
-                    # Cut off hung stragglers (>0.60s after the first engine returns >=6 rows) so
-                    # slow engines never stall interactive agent searches.
-                    wait_to = None
-                    if first_hit_at is not None and len(rows) >= 6:
-                        rem = first_hit_at + 0.60 - loop.time()
-                        if rem <= 0:
-                            break
-                        wait_to = rem
-                    done, pending = await asyncio.wait(pending, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
-                    if not done:
-                        break
-                    for t in done:
-                        rlist, ulist = t.result()
-                        clean_batch = [r for r in rlist if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
-                        rows.extend(clean_batch or rlist)
-                        live_err.extend(ulist)
-                        if clean_batch:
-                            if first_hit_at is None:
-                                first_hit_at = loop.time()
-                            on_batch(clean_batch)
-            finally:
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-        else:
-            runs = await asyncio.gather(*tasks)
-            rows = [r for rlist, _ in runs for r in rlist]
-            live_err = [u for _, ulist in runs for u in ulist]
+        pending = set(tasks)
+        deadline = None
+        loop = asyncio.get_running_loop()
+        batches = {}
+        try:
+            while pending:
+                wait = None if deadline is None else max(0, deadline - loop.time())
+                done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    break
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    try:
+                        batch, failures = task.result()
+                    except SearchError as exc:
+                        if exc.kind != "backend_down" or len(tasks) == 1:
+                            raise
+                        batch, failures = [], [f"searxng: {exc}"]
+                    batch = scoped(batch, scope)
+                    batches[task] = (batch, failures)
+                    clean = [r for r in batch if not is_query_echo_spam(
+                        r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
+                    )]
+                    if clean and task in primary and deadline is None:
+                        deadline = loop.time() + STRAGGLER_SECONDS
+                    if clean and on_batch is not None:
+                        on_batch(clean)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Stable tie-breaking regardless of completion order. Preserve raw DDG rows
+        # so spam-heavy batches can trigger the existing second-page recovery.
+        rows = [r for task in tasks if task in batches for r in batches[task][0]]
+        live_err = [u for task in tasks if task in batches for u in batches[task][1]]
+        if pending:
+            # Intentional cutoff, not an engine failure. Don't re-launch the straggler.
+            return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
         # Quoted-query zero-result recovery: if strict quotes caused an engine (e.g. yandex) to
         # return 0 rows, or SEO spam stripped DDG down to <5 clean rows, run one fast backup wave.
@@ -635,11 +699,12 @@ class SearXNG:
             ))
         if recovery_tasks:
             try:
-                rec_runs = await asyncio.wait_for(asyncio.gather(*recovery_tasks, return_exceptions=True), timeout=0.75)
+                remaining = 0.75 if deadline is None else min(0.75, max(0, deadline - loop.time()))
+                rec_runs = await asyncio.wait_for(asyncio.gather(*recovery_tasks, return_exceptions=True), timeout=remaining)
                 for rr in rec_runs:
                     if isinstance(rr, tuple):
                         rlist, ulist = rr
-                        rclean = [r for r in rlist if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
+                        rclean = [r for r in scoped(rlist, scope) if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
                         rows.extend(rclean)
                         live_err.extend(ulist)
                         if on_batch is not None and rclean:
@@ -659,7 +724,16 @@ class SearXNG:
             backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
             if backup:
                 fallback_q = sub_queries[0] if (not rows and sub_queries) else query
-                more_rows, more_err = await self._run_engines(fallback_q, backup, time_range=time_range, language=language, page=page)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        more_rows, more_err = await self._run_engines(
+                            fallback_q, backup, time_range=time_range, language=language, page=page,
+                        )
+                except TimeoutError:
+                    if deadline is None:
+                        raise
+                    more_rows, more_err = [], []
+                more_rows = scoped(more_rows, scope)
                 rows = [*rows, *more_rows]
                 live_err = [*live_err, *more_err]
                 if on_batch is not None and more_rows:
@@ -781,4 +855,4 @@ class DDGSearch:
             )
             if res:
                 out.append(res)
-        return out
+        return scoped(out, SiteScope.parse(query))

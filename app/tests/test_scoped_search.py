@@ -1,0 +1,197 @@
+"""Scope is an inclusion rule, not a rank boost or a query hint."""
+
+import asyncio
+
+import pytest
+
+from retrieval import search
+from retrieval.config import Settings
+from retrieval.search import SiteScope, merge_rrf, result
+from retrieval.service import Service
+
+
+@pytest.mark.parametrize("target,url,expected", [
+    ("linkedin.com/in", "https://linkedin.com/in", True),
+    ("linkedin.com/in/", "https://www.linkedin.com/in/satya", True),
+    ("WWW.LinkedIn.com./in", "https://ca.linkedin.com./in/satya/?x=1#about", True),
+    ("linkedin.com/in", "https://linkedin.com/insights", False),
+    ("linkedin.com/in", "https://linkedin.com.evil.org/in/satya", False),
+    ("linkedin.com/in", "https://notlinkedin.com/in", False),
+    ("linkedin.com/in", "https://linkedin.com/in/%2e%2e/insights", False),
+    ("linkedin.com/in", "https://linkedin.com/%69n/./satya", True),
+    ("github.com/chrisblaschke", "https://github.com/chrisblaschke/ax0s", True),
+    ("github.com/chrisblaschke", "https://github.com/chrisblaschke-fork", False),
+    ("github.com/astral-sh/uv", "https://github.com/astral-sh/uvx", False),
+    ("docs.python.org/3/library/", "https://docs.python.org/3//library/asyncio-task.html", True),
+    ("docs.python.org/3/library", "https://docs.python.org/3/library.html", False),
+    ("docs.python.org/3/library", "https://python.org/3/library/task", False),
+    ("docs.python.org/3/library", "https://docs.python.org/3/Library", False),
+    ("docs.python.org", "https://docs.python.org/", True),
+    ("bücher.example/lesen", "https://xn--bcher-kva.example/lesen", True),
+    ("github.com/foo", "https://[invalid", False),
+])
+def test_scope_boundaries(target, url, expected):
+    assert SiteScope.parse(f"one SITE:{target} two").matches(url) is expected
+
+
+@pytest.mark.parametrize("query", [
+    "-site:example.org/news test", "site:a.org/x OR site:b.org/y", '"site:a.org/x" tips',
+    "site:example.org/a site:example.org/b", "site:example.org/x OR general",
+])
+def test_ambiguous_operators_do_not_narrow(query):
+    assert SiteScope.parse(query) is None
+
+
+def row(url, engine="yandex"):
+    return result(url, "Useful", "Some text", "searxng", [engine], None)
+
+
+GOOD = "https://github.com/chrisblaschke/ax0s"
+BAD = "https://github.com/another/ax0s"
+QUERY = "site:github.com/chrisblaschke Ax0s"
+
+
+def test_rrf_discards_off_scope_consensus_even_for_one_row():
+    assert merge_rrf([row(BAD)], query=QUERY) == []
+    rows = merge_rrf([row(BAD), row(BAD, "duckduckgo web"), row(GOOD)], query=QUERY)
+    assert [r["url"] for r in rows] == [GOOD]
+
+
+@pytest.mark.parametrize("backend", ["searxng", "ddgs", "keenable"])
+def test_filter_precedes_visible_slice_and_excerpts(tmp_path, backend):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=backend == "keenable",
+                               keenable_api_key="test", wikipedia_fast_path=False))
+        captured = []
+
+        async def fake(*args, **kwargs):
+            rows = [row(f"{BAD}/{i}") for i in range(25)] + [row(GOOD), row(GOOD + "/issues")]
+            for r in rows:
+                r["backend"] = backend
+            return rows if backend == "ddgs" else (rows, [])
+
+        async def attach(query, rows, *args, **kwargs):
+            captured.extend(r["url"] for r in rows)
+            return rows
+
+        getattr(svc, backend).search = fake
+        svc._attach_excerpts = attach
+        try:
+            res = await svc.search([QUERY], backend="auto" if backend == "keenable" else backend,
+                                   mode="news" if backend == "ddgs" else "general", max_results=1, excerpts=True)
+            assert captured == [GOOD]
+            assert res["queries"][0]["route"][0]["results"] == 2
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_no_in_scope_hits_are_empty_even_with_excerpts(tmp_path):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+
+        async def fake(query, **kwargs):
+            return [row(BAD)], []
+
+        async def unexpected(*args, **kwargs):
+            pytest.fail("a section prefix or unrelated result was fetched")
+
+        svc.searxng.search = fake
+        svc._read_one = unexpected
+        try:
+            for fresh in (True, False):
+                response = await svc.search([QUERY], excerpts=True, fresh=fresh)
+                answer = response["queries"][0]
+                assert answer["outcome"] == "empty" and answer["results"] == []
+                assert answer["cached"] is not fresh
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_fusion_filters_each_branch_before_speculative_reads(tmp_path):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+        other = "https://docs.python.org/3/library/task.html"
+        reads = []
+
+        async def fake(query, *, on_batch, **kwargs):
+            match = GOOD if query == QUERY else other
+            batch = [row(BAD), row(match), row(match + "/2")]
+            on_batch(batch)
+            return batch, []
+
+        async def read(url, *args, **kwargs):
+            reads.append(url)
+            return {"outcome": "ok", "content": "text", "focused": True}
+
+        svc.searxng.search = fake
+        svc._read_one = read
+        try:
+            res = await svc.search([QUERY, "site:docs.python.org/3/library asyncio tasks"], fuse=True, excerpts=True)
+            assert {r["url"] for r in res["queries"][0]["results"]} == {GOOD, other, GOOD + "/2", other + "/2"}
+            assert reads and BAD not in reads
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("query", ["ordinary search", QUERY])
+def test_healthy_primary_cancels_straggler_without_benching(tmp_path, monkeypatch, query):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+        engine = svc.searxng
+        cancelled = asyncio.Event()
+
+        async def quality():
+            return {"engines": {"yandex": {"ok": True}, "duckduckgo web": {"ok": True}}}
+
+        async def engines(q, names, **kwargs):
+            if names == ["yandex"]:
+                return [row(GOOD)], []
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(search, "STRAGGLER_SECONDS", 0.01)
+        engine._quality_for_search = quality
+        engine._run_engines = engines
+        try:
+            rows, errors = await asyncio.wait_for(engine.search(query, news=False, time_range=None, language=None), 1)
+            assert rows == [row(GOOD)] and not errors and cancelled.is_set()
+            assert not engine.soft_errors
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_out_of_scope_batch_neither_starts_deadline_nor_streams(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+        engine = svc.searxng
+        streamed = []
+
+        async def quality():
+            return {"engines": {"yandex": {"ok": True}, "duckduckgo web": {"ok": True}}}
+
+        async def engines(q, names, **kwargs):
+            if names == ["yandex"]:
+                await asyncio.sleep(0.02)
+                return [row(GOOD)], []
+            return [row(BAD, "duckduckgo web")] * 10, []
+
+        monkeypatch.setattr(search, "STRAGGLER_SECONDS", 0)
+        engine._quality_for_search = quality
+        engine._run_engines = engines
+        try:
+            rows, _ = await engine.search(QUERY, news=False, time_range=None, language=None, on_batch=streamed.extend)
+            assert rows == streamed == [row(GOOD)]
+        finally:
+            await svc.close()
+
+    asyncio.run(run())

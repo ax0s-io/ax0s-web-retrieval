@@ -323,7 +323,7 @@ def test_unusable_cached_docs_leave_wiki_ready_and_batch_paths_open(tmp_path, mo
     asyncio.run(run())
 
 
-def test_site_path_partitions_overfetch_and_preserves_explicit_objectives(tmp_path):
+def test_site_path_filters_overfetch_and_preserves_explicit_objectives(tmp_path):
     async def run():
         svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         urls = [
@@ -342,7 +342,7 @@ def test_site_path_partitions_overfetch_and_preserves_explicit_objectives(tmp_pa
         try:
             query = "Cobalt site:example.com/reports/2024 production"
             out = await svc.search([query], max_results=4, excerpts=True)
-            assert [r["url"] for r in out["queries"][0]["results"]] == [urls[i] for i in (2, 4, 0, 1)]
+            assert [r["url"] for r in out["queries"][0]["results"]] == [urls[i] for i in (2, 4)]
             assert calls == [(query, "Cobalt production")]
             await svc.search([query], objective="Reported costs")
             assert calls[-1] == (query, "Reported costs")
@@ -396,7 +396,7 @@ def test_bare_wikipedia_site_allows_multihop_after_wiki_miss(tmp_path, monkeypat
         lookups = []
 
         async def search(query, **kw):
-            return [_neural_row("https://news.example/degree",
+            return [_neural_row("https://en.wikipedia.org/wiki/University_degree",
                                 "Alice Fields received an honorary doctorate from Lakeview University.")], []
 
         async def no_wiki(*args, **kw):

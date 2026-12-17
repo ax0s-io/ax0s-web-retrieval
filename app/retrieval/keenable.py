@@ -22,7 +22,7 @@ import httpx
 
 from . import content, routing
 from .config import Settings
-from .search import RECENCY_QUERY, result
+from .search import RECENCY_QUERY, SiteScope, result
 
 KEENABLE_BASE = "https://api.keenable.ai"
 KEENABLE_TITLE = "ax0s-web-retrieval/0.2.0"
@@ -442,6 +442,7 @@ class KeenableSearch:
         excerpt_chars: int,
         seen_keys: set[tuple[str, str, str]],
         rank_offset: int = 0,
+        scope: SiteScope | None = None,
     ) -> list[dict]:
         out: list[dict] = []
         phrases = _phrases(_straight_quotes(focus_obj))
@@ -453,6 +454,8 @@ class KeenableSearch:
             ):
                 continue
             raw_url = (item.get("url") or "").strip()
+            if scope and not scope.matches(raw_url):
+                continue
             title = (item.get("title") or "").strip()
             raw_snip = _clean_snippet((item.get("snippet") or "").strip())
             desc = _clean_snippet((item.get("description") or "").strip())
@@ -546,6 +549,7 @@ class KeenableSearch:
             payload["published_after"] = after
 
         focus_obj = objective or query
+        scope = SiteScope.parse(query)
 
         def parse(response: httpx.Response) -> list[dict] | None:
             # Each contender owns its dedup state. Distinguish malformed from a valid empty pool.
@@ -556,7 +560,7 @@ class KeenableSearch:
                 if not isinstance(items, list):
                     return None
                 return self._parse_items(
-                    items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=set(),
+                    items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=set(), scope=scope,
                 )
             except (ValueError, TypeError, AttributeError, RecursionError):
                 return None
@@ -661,7 +665,7 @@ class KeenableSearch:
                         focus_obj=focus_obj,
                         excerpts=excerpts,
                         excerpt_chars=excerpt_chars,
-                        seen_keys=pro_seen,
+                        seen_keys=pro_seen, scope=scope,
                     )
                     if pro_rows:
                         complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
@@ -684,7 +688,7 @@ class KeenableSearch:
             if isinstance(comp_items, list) and comp_items:
                 comp_rows = self._parse_items(
                     comp_items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars,
-                    seen_keys=seen_keys, rank_offset=plan.head,
+                    seen_keys=seen_keys, rank_offset=plan.head, scope=scope,
                 )
                 out[plan.head:plan.head] = [row for row in comp_rows if plan.accept(row)][:plan.slots]
         return out, []

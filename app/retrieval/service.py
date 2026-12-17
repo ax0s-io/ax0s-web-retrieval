@@ -28,7 +28,10 @@ from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, retry_after_seconds
 from .render import Crawl4AI, RenderError
-from .search import CODE_QUERY, DDGSearch, SITE_OP, SearchError, SearXNG, is_query_echo_spam, merge_rrf
+from .search import (
+    CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
+    merge_rrf, scoped, site_query as _site_query,
+)
 from .urls import URLRejected, host_of, normalize
 
 log = logging.getLogger("retrieval")
@@ -44,7 +47,6 @@ EXCERPT_PDF_MAX_PAGES = 40
 PDF_MAX_PAGES = 300
 WIKI_EARLY_COVERAGE = 0.72
 QUOTED_PHRASE_RE = re.compile(r'"([^"]{3,80})"')
-SITE_URL_RE = re.compile(r'(?<!\S)site:([a-z0-9.-]+\.[a-z]{2,}(?:/[^\s"]*)?)(?=\s|$)', re.I)
 QUESTION_START = re.compile(
     r"^(?:(?:in|on|at|by|from|for)\s+)?(?:who|whom|whose|what|when|where|which|why|how|name|specify)\b", re.I
 )
@@ -68,31 +70,17 @@ def _search_cache_key(
         "v16", max_results if tenant or wiki_window else None, fused, active, tenant, bool(settings.egress_proxy),
         settings.keenable_mode.strip().lower(), initial_mode(query, settings) if active else None,
         settings.keenable_hedge_enabled, settings.keenable_rescue_enabled, settings.wikipedia_fast_path,
-        " ".join(query.lower().split()), mode, time_range, region, backend,
+        " ".join(query.lower().split()), _site_query(query)[0], mode, time_range, region, backend,
         bool(excerpts), int(excerpt_chars) if excerpts else 0,
         " ".join((objective or "").split()), sorted(excluded),
     ])
 
 
-def _site_query(query: str) -> tuple[str | None, str]:
-    """Return a single positive site target and the terms left for lexical focusing."""
-    site = SITE_URL_RE.search(query)
-    if (
-        not site or query.count('"', 0, site.start()) % 2
-        or len(re.findall(r"\bsite:", query, re.I)) != 1
-        or re.search(r"(?<!\S)OR(?!\S)|\|", query)
-    ):
-        return None, query
-    terms = " ".join((query[:site.start()] + query[site.end():]).split())
-    return site.group(1).rstrip(".,;)"), terms or query
-
-
 def _is_direct_file_site_target(target: str, existing_count: int) -> bool:
-    if "/" not in target or target.endswith("/"):
-        return False
-    if existing_count < 2:
-        return True
-    return target.lower().endswith(DIRECT_FILE_EXT)
+    # Enrich sparse hits, but don't invent a result for an empty section search.
+    return "/" in target and not target.endswith("/") and (
+        existing_count == 1 or target.lower().endswith(DIRECT_FILE_EXT)
+    )
 
 
 def _is_structured_doc(url: str) -> bool:
@@ -461,7 +449,8 @@ class Service:
                         "error": {"kind": "sensitive_query", "message": "the query looks like it contains a credential; "
                                   "queries go to public search engines, so remove it and search again"}}
         news = mode == "news"
-        combined_q = " ".join(queries)
+        combined_q = " | ".join(queries)
+        scopes = [SiteScope.parse(q) for q in queries]
         focus_obj = objective or _site_query(combined_q)[1]
         country, _, language = (region or "").partition("-")
         country = "GB" if country == "uk" else country.upper()
@@ -490,7 +479,7 @@ class Service:
             if first_batch_at is None:
                 first_batch_at = time.monotonic()
             candidates = []
-            for r in batch_rows:
+            for r in scoped(batch_rows, scopes[index]):
                 if len(spec_tasks) >= EXCERPT_MAX_PAGES:
                     break
                 url = r.get("url") or ""
@@ -558,7 +547,9 @@ class Service:
             and "_search_uncached" not in self.__dict__
             and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)
         ):
-            for q in queries:
+            for q, scope in zip(queries, scopes):
+                if scope:
+                    continue
                 _, is_sw, _ = wiki.strip_wiki_site(q)
                 if not (SITE_OP.search(q) and not is_sw) and not CODE_QUERY.search(q):
                     wiki_tasks.append(asyncio.create_task(
@@ -597,12 +588,11 @@ class Service:
                     errors.append(wr["error"])
                 route.extend(wr.get("route") or [])
                 q_str = queries[idx_q]
-                for r in wr.get("results") or []:
+                q_res = scoped(wr.get("results") or [], scopes[idx_q])
+                for r in q_res:
                     # Tag engine with subquery index so cross-query URL corroboration boosts RRF naturally.
                     engs = [f"q{idx_q}:{e}" for e in (r.get("engines") or [r.get("backend") or "web"])]
                     all_rows.append({**r, "engines": engs, "_orig_engines": r.get("engines") or []})
-                # Direct site:host/path injection for concrete document URLs or sparse results.
-                q_res = wr.get("results") or []
                 site, _ = _site_query(q_str)
                 if excerpts and site and _is_direct_file_site_target(site, len(q_res)):
                     direct_url = "https://" + site
@@ -1139,6 +1129,7 @@ class Service:
                               "queries go to public search engines, so remove it and search again"}}
         news = mode == "news"
         site, terms = _site_query(query)
+        scope = SiteScope.parse(query)
         focus_obj = objective or terms
         key = _search_cache_key(
             query, mode, time_range, region, backend, excerpts, excerpt_chars, objective, excluded,
@@ -1150,7 +1141,7 @@ class Service:
         # early-commits when Wikipedia already covers non-time-sensitive entity queries cleanly,
         # and otherwise overlaps non-Wikipedia excerpt fetches with slower search engines.
         _, is_site_wiki, _ = wiki.strip_wiki_site(query)
-        has_other_site = bool(SITE_OP.search(query)) and not (is_site_wiki and site)
+        has_other_site = bool(SITE_OP.search(query)) and not (is_site_wiki and scope and not scope.path and scope.host in ("wikipedia.org", "en.wikipedia.org"))
         can_wiki = (
             excerpts
             and not news
@@ -1201,9 +1192,7 @@ class Service:
                 self.cache.set("search", key, res, self.s.degraded_ttl)
             res["cached"] = False
         res["query"] = query
-        raw_results = res["results"]
-        # Direct `site:host/path` fast-path: only inject concrete document/data URLs (e.g. .pdf/.xml/.json)
-        # or when search results are sparse (<2), avoiding wasteful live fetches of section prefixes.
+        raw_results = scoped(res["results"], scope)
         if excerpts and site and _is_direct_file_site_target(site, len(raw_results)):
             direct_url = "https://" + site
             if not (excluded and _domain_excluded(direct_url, excluded)):
@@ -1224,24 +1213,16 @@ class Service:
                     pass
         if excluded:
             raw_results = [r for r in raw_results if not _domain_excluded(r.get("url") or "", excluded)]
-        if any(r.get("backend") == "keenable" for r in raw_results):
-            # Stable partition before slicing, so in-scope tail hits surface without a second search.
-            if site and (scope := urlsplit("https://" + site)).path not in ("", "/"):
-                host = scope.hostname.removeprefix("www.")
-
-                def outside_scope(row: dict) -> bool:
-                    parts = urlsplit(row.get("url") or "")
-                    return (parts.hostname or "").removeprefix("www.") != host or not (
-                        parts.path == scope.path or parts.path.startswith(scope.path.rstrip("/") + "/")
-                    )
-
-                raw_results = sorted(raw_results, key=outside_scope)
-        elif objective and len(raw_results) > 1:
+        if objective and len(raw_results) > 1 and not any(r.get("backend") == "keenable" for r in raw_results):
             raw_results = merge_rrf(raw_results, query=query, objective=focus_obj)
         rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 1)]
         if excerpts and rows:
             rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj)
         res["results"] = rows
+        if scope and not rows and res["outcome"] == "ok":
+            res["outcome"] = "empty"
+        elif rows and res["outcome"] == "empty":
+            res["outcome"] = "ok"
         return res
 
     async def _search_one_streaming(
@@ -1332,7 +1313,7 @@ class Service:
         )
         scholar_task = (
             asyncio.create_task(scholar.search_scholarly(self.fetcher, query, focus_obj, timeout=0.85))
-            if scholar.is_scholarly_query(query)
+            if not is_site_wiki and scholar.is_scholarly_query(query)
             else None
         )
         # Keep _search_uncached compatible with tests that monkeypatch it with positional args only.
@@ -1845,7 +1826,7 @@ class Service:
                     for rtq, k2_rows, k2_err in rt_results:
                         if k2_err:
                             k2_errs.append(k2_err)
-                        for r in k2_rows:
+                        for r in scoped(k2_rows, SiteScope.parse(query)):
                             canon = r.get("canonical_url") or r.get("url") or ""
                             if not canon or canon in seen_k2:
                                 continue
@@ -1920,6 +1901,7 @@ class Service:
         excluded: tuple[str, ...] = (),
         visible_results: int | None = None,
     ) -> dict:
+        scope = SiteScope.parse(query)
         route, merged, seen = [], [], {}
         failed_engines: set[str] = set()  # any SearXNG engine failure: makes the outcome degraded
         refused: set[str] = set()  # engines that refused our IP: DDGS must not hit them again
@@ -1952,7 +1934,7 @@ class Service:
             )
             self.note("keenable", ms(tk), bool(krows) or not kerrs)
             clean_k = [
-                r for r in krows
+                r for r in scoped(krows, scope)
                 if not (excluded and _domain_excluded(r.get("url") or "", excluded))
                 and not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)
             ]
@@ -1976,6 +1958,7 @@ class Service:
                     objective=objective, on_batch=on_batch,
                 )
                 self.note("searxng", ms(t), True)
+                rows = scoped(rows, scope)
                 add(rows)
                 step = {"backend": "searxng", "ms": ms(t), "results": len(rows)}
                 if unresponsive:
@@ -2011,6 +1994,7 @@ class Service:
                     rows = await self.ddgs.search(query, time_range=time_range, region=region,
                                                   max_results=max_results, names=names)
                     self.note("ddgs", ms(t), True)
+                    rows = scoped(rows, scope)
                     add(rows)
                     if reason.endswith("no dates"):
                         merged.sort(key=lambda r: not r["published_at"])  # stable: dated first, ranks kept

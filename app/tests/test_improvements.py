@@ -58,7 +58,7 @@ def test_site_query_skips_ddg_web_and_hedges_on_empty_primary():
             assert rows and rows[0]["url"] == "https://ag.ny.gov/breach"
             assert not errs
             query_calls = [engs for q, engs in seen if q.startswith("site:")]
-            assert len(query_calls) == 2
+            assert query_calls == [("yahoo",), ("yandex",), ("brave",)]
             assert all("duckduckgo web" not in engs for engs in query_calls)
 
     asyncio.run(run())
@@ -79,8 +79,8 @@ def test_soft_error_tolerates_single_glitch_before_benching():
                 })
             n += 1
             return httpx.Response(200, json={
-                "results": _rows("yandex", ["https://example.com/1"]),
-                "unresponsive_engines": [["yahoo", "parsing error"]],
+                "results": _rows("yandex", ["https://example.com/1"]) if "yandex" in engines else [],
+                "unresponsive_engines": [["yahoo", "parsing error"]] if "yahoo" in engines else [],
             })
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
