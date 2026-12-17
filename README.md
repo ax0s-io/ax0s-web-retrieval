@@ -84,7 +84,7 @@ Every benchmark script and raw result file lives in [`benchmarks/`](benchmarks/R
 
 - **Track 1 (Scrapinghub article extraction, `track1_scrapinghub_181.json`, 181/181 pages, measured on `v0.2.0`):**
   - **#1 of 36 extractors on F1 (`0.9713`)** at **12.1 ms/page** (82 pages/sec on one CPU core, Markdown links unwrapped to match plain-text ground truth; `0.9174` F1 on raw Markdown with links intact). Beats paid ML AutoExtract (`0.9700`), Rust `rs_trafilatura` (`0.9700`), Go `go_trafilatura` (`0.9597`), upstream Python `trafilatura` (`0.9575`), paid Diffbot (`0.9509`), `newspaper4k` (`0.9487`), and Mozilla `Readability.js` (`0.9467`).
-  - **#2 of 36 on Recall (`0.9821`)** and `0.9607` Precision (`180` `trafilatura`, `1` `page-markdown`).
+  - **`0.9821` Recall** (`#2` among extractors with F1 ≥ `0.90`, behind `rs_trafilatura` at `0.990`) and **`0.9607` Precision** (`180` `trafilatura`, `1` `page-markdown`).
 - **Track 2 (WebCrawlerAPI live scraping, `track2_full_robots_off.jsonl` and `track2_full_robots_on.jsonl`, 867/867 valid URLs, measured at `61cfccd`, Dec 10, 2026, before `v0.2.0`):**
   - **#1 of 8 on overall Markdown F1 (`0.6290` robots off / `0.6282` robots on)** and **#1 of 8 on content coverage on OK pages (`94.3%` / `94.1%`)**, with a **99.1% / 99.0% no-lie rate**.
   - **Smallest full-content Markdown (`3,020` median chars/page robots off, `3,060` robots on):** smaller than WebCrawlerAPI (`3,959`), Crawl4AI (`4,954`), Firecrawl (`7,821`), and Jina (`16,399`) while scoring higher F1 and coverage.

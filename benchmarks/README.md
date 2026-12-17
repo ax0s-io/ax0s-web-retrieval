@@ -21,7 +21,7 @@ Scrapinghub ground truth stores plain text (`articleBody`). Because `ax0s-web-re
 | Plain text (links unwrapped) | **0.9713** (+/- 0.0039) | 0.9607 | 0.9821 | 12.1 ms/page |
 | Raw Markdown (links intact) | 0.9174 (+/- 0.0061) | 0.8737 | 0.9656 | 12.1 ms/page |
 
-Backends selected on the 181 pages: `trafilatura` (180) and `page-markdown` (1), total elapsed `2.194 s` (82 pages/sec on one CPU core). Ranks **#1 of 36** extractors on F1 and **#2 of 36** on Recall, ahead of AutoExtract (0.9700), `rs_trafilatura` (0.9700), `go_trafilatura` (0.9597), upstream `trafilatura` (0.9575), Diffbot (0.9509), `newspaper4k` (0.9487), and `Readability.js` (0.9467).
+Backends selected on the 181 pages: `trafilatura` (180) and `page-markdown` (1), total elapsed `2.194 s` (82 pages/sec on one CPU core). Ranks **#1 of 36** extractors on F1 and **#2 among extractors with F1 >= 0.90** on Recall (behind `rs_trafilatura` at `0.990`), ahead of AutoExtract (0.9700), `rs_trafilatura` (0.9700), `go_trafilatura` (0.9597), upstream `trafilatura` (0.9575), Diffbot (0.9509), `newspaper4k` (0.9487), and `Readability.js` (0.9467).
 
 Reproduce:
 
