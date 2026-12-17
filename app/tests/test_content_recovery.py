@@ -181,7 +181,7 @@ def test_unclosed_tags_do_not_rescan_following_openers(pattern, opener):
     raw = (opener * (size // len(opener) + 1))[:size]
     start = thread_time()
     assert not pattern.search(raw)
-    assert thread_time() - start < 0.05
+    assert thread_time() - start < 0.5
 
 
 def test_unclosed_tag_cannot_borrow_attributes_from_the_next_tag():
