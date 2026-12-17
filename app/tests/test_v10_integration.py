@@ -146,7 +146,7 @@ def test_fast_question_without_excerpts_keeps_full_fetch_budget(tmp_path):
 
 def test_search_cache_isolates_shaped_results_and_normalizes_inputs(tmp_path, monkeypatch):
     async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_api_key="test"))
+        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         calls = []
 
         async def search(query, **kw):
@@ -325,7 +325,7 @@ def test_unusable_cached_docs_leave_wiki_ready_and_batch_paths_open(tmp_path, mo
 
 def test_site_path_partitions_overfetch_and_preserves_explicit_objectives(tmp_path):
     async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_api_key="test"))
+        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         urls = [
             "https://other.example/reports/2024/a", "https://example.com/reports/2023/a",
             "https://example.com/reports/2024/b", "https://example.com/other",
@@ -364,7 +364,7 @@ def test_site_path_partitions_overfetch_and_preserves_explicit_objectives(tmp_pa
 
 def test_lowercase_or_keeps_direct_site_pdf_and_focus_terms(tmp_path):
     async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_api_key="test"))
+        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         target = "irs.gov/pub/irs-pdf/p17.pdf"
         terms = "standard deduction for single or married filers"
         reads = []
@@ -391,7 +391,7 @@ def test_lowercase_or_keeps_direct_site_pdf_and_focus_terms(tmp_path):
 
 def test_bare_wikipedia_site_allows_multihop_after_wiki_miss(tmp_path, monkeypatch):
     async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_api_key="test"))
+        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         question = "What year was the university that gave Alice Fields an honorary doctorate founded?"
         lookups = []
 
@@ -423,7 +423,7 @@ def test_bare_wikipedia_site_allows_multihop_after_wiki_miss(tmp_path, monkeypat
 
 def test_streaming_wiki_append_requires_grounding_but_preserves_qa_and_in_place_upgrades(tmp_path, monkeypatch):
     async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_api_key="test"))
+        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         existing = "https://en.wikipedia.org/wiki/Existing"
         new = "https://en.wikipedia.org/wiki/Silver_Mine"
         candidate = {

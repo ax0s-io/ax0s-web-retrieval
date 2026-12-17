@@ -17,7 +17,7 @@ def _item(rank, snippet=None, **fields):
 
 
 def _client(api_key="test-key"):
-    return keenable.KeenableSearch(Settings(egress_proxy="", keenable_api_key=api_key, keenable_mode="pro"))
+    return keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key=api_key, keenable_mode="pro"))
 
 
 def _search(query, primary, rescue=(), *, api_key="test-key", tokens=4.0, excerpts=True, **kwargs):

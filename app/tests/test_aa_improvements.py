@@ -252,7 +252,7 @@ def test_fused_multi_query_deduplicates_and_corroborates(tmp_path, monkeypatch):
 
 def test_keenable_neural_order_preserved_with_inplace_wiki_upgrade(tmp_path, monkeypatch):
     async def run():
-        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", search_interval=0, keenable_api_key="test-key"))
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", search_interval=0, keenable_enabled=True, keenable_api_key="test-key"))
         try:
             async def fake_keenable(q, **_kw):
                 r1 = search.result("https://first.example/exact", "Neural Rank 1", "exact answer here", "keenable", ["keenable"], None)

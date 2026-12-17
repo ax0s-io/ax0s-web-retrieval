@@ -1494,7 +1494,7 @@ class Service:
                 combined = merge_rrf([*raw_web, *extra], query=query, objective=focus_obj) if extra else raw_web
             rows = [{**r, "rank": i} for i, r in enumerate(combined[:max_results], 1)]
             # Bounded zero-LLM multi-hop follow-up: Tier 0 (unsliced tail promotion) ->
-            # Tier 1 (one batched MediaWiki lookup) -> Tier 2 (at most ONE targeted realtime Keenable query).
+            # Tier 1 (batched MediaWiki lookups) -> Tier 2 (up to two targeted realtime Keenable queries).
             if (
                 any(r.get("backend") == "keenable" for r in combined)
                 and max_results >= 6
@@ -1811,8 +1811,8 @@ class Service:
                     return bool(r_follow)
 
                 await _run_residual_wiki(w_raw_follow)
-                # Tier 2: up to 2 concurrent targeted realtime Keenable calls for remaining strict gaps
-                # (2 only when two independently grounded comparison operands are both missing post-Wiki).
+                # Tier 2: one realtime query for a remaining gap, or two in parallel
+                # if Wikipedia left both sides of a grounded comparison unresolved.
                 rt_queries = (
                     list(mh_plan.realtime_queries[:2])
                     if mh_plan.realtime_queries

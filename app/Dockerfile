@@ -1,12 +1,13 @@
+# syntax=docker/dockerfile:1
 FROM python:3.13-slim@sha256:ae14d4ce8771606477a81446e7ef429edd6762305fc50c84507c1041fa8285d1
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 PYTHONUNBUFFERED=1 PATH=/app/.venv/bin:$PATH
 ENV PYTHONFAULTHANDLER=1
 WORKDIR /app
-COPY pyproject.toml uv.lock ./
+COPY --chmod=u=rwX,go=rX pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
-COPY retrieval ./retrieval
+COPY --chmod=u=rwX,go=rX retrieval ./retrieval
 
 RUN useradd --system --uid 10001 --home /data app && mkdir -p /data && chown app /data
 USER app

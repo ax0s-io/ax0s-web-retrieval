@@ -1,19 +1,25 @@
 # ax0s-web-retrieval
 
-Self-hosted web search, page reading, and structured field extraction for AI agents. It runs locally with Docker Compose, costs $0 in search or scraping API fees, uses no LLM inside the gateway, and needs no headless browser by default.
+[![CI](https://github.com/chrisblaschke/ax0s-web-retrieval/actions/workflows/ci.yml/badge.svg)](https://github.com/chrisblaschke/ax0s-web-retrieval/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Self-hosted web search, page reading, and structured field extraction for AI agents. The default stack runs locally with Docker Compose at $0 in search or scraping API fees, with no LLM inside the gateway and no headless browser by default.
 
 Agents connect over HTTP (`/v1/*`) or Streamable HTTP MCP (`/mcp`).
 
 ```text
 agents -> gate (socat, 127.0.0.1:8890) -> app (FastAPI + FastMCP) -> searxng (metasearch)
-                                                                  -> smokescreen -> internet (public IPs only)
+                                                                  -> smokescreen -> web pages, Wikipedia MediaWiki,
+                                                                                    OpenAlex / CrossRef / NIH PMC (public IPs only)
 ```
 
 ## Quickstart
 
-Start the stack with one command:
+Requires Docker with Docker Compose. No API keys are needed for the default self-hosted stack.
 
 ```sh
+git clone https://github.com/chrisblaschke/ax0s-web-retrieval.git
+cd ax0s-web-retrieval
 docker compose up -d
 ```
 
@@ -62,25 +68,34 @@ Connect an MCP client to `http://127.0.0.1:8890/mcp`:
 
 For any deployment reachable beyond localhost, copy `.env.example` to `.env`, generate a random `SEARXNG_SECRET` with `openssl rand -hex 32`, and set `ALLOWED_HOSTS` to the hostnames clients will use.
 
+## What is in v0.2.0
+
+- **Deterministic multi-hop follow-up search:** local evidence planning inspects primary search results and issues bounded follow-up Wikipedia or web lookups when a multi-step question has a witnessed bridge entity and a predicate gap, without any LLM inside the gateway.
+- **Structured, CSV, footnote, table, and release-year recovery:** keeps complete CSV/TSV rows, Markdown tables, footnotes, and release/vintage sections intact when focusing long pages.
+- **Query-focused excerpt budgeting with qualification preservation:** allocates per-rank excerpt budgets while keeping footnotes, exceptions, errata, code blocks, and tables atomic instead of splitting them mid-clause.
+- **Site echo-spam filtering:** drops low-value pages whose title or URL merely echoes the raw query string.
+- **Wrapped-URL domain exclusions:** unwraps proxy and archive URLs (such as `r.jina.ai`, `web.archive.org`, and query-parameter redirectors) before applying `exclude_domains`.
+- **Parallel Wikipedia and scholarly lane:** queries Wikipedia MediaWiki plus OpenAlex, CrossRef, and NIH PubMed Central in parallel with SearXNG when a query matches encyclopedic or scholarly cues, at $0 API cost.
+- **Optional BYOK Keenable backend:** off by default (`KEENABLE_ENABLED=false`). Setting `KEENABLE_ENABLED=true` in `.env` enables the Keenable search adapter (`auto` routing, hedging, and rescue) with automatic fallback to SearXNG.
+
 ## Benchmarks
 
-Every benchmark script and raw result file lives in [`benchmarks/`](benchmarks/README.md). All results below run at **$0 API cost**, with **no LLM inside the gateway** and **no headless browser by default**.
+Every benchmark script and raw result file lives in [`benchmarks/`](benchmarks/README.md) and `benchmarks/results/`. All numbers below come from the artifact-backed **100% self-hosted** stack ($0 API fees, no LLM inside the gateway, no headless browser), measured on the Dec 2026 baseline.
 
-- **Track 1 (Scrapinghub article extraction, 181/181 pages):**
-  - **#1 of 36 extractors on F1 (`0.9705`)** at **11.9 ms/page** (84 pages/sec on one CPU core, Markdown links unwrapped to match plain-text ground truth; `0.9172` F1 on raw Markdown). Beats paid ML AutoExtract (`0.9700`), Rust `rs_trafilatura` (`0.9700`), Go `go_trafilatura` (`0.9597`), upstream Python `trafilatura` (`0.9575`), paid Diffbot (`0.9509`), `newspaper4k` (`0.9487`), and Mozilla `Readability.js` (`0.9467`).
-  - **#2 of 36 on Recall (`0.9823`)** while beating `rs_trafilatura`, `go_trafilatura`, `trafilatura`, Diffbot, and `Readability.js` on Precision (`0.9590`).
-- **Track 2 (WebCrawlerAPI live scraping, 867/867 valid URLs):**
-  - **#1 of 8 on overall Markdown F1 (`0.6290` robots off / `0.6282` robots on)** and **#1 of 8 on content coverage on OK pages (`94.3%` / `94.1%`)**, with a **99.1% no-lie rate**. Sole non-dominated scraper on both the Latency-vs-F1 and Cost-vs-F1 Pareto frontiers.
-  - **#1 fastest on median, mean, p95, and p99 latency:** `467 ms` p50 / `816 ms` mean / `2.40 s` p95 / `5.07 s` p99 (robots off) and `727 ms` p50 / `1.15 s` mean / `3.11 s` p95 / `6.89 s` p99 (robots on) — **3.4× to 21× faster** on p50, **5.7× to 28× tighter** on p95, and **5× to 26× tighter** on p99 than Crawl4AI (`1,604 ms` / `22.7 s` / `49.5 s`), Firecrawl (`3,548 ms` / `14.8 s` / `26.3 s`), Context.dev (`3,561 ms` / `13.6 s` / `39.7 s`), Jina (`5,388 ms` / `17.1 s` / `28.1 s`), Spider (`5,755 ms` / `47.0 s` / `103.5 s`), headless-Chrome WebCrawlerAPI (`8,295 ms` / `34.1 s` / `57.1 s`), and Crawlbase (`9,841 ms` / `67.5 s` / `132.7 s`).
-  - **Smallest full-content Markdown (`3,020` median chars/page):** 24% smaller than WebCrawlerAPI (`3,959`), 39% smaller than Crawl4AI (`4,954`), 61% smaller than Firecrawl (`7,821`), and 82% smaller than Jina (`16,399`) while scoring higher F1 and coverage. (Without a browser, OK rate on JS-only and robots-disallowed pages stays lower: 651/867 robots off, 628/867 robots on vs 770/867 for headless Chrome.)
-- **Track 3 (cloro-dev Search QA, full 2,182/2,182 questions, leak-clean + `SUPPORT_PROMPT`, `huggingface.co` and `kaggle.com` excluded pre-fetch, 0 search errors, 0 leaks):**
-  - **#1 of 11 on SimpleQA Verified (`97.1%` Supported, 971/1,000, 100.0% citation grounding with 0 rejected):** beats Perplexity (`95.5%`), Keenable (`95.0%`), Exa (`94.9%`), Parallel (`94.7%`), Cloro (`94.1%`), Brave (`89.5%`), You.com (`88.3%`), Tavily (`88.2%`), and Firecrawl (`87.9%`).
-  - **#1 of 11 on FreshQA (`82.4%` Supported, 295/358; `86.3%` Correct; `95.5%` citation grounding, #1 of 11):** beats Exa (`81.8%`), Cloro (`79.9%`), Brave (`79.6%`), Perplexity (`79.1%`), You.com (`78.5%`), Parallel (`77.7%`), Keenable (`74.3%`), Tavily (`71.2%`), and Firecrawl (`67.0%`).
-  - **FRAMES (`37.6%` Supported, 310/824; `41.3%` Correct):** up 16.8 points from SearXNG-only (`20.8%`), beating Keenable (`30.8%`), Brave (`24.6%`), You.com (`21.6%`), Tavily (`16.5%`), and Firecrawl (`14.9%`).
-  - **Combined (`72.2%` Supported, 1,576/2,182; `74.2%` Correct; `93.0%` precision when attempted, #1 of 11):** tied #3 of 11 alongside Perplexity (`72.4%`), beating Parallel (`71.8%`), raw Keenable (`67.4%`), Brave (`63.4%`), You.com (`61.5%`), Tavily (`58.3%`), Firecrawl (`56.9%`), and SerpApi (`29.3%`), at **`0.31 s` p50 / `0.93 s` p95 / `1.15 s` p99** (`1.07 s` SimpleQA p99, #2 of 11 behind only Perplexity). Full tables (including SearXNG-only `62.9%` baseline) live in [`benchmarks/README.md`](benchmarks/README.md).
-- **Track 4 (Artificial Analysis Search API benchmark, Stirrup 25-turn cap, GPT-5.6 Luna medium, 270 untouched held-out tasks paired head-to-head against live `raw_keenable_pro`):**
-  - **180-task untouched `test` split (60 BrowseComp, 60 DeepSearchQA, 60 AA-Omniscience, 0 errors):** **`89.57` Search Index** (`+4.56` over raw Keenable Pro `85.01`, 95% bootstrap CI `[+0.19, +9.12]`: BrowseComp `83.3%` vs `78.3%`, DeepSearchQA `95.4%` vs `93.4%`, Omniscience `90.0%` vs `83.3%`), **`$0.00835`** AA-weighted cost (`$0` API), and **`15.44 s`** AA-weighted time (`1.49` fetches vs `1.91`, `-16.5%` input tokens).
-  - **270-task combined held-out (`90 val + 180 test`, 0 errors):** **`88.35` Search Index** (`+3.44` over raw Keenable Pro `84.91`, 95% CI `[+0.33, +6.70]`). Anchored to Artificial Analysis's published `Keenable Search (pro)` baseline (`83.01` Index, `15.07 s` Time, `$0.00835` model cost), this calibrates to **`86.45` Search Index** (`87.57` on the 180-task `test` split, estimated **#1** ahead of Octen Premier `85.89`), **`$0.00708` Cost per Task** (estimated **#1** under self-hosted/free-tier `$0` API ahead of TinyFish `$0.00862`), and **`14.55 s` Time per Task** (estimated **#4 to #5**, faster than Octen Premier `15.27 s` and Keenable Pro `15.07 s`, behind Exa Lite `12.93 s`). Full methodology and cost caveats live in [`benchmarks/README.md`](benchmarks/README.md).
+- **Track 1 (Scrapinghub article extraction, `track1_scrapinghub_181.json`, 181/181 pages, Dec 2026):**
+  - **#1 of 36 extractors on F1 (`0.9705`)** at **11.9 ms/page** (84 pages/sec on one CPU core, Markdown links unwrapped to match plain-text ground truth; `0.9172` F1 on raw Markdown with links intact). Beats paid ML AutoExtract (`0.9700`), Rust `rs_trafilatura` (`0.9700`), Go `go_trafilatura` (`0.9597`), upstream Python `trafilatura` (`0.9575`), paid Diffbot (`0.9509`), `newspaper4k` (`0.9487`), and Mozilla `Readability.js` (`0.9467`).
+  - **#2 of 36 on Recall (`0.9823`)** and `0.9590` Precision.
+- **Track 2 (WebCrawlerAPI live scraping, `track2_full_robots_off.jsonl` and `track2_full_robots_on.jsonl`, 867/867 valid URLs, Dec 2026):**
+  - **#1 of 8 on overall Markdown F1 (`0.6290` robots off / `0.6282` robots on)** and **#1 of 8 on content coverage on OK pages (`94.3%` / `94.1%`)**, with a **99.1% / 99.0% no-lie rate**.
+  - **Smallest full-content Markdown (`3,020` median chars/page robots off, `3,060` robots on):** smaller than WebCrawlerAPI (`3,959`), Crawl4AI (`4,954`), Firecrawl (`7,821`), and Jina (`16,399`) while scoring higher F1 and coverage.
+  - **Latency:** all-867 p50 is `467 ms` (robots off) / `727 ms` (robots on) and all-867 p99 is `9.58 s` (robots off) / `6.39 s` (robots on). On OK pages only, mean / p95 / p99 is `816 ms` / `2.40 s` / `5.07 s` (robots off) and `1.15 s` / `3.11 s` / `6.89 s` (robots on).
+  - **Limit:** without a headless browser, OK rate on JS-only and robots-disallowed pages is lower (`651/867` robots off, `628/867` robots on vs `770/867` for headless Chrome).
+- **Track 3 (cloro-dev Search QA, `track3_full_2182.jsonl`, 2,182/2,182 questions, self-hosted SearXNG-only, `huggingface.co` and `kaggle.com` excluded pre-fetch, Dec 2026):**
+  - **SimpleQA Verified:** `90.9%` Supported (`909/1,000`, `100.0%` citation grounding with 0 rejected).
+  - **FreshQA:** `81.8%` Supported (`293/358`, tied #1 of 11; `93.9%` citation grounding, #1 of 11; `74.6%` / `88/118` false-premise detection, sole #1 of 11).
+  - **FRAMES:** `20.8%` Supported (`171/824`, including 1 failed search row).
+  - **Combined:** `62.9%` Supported (`1,373/2,182`), `93.0%` precision when attempted (#1 of 11), `4.9%` wrong-answer rate, at `1.60 s` p50 search latency.
+  - **Limits:** competitor baselines in `cloro-dev/web-search-api-benchmark` ran in Nov 2026 while ax0s ran in Dec 2026 (live web drift affects FreshQA and recent facts), and single-hop SearXNG recall caps multi-hop FRAMES scores. Full tables live in [`benchmarks/README.md`](benchmarks/README.md).
 
 ## API and MCP tools
 
@@ -88,8 +103,8 @@ All three tools are exposed on both HTTP (`/v1/search`, `/v1/read`, `/v1/extract
 
 | Endpoint / MCP tool | Purpose | Key options |
 |---|---|---|
-| `POST /v1/search` (`web_search`) | Neural web search (Keenable primary with selective unquoted semantic rescue and automatic SearXNG fallback), parallel Wikipedia MediaWiki API + OpenAlex/CrossRef/NIH PMC scholarly lane, optional multi-query `fuse`, and cleaned query-focused excerpts | `queries`, `objective`, `mode` (`general` or `news`), `max_results`, `time_range`, `region`, `excerpts`, `excerpt_chars`, `exclude_domains`, `fuse`, `fresh` |
-| `POST /v1/read` (`web_read`) | Fetch up to 20 URLs concurrently as clean Markdown, preserving articles, hub/list pages, native Markdown, JSON, PDFs, GitHub raw files, arXiv HTML, and StackExchange answers | `urls`, `objective` (BM25 passage focus), `section`, `max_chars`, `offset`, `format` (`auto`, `article`, `page`), `render`, `fresh` |
+| `POST /v1/search` (`web_search`) | Self-hosted SearXNG metasearch, parallel Wikipedia MediaWiki API + OpenAlex/CrossRef/NIH PMC scholarly lane, deterministic multi-hop follow-ups, optional multi-query `fuse`, cleaned query-focused excerpts, and optional BYOK Keenable when `KEENABLE_ENABLED=true` | `queries`, `objective`, `mode` (`general` or `news`), `max_results`, `time_range`, `region`, `excerpts`, `excerpt_chars`, `exclude_domains`, `fuse`, `fresh` |
+| `POST /v1/read` (`web_read`) | Fetch up to 20 URLs concurrently as clean Markdown, preserving articles, hub/list pages, native Markdown, JSON, CSV/TSV, PDFs, GitHub raw files, arXiv HTML, and StackExchange answers | `urls`, `objective` (BM25 passage focus), `section`, `max_chars`, `offset`, `format` (`auto`, `article`, `page`), `render`, `fresh` |
 | `POST /v1/extract` (`web_extract`) | Extract exact CSS (`::text`, `::attr(name)`) or XPath fields and HTML tables via Scrapling, reusing cached HTML when present | `url`, `fields`, `tables`, `fresh` |
 
 Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
@@ -101,10 +116,11 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 - **Credential guard.** Search queries matching common API keys, JWTs, or private key headers are rejected locally (`sensitive_query`) before leaving the host.
 - **Deterministic routing.** No LLM runs inside the gateway. Every fallback, retry, cache hit, and extraction decision follows the fixed decision table in [`ROUTING.md`](ROUTING.md). Agent usage guidelines live in [`RESEARCH.md`](RESEARCH.md).
 - **Optional browser rendering.** Headless Chromium via Crawl4AI plus CoreDNS is disabled by default. To enable it for JS-only sites, set `COMPOSE_PROFILES=render`, `CRAWL4AI_URL=http://crawl4ai:11235`, and `CRAWL4AI_API_TOKEN` in `.env`, then run `docker compose up -d`.
+- **Optional BYOK Keenable backend.** Disabled by default (`KEENABLE_ENABLED=false`). To opt in, set `KEENABLE_ENABLED=true` (and optionally `KEENABLE_API_KEY`) in `.env`; see [`ROUTING.md`](ROUTING.md) for `auto` routing, hedging, rescue, and SearXNG fallback behavior.
 
 ## Testing and verification
 
-Unit and offline fixture tests (248 tests, about 9 seconds, no internet required):
+Unit and offline fixture tests (985 tests, no internet required):
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
@@ -127,6 +143,11 @@ SearXNG engine relevance probe (checks multi-term relevance rather than HTTP 200
 ```sh
 bash scripts/probe-searxng.sh
 ```
+
+## Contributing and security
+
+- Contribution workflow, coding constraints, and test commands: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Private vulnerability reporting and security scope: [`SECURITY.md`](SECURITY.md)
 
 ## License and third-party notices
 

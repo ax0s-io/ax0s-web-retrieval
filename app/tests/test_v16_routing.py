@@ -20,7 +20,7 @@ def test_search_identity_tracks_provider_policy_and_visible_window():
             1600, None, (), settings=settings, max_results=n, fused=fused,
         )
 
-    s = Settings(keenable_api_key="example-tenant-a")
+    s = Settings(keenable_enabled=True, keenable_api_key="example-tenant-a")
     keys = [
         key(s), key(s, n=6), key(s, fused=True),
         key(replace(s, keenable_enabled=False)),
@@ -44,9 +44,9 @@ def test_non_provider_cache_shares_count_without_classifying(monkeypatch):
     monkeypatch.setattr(service, "initial_mode", unexpected)
     for settings, mode, backend in (
         (Settings(keenable_enabled=False, keenable_api_key="mock"), "general", "auto"),
-        (Settings(egress_proxy=""), "general", "auto"),
-        (Settings(keenable_api_key="mock"), "news", "ddgs"),
-        (Settings(keenable_api_key="mock"), "general", "searxng"),
+        (Settings(keenable_enabled=True, egress_proxy=""), "general", "auto"),
+        (Settings(keenable_enabled=True, keenable_api_key="mock"), "news", "ddgs"),
+        (Settings(keenable_enabled=True, keenable_api_key="mock"), "general", "searxng"),
     ):
         keys = {
             service._search_cache_key("weather", mode, None, None, backend, False, 1600, None, (),
@@ -69,7 +69,7 @@ def test_sliced_wikipedia_fast_path_is_not_shared_across_windows():
 def test_cache_and_single_flight_do_not_share_different_visible_windows(tmp_path):
     async def run():
         svc = service.Service(Settings(
-            data_dir=str(tmp_path), egress_proxy="", keenable_api_key="mock", wikipedia_fast_path=False,
+            data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="mock", wikipedia_fast_path=False,
         ))
         calls = []
 
@@ -93,6 +93,15 @@ def test_cache_and_single_flight_do_not_share_different_visible_windows(tmp_path
             await svc.close()
 
     asyncio.run(run())
+
+
+def test_keenable_is_opt_in(monkeypatch):
+    assert Settings().keenable_enabled is False
+    monkeypatch.delenv("KEENABLE_ENABLED", raising=False)
+    monkeypatch.setenv("KEENABLE_API_KEY", "mock")
+    assert config.load().keenable_enabled is False
+    monkeypatch.setenv("KEENABLE_ENABLED", "true")
+    assert config.load().keenable_enabled is True
 
 
 def test_environment_switches(monkeypatch):
@@ -122,7 +131,7 @@ def test_invalid_200_does_not_cancel_valid_sibling(monkeypatch, first, payload):
     monkeypatch.setattr(keenable, "HEDGE_PRO_AFTER_S", 0)
 
     async def run():
-        engine = keenable.KeenableSearch(Settings(egress_proxy="", keenable_api_key="mock", keenable_mode="pro"))
+        engine = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key="mock", keenable_mode="pro"))
         started = asyncio.Event()
         inspected = asyncio.Event()
         calls = []
@@ -157,7 +166,7 @@ def test_invalid_200_does_not_cancel_valid_sibling(monkeypatch, first, payload):
 
 def test_empty_objects_do_not_count_toward_cooldown():
     async def run():
-        engine = keenable.KeenableSearch(Settings(egress_proxy="", keenable_api_key="mock", keenable_mode="pro"))
+        engine = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key="mock", keenable_mode="pro"))
         responses = iter([
             httpx.Response(200, json={}), httpx.Response(200, json={"results": None}),
             httpx.Response(200, json={"metadata": {}}), httpx.Response(500),
@@ -202,7 +211,7 @@ def test_disabling_global_or_per_call_hedge_prevents_race(monkeypatch, hedge, al
 
     async def run():
         engine = keenable.KeenableSearch(Settings(
-            egress_proxy="", keenable_api_key="mock", keenable_mode="pro", keenable_hedge_enabled=hedge,
+            egress_proxy="", keenable_enabled=True, keenable_api_key="mock", keenable_mode="pro", keenable_hedge_enabled=hedge,
         ))
         modes = []
 
@@ -226,7 +235,7 @@ def test_disabling_global_or_per_call_hedge_prevents_race(monkeypatch, hedge, al
 def test_rescue_switch_independent_of_hedge(query, enabled):
     async def run():
         engine = keenable.KeenableSearch(Settings(
-            egress_proxy="", keenable_api_key="mock", keenable_mode="pro",
+            egress_proxy="", keenable_enabled=True, keenable_api_key="mock", keenable_mode="pro",
             keenable_hedge_enabled=False, keenable_rescue_enabled=enabled,
         ))
         modes = []

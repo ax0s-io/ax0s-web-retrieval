@@ -41,7 +41,7 @@ class Settings:
     search_concurrency: int = 24  # concurrent SearXNG calls; per-engine semaphores control burst
     search_interval: float = 0.02  # base minimum seconds between starts to the same engine
     wikipedia_fast_path: bool = True  # parallel MediaWiki API fast-path when excerpts=True
-    keenable_enabled: bool = True  # official Keenable search API (keyless public or optional API key)
+    keenable_enabled: bool = False  # opt in to Keenable (keyless public or optional API key)
     keenable_api_key: str = ""  # optional free-tier key (100k req/mo); empty uses keyless public endpoint
     keenable_mode: str = "auto"  # auto (single-hop questions -> realtime + pro escalation; keyword/agent/multi-hop -> pro) | pro | realtime
     keenable_hedge_enabled: bool = True  # race slow keyed Pro against realtime

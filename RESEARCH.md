@@ -26,7 +26,7 @@ This is how agents should use `web_search`, `web_read` / `web_fetch` and `web_ex
    - `published_at` comes from engine or page metadata. It is a hint, null when unknown.
    - `retrieved_at` is when we fetched the page.
    - For "latest" questions, confirm it on the release page or changelog itself.
-   - Reads are cached for 5 minutes; pass `fresh: true` when that matters.
+   - General searches and page reads are cached for 15 minutes (news searches for 5 minutes); pass `fresh: true` when freshness matters.
 9. **Keep evidence.** For any claim you report, keep:
    - the URL (and `final_url` if it redirected)
    - the passage

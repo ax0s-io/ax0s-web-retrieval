@@ -53,7 +53,11 @@ async def web_search(
     max_results: Annotated[int, Field(ge=1, le=20, description="results per query")] = 8,
     time_range: Annotated[TimeRange | None, Field(description="only results from this recent window")] = None,
     region: Annotated[str, Field(description="region-language code like us-en, uk-en, de-de, fr-fr")] = "us-en",
-    backend: Annotated[Backend, Field(description="auto = SearXNG (news also gets one DDGS attempt if SearXNG failed or gave no dates); ddgs = news only")] = "auto",
+    backend: Annotated[Backend, Field(description=(
+        "auto = self-hosted SearXNG by default. With KEENABLE_ENABLED=true, general search tries "
+        "Keenable first and falls back to SearXNG. News may also try DDGS for failed, sparse or "
+        "undated results. searxng = force SearXNG; ddgs = force DDGS (news only)."
+    ))] = "auto",
     objective: Annotated[str | None, Field(description="optional natural-language goal used to rank results and focus excerpts while keeping queries concise")] = None,
     excerpts: Annotated[bool, Field(description="fetch the top diverse result pages in parallel and attach query-focused BM25 excerpts (also warms the page cache)")] = False,
     excerpt_chars: Annotated[int, Field(ge=500, le=12000, description="per-page excerpt character budget when excerpts=true")] = 2200,
