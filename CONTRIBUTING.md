@@ -5,7 +5,7 @@ Contributions are welcome. Keep changes focused, deterministic, and backed by of
 ## Design rules
 
 - **Zero LLM inside the gateway.** All routing, ranking, multi-hop planning, extraction, and excerpt budgeting must stay deterministic and mechanical. Relevance judgment belongs in the calling agent, not inside this service.
-- **100% self-hosted by default.** The default stack must run via `docker compose up -d` with zero API keys, zero search/scraping API fees, and no headless browser. Optional integrations (such as Crawl4AI rendering or the BYOK Keenable backend) must stay disabled by default and degrade cleanly to the self-hosted path.
+- **100% self-hosted by default.** The default stack must run via `docker compose up -d` with zero API keys, zero search/scraping API fees, and no headless browser. Optional integrations (such as Crawl4AI rendering or the third-party Keenable backend) must stay disabled by default and degrade cleanly to the self-hosted path.
 - **Preserve the security boundary.** Every outbound fetch of a user-supplied URL must go through Smokescreen from inside the jailed `app` container, with `robots.txt` respected by default, cookies disabled, and `Host`/`Origin` and credential-guard checks intact.
 
 ## Prerequisites

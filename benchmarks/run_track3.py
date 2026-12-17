@@ -304,7 +304,7 @@ def main() -> None:
     ap.add_argument("--excerpt-chars", type=int, default=2200)
     ap.add_argument("--search-workers", type=int, default=2)
     ap.add_argument("--grade-workers", type=int, default=6)
-    ap.add_argument("--llm", choices=("pi", "claude", "anthropic"), default="pi")
+    ap.add_argument("--llm", choices=("pi", "claude", "anthropic"), default="anthropic")
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--out", type=Path, required=True, help="Output JSONL file (also checkpoint path for --resume)")
     ap.add_argument("--resume", action="store_true", help="Skip (dataset, id) pairs already saved in --out")

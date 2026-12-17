@@ -2,11 +2,9 @@
 
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
-**Result: all offline pytest, live validation, and network-jail checks pass.**
-- 985 offline unit and fixture tests pass in `app/tests` with no internet access.
-- 42 live end-to-end checks pass against the running stack (`scripts/validate.py`).
-- No security check reached a private, loopback, CGNAT, or link-local address (`scripts/check-jail.sh`).
-- 20 of 20 representative end-to-end agent research tasks completed from the local stack with no paid search API.
+**Verification status:**
+- **Current (`v0.2.0`):** 985 offline unit and fixture tests pass in `app/tests` with no internet access; Track 1 Scrapinghub extraction re-verified at `0.9713` F1 across all 181 pages.
+- **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks confirmed no direct reach to private/loopback/CGNAT/link-local addresses (`scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
 Earlier validation runs found six bugs in the initial build. All were fixed; see "Bugs found by validation, and fixed" below.
 
@@ -17,7 +15,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | SearXNG (pinned digest) | active, default primary | All search cases pass. Default general engines in `SEARXNG_TEXT_ENGINES` are `duckduckgo web,yandex` (`brave` remains enabled in `searxng/settings.yml` and available via `SEARXNG_TEXT_ENGINES`), each relevance-checked by canary and benched with backoff on refusal. |
 | App: FastAPI + FastMCP | active | One gateway, one shared cache (`page_ttl = 900`, `search_ttl = 900`, `search_concurrency = 24`, `fetch_concurrency = 24`, `max_pending = 128`), three tools. |
 | Smokescreen v0.1.0 | active | Every SSRF case below is refused at the proxy, including after redirects and DNS rebinding. |
-| Trafilatura 2.3.1 | active | Wins on prose pages (Scrapinghub F1 `0.9705`, Wikipedia, sqlite.org). |
+| Trafilatura 2.3.1 | active | Wins on prose pages (Scrapinghub F1 `0.9713` on `v0.2.0`, Wikipedia, sqlite.org). |
 | html-to-markdown 3.18.1 | active | Fills the gaps article extraction drops on hub pages, code blocks, and pricing cards (see "Article vs page"). |
 | pdfium | active | arXiv 1706.03762 yields 39,739 chars with `[page N]` markers. Scanned PDFs are flagged `incomplete`. |
 | Scrapling (base parser) | active | Fields and tables come from cached HTML with no refetch. A miss stays empty, with a warning. |
@@ -61,7 +59,7 @@ They cover:
 - Degraded searches are cached for 60 s so repeats do not re-hit a failing engine.
 - Undated news gets one dated attempt, and a DDGS duplicate lends its date to the SearXNG copy.
 - Credential-looking queries are refused (`sensitive_query`), and the DDGS backend validator rejects invalid lists.
-- Deterministic multi-hop follow-up planning (`multihop.py`), query-focused excerpt budgeting and qualification preservation (`excerpts.py`), site echo-spam filtering, wrapped-URL domain exclusions, Wikipedia/scholarly fast paths, and opt-in Keenable `auto` routing, hedging, rescue, and fallback.
+- Query-focused excerpt budgeting and qualification preservation (`excerpts.py`), site echo-spam filtering, wrapped-URL domain exclusions, Wikipedia/scholarly fast paths, and opt-in Keenable (`KEENABLE_ENABLED=true`) `auto` routing, hedging, rescue, deterministic multi-hop follow-ups (`multihop.py`), and SearXNG fallback.
 
 **Frozen pages:** each page must pick the expected representation and keep its evidence markers:
 - Python docs keep every code block with its line breaks.
@@ -69,9 +67,9 @@ They cover:
 - The SearXNG repo page keeps its README.
 - Wikipedia keeps its links.
 
-## Live end-to-end checks: `scripts/validate.py`, 42 cases
+## Live end-to-end checks: `scripts/validate.py`, 42 cases (Dec 10, 2026 baseline)
 
-**Final run: 42 of 42 pass** against a running stack after all fixes. Earlier runs failed the cases that exposed bugs 2, 4, 5, and 6.
+**Recorded baseline run (Dec 10, 2026): 42 of 42 pass** against a running stack after all initial fixes. Earlier runs failed the cases that exposed bugs 2, 4, 5, and 6.
 
 | Group | Cases |
 |---|---|
@@ -94,9 +92,9 @@ The security cases use only reserved or unused addresses (`169.254.1.1`, `10.255
 
 The host has no address on the jail bridge.
 
-## End-to-end agent task evaluation: 20 of 20 answered from the local stack
+## End-to-end agent task evaluation (Dec 10, 2026 baseline): 19 of 20 correct, 1 service-correct refusal
 
-Each task was run through an MCP agent harness with only `web_search`, `web_read`, and `web_extract` enabled, 4 tasks concurrently, with no external paid search fallback.
+Each task was run through an MCP agent harness with only `web_search`, `web_fetch` (since renamed `web_read`), and `web_extract` enabled, 4 tasks concurrently, with no external paid search fallback.
 
 Totals:
 - median 10 s per task

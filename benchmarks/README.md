@@ -12,16 +12,16 @@ This folder contains reproducible scripts and raw result files for three public 
 
 ## Track 1: article extraction (Scrapinghub, 181/181 pages)
 
-Saved summary: [`results/track1_scrapinghub_181.json`](results/track1_scrapinghub_181.json) (measured on the Dec 2026 baseline).
+Saved summary: [`results/track1_scrapinghub_181.json`](results/track1_scrapinghub_181.json) (measured on `v0.2.0`).
 
 Scrapinghub ground truth stores plain text (`articleBody`). Because `ax0s-web-retrieval` outputs Markdown with inline links, `run_track1.py` reports both scores: with Markdown links unwrapped (`[text](url)` to `text`) for apples-to-apples comparison against plain-text extractors, and raw Markdown with URLs left in.
 
 | Scoring mode | F1 | Precision | Recall | Speed |
 |---|---|---|---|---|
-| Plain text (links unwrapped) | **0.9705** (+/- 0.0037) | 0.9590 | 0.9823 | 11.9 ms/page |
-| Raw Markdown (links intact) | 0.9172 (+/- 0.0056) | 0.8728 | 0.9664 | 11.9 ms/page |
+| Plain text (links unwrapped) | **0.9713** (+/- 0.0039) | 0.9607 | 0.9821 | 12.1 ms/page |
+| Raw Markdown (links intact) | 0.9174 (+/- 0.0061) | 0.8737 | 0.9656 | 12.1 ms/page |
 
-Backends selected on the 181 pages: `trafilatura` (181), total elapsed `2.163 s` (84 pages/sec on one CPU core). Ranks **#1 of 36** extractors on F1 and **#2 of 36** on Recall, ahead of AutoExtract (0.9700), `rs_trafilatura` (0.9700), `go_trafilatura` (0.9597), upstream `trafilatura` (0.9575), Diffbot (0.9509), `newspaper4k` (0.9487), and `Readability.js` (0.9467).
+Backends selected on the 181 pages: `trafilatura` (180) and `page-markdown` (1), total elapsed `2.194 s` (82 pages/sec on one CPU core). Ranks **#1 of 36** extractors on F1 and **#2 of 36** on Recall, ahead of AutoExtract (0.9700), `rs_trafilatura` (0.9700), `go_trafilatura` (0.9597), upstream `trafilatura` (0.9575), Diffbot (0.9509), `newspaper4k` (0.9487), and `Readability.js` (0.9467).
 
 Reproduce:
 
@@ -34,7 +34,7 @@ cd app && uv run --frozen python ../benchmarks/run_track1.py \
 
 ## Track 2: live scraping to Markdown (WebCrawlerAPI, 867/867 valid URLs)
 
-Saved raw JSONLs (measured Dec 2026): [`results/track2_full_robots_off.jsonl`](results/track2_full_robots_off.jsonl) and [`results/track2_full_robots_on.jsonl`](results/track2_full_robots_on.jsonl).
+Saved raw JSONLs (measured at commit `61cfccd`, Dec 10, 2026, before `v0.2.0`): [`results/track2_full_robots_off.jsonl`](results/track2_full_robots_off.jsonl) and [`results/track2_full_robots_on.jsonl`](results/track2_full_robots_on.jsonl).
 
 Competitor numbers below come directly from the upstream `results/*/results.json` files filtered to the same 867 valid rows in `dataset-1-0-0.csv`. `ax0s-web-retrieval` runs without a headless browser and respects `robots.txt` by default, so its `ok` count is lower on JS-only and robots-disallowed URLs than cloud scrapers that run headless Chrome and ignore `robots.txt`.
 
@@ -63,7 +63,7 @@ Because failed fetches can either return quickly (robots disallow, DNS error, 40
 | ax0s-web-retrieval (robots off) | All 867 URLs | 467 ms | 912 ms | 2.47 s | 9.58 s |
 | ax0s-web-retrieval (robots off) | OK pages only (651) | 501 ms | 816 ms | 2.40 s | 5.07 s |
 | ax0s-web-retrieval (robots on) | All 867 URLs | 727 ms | 1.11 s | 3.13 s | 6.39 s |
-| ax0s-web-retrieval (robots on) | OK pages only (628) | 772 ms | 1.15 s | 3.11 s | 6.89 s |
+| ax0s-web-retrieval (robots on) | OK pages only (628) | 770 ms | 1.15 s | 3.11 s | 6.89 s |
 
 Upstream competitor latencies on the same 867 URLs (p50 all-867 / p95 OK / p99 OK): Crawl4AI (`1,604 ms` / `22.7 s` / `49.5 s`), Firecrawl (`3,548 ms` / `14.8 s` / `26.3 s`), Context.dev (`3,561 ms` / `13.6 s` / `39.7 s`), Jina (`5,388 ms` / `17.1 s` / `28.1 s`), Spider (`5,755 ms` / `47.0 s` / `103.5 s`), WebCrawlerAPI (`8,295 ms` / `34.1 s` / `57.1 s`), and Crawlbase (`9,841 ms` / `67.5 s` / `132.7 s`).
 
@@ -82,7 +82,7 @@ Add `--no-robots` to reproduce the `robots_off` run.
 
 ## Track 3: Search QA (cloro-dev benchmark, self-hosted SearXNG-only)
 
-Saved raw JSONL (measured Dec 2026): [`results/track3_full_2182.jsonl`](results/track3_full_2182.jsonl) (2,182/2,182 questions, 0 benchmark-mirror leaks remaining, 1 failed search row on FRAMES `#496`).
+Saved raw JSONL (measured at commit `61cfccd`, Dec 10, 2026, before `v0.2.0`): [`results/track3_full_2182.jsonl`](results/track3_full_2182.jsonl) (2,182/2,182 questions, 0 benchmark-mirror leaks remaining, 1 failed search row on FRAMES `#496`).
 
 Benchmark rules and methodological limits:
 
@@ -146,7 +146,7 @@ From `results/track3_full_2182.jsonl`:
 | FRAMES | 824 | 1.62 s | 2.61 s | 3.12 s |
 | Combined | 2,182 | 1.60 s | 2.62 s | 3.17 s |
 
-On the 1,000 SimpleQA queries (compared against `runs/simpleqa-2026-11/results/*.jsonl`), `2.71 s` p95 is tighter than Exa (`2.86 s`), Firecrawl (`3.16 s`), Keenable-nodata (`3.39 s`), Tavily (`3.47 s`), Parallel (`4.08 s`), SerpApi (`35.5 s`), and Cloro (`76.6 s`), and `3.36 s` p99 ranks **#3 of 11** behind Perplexity (`0.67 s`) and Brave (`1.66 s`), tighter than You.com (`3.84 s`), Exa (`4.35 s`), Parallel (`4.43 s`), Firecrawl (`4.92 s`), Tavily (`5.01 s`), and Keenable (`7.44` to `14.9 s`).
+On the 1,000 SimpleQA queries (compared against `runs/simpleqa-2026-11/results/*.jsonl`), `2.71 s` p95 is tighter than Exa (`2.86 s`), Firecrawl (`3.16 s`), Tavily (`3.47 s`), Parallel (`4.08 s`), SerpApi (`35.5 s`), and Cloro (`76.6 s`), and `3.36 s` p99 ranks **#3 of 11** behind Perplexity (`0.67 s`) and Brave (`1.66 s`), tighter than You.com (`3.84 s`), Exa (`4.35 s`), Parallel (`4.43 s`), Firecrawl (`4.92 s`), and Tavily (`5.01 s`).
 
 Reproduce against a local `docker compose up -d` stack (default `KEENABLE_ENABLED=false`):
 

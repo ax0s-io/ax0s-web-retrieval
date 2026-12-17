@@ -1,6 +1,7 @@
 """HTTP API (/v1/*) and MCP (/mcp) over one shared Service instance."""
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
@@ -119,6 +120,11 @@ mcp_app = mcp.http_app(path="/mcp", stateless_http=True, json_response=True, hos
 async def lifespan(_app):
     global svc
     svc = Service(settings)
+    if settings.keenable_api_key.strip() and not settings.keenable_enabled:
+        logging.getLogger("retrieval.server").warning(
+            "KEENABLE_API_KEY is set, but KEENABLE_ENABLED is false (the v0.2.0 default); "
+            "set KEENABLE_ENABLED=true to enable the optional Keenable backend."
+        )
 
     async def purge_loop():
         while True:
@@ -141,7 +147,7 @@ async def lifespan(_app):
         await svc.close()
 
 
-app = FastAPI(title="web-retrieval", version="1.0", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
+app = FastAPI(title="web-retrieval", version="0.2.0", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
 
 
 @app.middleware("http")

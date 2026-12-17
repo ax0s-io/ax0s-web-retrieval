@@ -18,7 +18,7 @@ from .urls import normalize
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_HEADERS = {
-    "User-Agent": "ax0s-web-retrieval/0.1 (https://github.com/chrisblaschke/ax0s-web-retrieval)",
+    "User-Agent": "ax0s-web-retrieval/0.2.0 (https://github.com/chrisblaschke/ax0s-web-retrieval)",
     "Accept": "application/json",
 }
 
