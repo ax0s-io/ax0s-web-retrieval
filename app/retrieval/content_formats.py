@@ -38,6 +38,9 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
     head = body[:1024].lstrip().lower()
     if body[:5] == b"%PDF-":
         return "pdf"
+    # XHTML can arrive as generic XML with a declaration before its root tag.
+    if head.startswith(b"<?xml "):
+        head = head.partition(b"?>")[2].lstrip()
     if ct in HTML_TYPES or head.startswith((b"<!doctype html", b"<html")) or (not ct and b"<html" in head):
         return "html"
     if ct in MARKDOWN_TYPES:

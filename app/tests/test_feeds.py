@@ -103,9 +103,10 @@ def test_dtd_rejected_even_if_unused(declaration, encoding):
     assert feeds.parse(body.replace("News", "&x;").encode(encoding), URL) is None
 
 
-def test_xml_declared_xhtml_is_html(tmp_path):
+@pytest.mark.parametrize("mime", ["application/xhtml+xml", "application/xml"])
+def test_xml_declared_xhtml_is_html(tmp_path, mime):
     body = b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Read this</p></body></html>'
-    doc = read(tmp_path, body, "application/xhtml+xml")
+    doc = read(tmp_path, body, mime)
     assert doc["backend"] in ("page-markdown", "trafilatura")
     assert "Read this" in doc["content"] and doc["route"][-1]["ms"] >= 0
 
@@ -117,5 +118,6 @@ def test_limits_and_truncation():
     assert doc["content"].count("## Item") == feeds.MAX_ITEMS and "warning" in doc
     deep = RSS.replace(b"Daily news", b"<p>" * 1000 + b"</p>" * 1000)
     assert feeds.parse(deep, URL) is None
+    assert feeds.parse(RSS.replace(b"Daily news", b"<p/>" * 50_000), URL) is None
     long = RSS.replace(b"Daily news", b"a" * (feeds.MAX_SUMMARY + 1))
     assert feeds.parse(long, URL)["content"].split("\n\n")[2] == "a" * (feeds.MAX_SUMMARY - 1) + "…"

@@ -19,11 +19,13 @@ BASE = "{http://www.w3.org/XML/1998/namespace}base"
 
 class _FeedTree(ET.TreeBuilder):
     depth = 0
+    nodes = 0
 
     def start(self, tag, attrs):
         self.depth += 1
-        if self.depth > 64:
-            raise ValueError("feed nesting limit")
+        self.nodes += 1
+        if self.depth > 64 or self.nodes > 50_000:
+            raise ValueError("feed tree limit")
         return super().start(tag, attrs)
 
     def end(self, tag):

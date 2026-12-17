@@ -495,21 +495,23 @@ class ReadMixin:
             if render != "always":
                 html, final_url, cached = await self._raw(canon, False, fresh, route, render)
                 if html is not None:
+                    t = time.monotonic()
                     out = await self._run_extract(html, final_url, fields, tables, adaptive)
                     out["backend"] = "http+scrapling"
                     out["cached"] = cached
                     matched = any(out["fields"].values()) or bool(out.get("tables"))
-                    route.append({"step": "scrapling", "on": "http", "matched_fields": sum(bool(v) for v in out["fields"].values())})
+                    route.append({"step": "scrapling", "ms": ms(t), "on": "http", "matched_fields": sum(bool(v) for v in out["fields"].values())})
                     if matched or not self._can_render(render):
                         if not matched:
                             out["warning"] = "nothing matched; check the selectors against the page, or the content may need a browser"
                         return self._extract_done(url, out, route, start, client)
             reason = "render=always" if render == "always" else "nothing matched in the HTTP page"
             html, final_url, cached = await self._raw(canon, True, fresh, route, render, reason)
+            t = time.monotonic()
             out = await self._run_extract(html, final_url, fields, tables, adaptive)
             out["backend"] = "crawl4ai+scrapling"
             out["cached"] = cached
-            route.append({"step": "scrapling", "on": "rendered", "matched_fields": sum(bool(v) for v in out["fields"].values())})
+            route.append({"step": "scrapling", "ms": ms(t), "on": "rendered", "matched_fields": sum(bool(v) for v in out["fields"].values())})
             return self._extract_done(url, out, route, start, client)
         except Failure as f:
             return self._extract_done(url, {"error": f.as_dict()}, route, start, client)
