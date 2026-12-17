@@ -108,10 +108,26 @@ def test_redirects_repeat_validation_and_pin_per_hop(dial):
     assert len(dial.closed) == 3
 
 
+def test_redirect_query_is_preserved_and_each_hop_is_pinned(dial):
+    query = "flag&si=a%20b&ref_src=%7E&name=x%2By&utm_source=signed"
+    dial.answers["next.org"] = [["1.1.1.1"], ["10.0.0.1"]]
+    dial.responses = [(302, {"location": "//next.org/start?" + query}),
+                      (307, {"location": "/finish?" + query})]
+    with pytest.raises(FetchError) as exc:
+        asyncio.run(dial.fetcher.get("https://example.org/a"))
+    assert exc.value.kind == "blocked"
+    assert dial.dns == [("example.org", 443), ("next.org", 443), ("next.org", 443)]
+    assert len(dial.calls) == 2
+    url, session, request = dial.calls[1]
+    assert url == "https://next.org/start?" + query
+    assert request["quote"] is False
+    assert session["curl_options"][CurlOpt.RESOLVE] == ["next.org:443:1.1.1.1"]
+
+
 @pytest.mark.parametrize("target", [
     "http://127.0.0.1/", "//169.254.169.254/", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
     "http://127.1/", "http://0x7f.1/", "http://0177.0.0.1/", "file:///etc/hosts",
-    "/same-host", "//other.example/x",
+    "/same-host", "//other.example/x", "https://user:pass@public.org/x", "mailto:public.org",
 ])
 def test_robots_redirect_refuses_rebinding_or_private_target(dial, target):
     dial.answers = {"example.org": [["8.8.8.8"], ["10.0.0.1"]], "other.example": [["fd00::1"]]}

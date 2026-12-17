@@ -3,7 +3,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from retrieval import content
+from retrieval import content, content_detection, content_page
 from retrieval.config import Settings
 from retrieval.net import Fetcher, Response
 import pytest
@@ -297,6 +297,23 @@ def test_cloudflare_style_interstitial_stays_incomplete(gateway, monkeypatch, ma
     assert any(step.get("challenge") for step in doc["route"])
 
 
+def _guard_challenge_fast_path(monkeypatch, *, allow_sample=False):
+    def unexpected(*args, **kwargs):
+        pytest.fail("challenge checks must skip charset detection and DOM parsing")
+
+    decode = content_detection.decode
+
+    def bounded_decode(data):
+        # A weak challenge hint may need a small text sample, not the whole page.
+        assert allow_sample and len(data) <= 60_000
+        return decode(data)
+
+    monkeypatch.setattr(content.lxml.html, "fromstring", unexpected)
+    monkeypatch.setattr(content, "decode_html", unexpected)
+    monkeypatch.setattr(content_page, "decode_html", unexpected)
+    monkeypatch.setattr(content_detection, "decode", bounded_decode)
+
+
 @pytest.mark.parametrize("as_bytes", [True, False])
 def test_large_normal_page_skips_dom_and_charset_detection(monkeypatch, as_bytes):
     html = ("<html><head><title>Research findings</title></head><body>" +
@@ -304,11 +321,7 @@ def test_large_normal_page_skips_dom_and_charset_detection(monkeypatch, as_bytes
             "</body></html>")
     body = html.encode() if as_bytes else html
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("ordinary pages must skip charset detection and DOM parsing")
-
-    monkeypatch.setattr(content.lxml.html, "fromstring", unexpected)
-    monkeypatch.setattr(content, "decode_html", unexpected)
+    _guard_challenge_fast_path(monkeypatch)
     assert content.looks_blocked(body) is False
 
 
@@ -317,11 +330,7 @@ def test_large_unclosed_title_is_not_a_challenge(monkeypatch, as_bytes):
     html = "<html><head><title>" + "x" * 15_000_000
     body = html.encode() if as_bytes else html
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("an unclosed ordinary title must not need a DOM or charset detection")
-
-    monkeypatch.setattr(content.lxml.html, "fromstring", unexpected)
-    monkeypatch.setattr(content, "decode_html", unexpected)
+    _guard_challenge_fast_path(monkeypatch)
     assert content.looks_blocked(body) is False
 
 
@@ -415,11 +424,7 @@ def test_large_article_with_challenge_prose_skips_dom(monkeypatch, as_bytes):
     html += "</article></body></html>"
     body = html.encode() if as_bytes else html
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("weak challenge prose must not need a DOM or charset detection")
-
-    monkeypatch.setattr(content.lxml.html, "fromstring", unexpected)
-    monkeypatch.setattr(content, "decode_html", unexpected)
+    _guard_challenge_fast_path(monkeypatch, allow_sample=True)
     assert content.looks_blocked(body) is False
 
 

@@ -65,7 +65,7 @@ def _scope_host(host: str) -> str:
 
 def _scope_path(path: str) -> str:
     decoded = unquote(path).replace("\\", "/")
-    return posixpath.normpath("/" + decoded.lstrip("/")).rstrip("/")
+    return posixpath.normpath("/" + decoded.lstrip("/")).rstrip("/").casefold()
 
 
 @dataclass(frozen=True)
@@ -636,6 +636,8 @@ class SearXNG:
         deadline = None
         loop = asyncio.get_running_loop()
         batches = {}
+        primary_urls = set()
+        backend_errors = []
         try:
             while pending:
                 wait = None if deadline is None else max(0, deadline - loop.time())
@@ -648,16 +650,22 @@ class SearXNG:
                     try:
                         batch, failures = task.result()
                     except SearchError as exc:
-                        if exc.kind != "backend_down" or len(tasks) == 1:
+                        if exc.kind != "backend_down":
                             raise
+                        backend_errors.append(exc)
+                        if len(backend_errors) == len(tasks):
+                            raise backend_errors[0]
                         batch, failures = [], [f"searxng: {exc}"]
                     batch = scoped(batch, scope)
                     batches[task] = (batch, failures)
                     clean = [r for r in batch if not is_query_echo_spam(
                         r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
                     )]
-                    if clean and task in primary and deadline is None:
-                        deadline = loop.time() + STRAGGLER_SECONDS
+                    if task in primary and deadline is None:
+                        # A sparse first batch still needs its companion and recovery wave.
+                        primary_urls.update(r["canonical_url"] for r in clean)
+                        if len(primary_urls) >= 6:
+                            deadline = loop.time() + STRAGGLER_SECONDS
                     if clean and on_batch is not None:
                         on_batch(clean)
         finally:

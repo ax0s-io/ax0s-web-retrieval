@@ -20,12 +20,14 @@ from retrieval.service import Service
     ("linkedin.com/in", "https://linkedin.com/in/%2e%2e/insights", False),
     ("linkedin.com/in", "https://linkedin.com/%69n/./satya", True),
     ("github.com/chrisblaschke", "https://github.com/chrisblaschke/ax0s", True),
+    ("github.com/ChrisBlaschke", "https://github.com/chrisblaschke/ax0s", True),
+    ("reddit.com/r/Python", "https://reddit.com/r/python/comments", True),
     ("github.com/chrisblaschke", "https://github.com/chrisblaschke-fork", False),
     ("github.com/astral-sh/uv", "https://github.com/astral-sh/uvx", False),
     ("docs.python.org/3/library/", "https://docs.python.org/3//library/asyncio-task.html", True),
     ("docs.python.org/3/library", "https://docs.python.org/3/library.html", False),
     ("docs.python.org/3/library", "https://python.org/3/library/task", False),
-    ("docs.python.org/3/library", "https://docs.python.org/3/Library", False),
+    ("docs.python.org/3/library", "https://docs.python.org/3/Library", True),
     ("docs.python.org", "https://docs.python.org/", True),
     ("bücher.example/lesen", "https://xn--bcher-kva.example/lesen", True),
     ("github.com/foo", "https://[invalid", False),
@@ -123,8 +125,8 @@ def test_fusion_filters_each_branch_before_speculative_reads(tmp_path):
             on_batch(batch)
             return batch, []
 
-        async def read(url, *args, **kwargs):
-            reads.append(url)
+        async def read(url, view, *args, **kwargs):
+            reads.append((url, view["objective"]))
             return {"outcome": "ok", "content": "text", "focused": True}
 
         svc.searxng.search = fake
@@ -132,11 +134,16 @@ def test_fusion_filters_each_branch_before_speculative_reads(tmp_path):
         try:
             res = await svc.search([QUERY, "site:docs.python.org/3/library asyncio tasks"], fuse=True, excerpts=True)
             assert {r["url"] for r in res["queries"][0]["results"]} == {GOOD, other, GOOD + "/2", other + "/2"}
-            assert reads and BAD not in reads
+            assert reads and all(url != BAD for url, _ in reads)
+            assert {focus for _, focus in reads} == {"Ax0s asyncio tasks"}
         finally:
             await svc.close()
 
     asyncio.run(run())
+
+
+async def healthy_pair():
+    return {"engines": {"yandex": {"ok": True}, "duckduckgo web": {"ok": True}}}
 
 
 @pytest.mark.parametrize("query", ["ordinary search", QUERY])
@@ -145,25 +152,73 @@ def test_healthy_primary_cancels_straggler_without_benching(tmp_path, monkeypatc
         svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
         engine = svc.searxng
         cancelled = asyncio.Event()
-
-        async def quality():
-            return {"engines": {"yandex": {"ok": True}, "duckduckgo web": {"ok": True}}}
+        hits = [row(f"{GOOD}/{i}") for i in range(6)]
 
         async def engines(q, names, **kwargs):
             if names == ["yandex"]:
-                return [row(GOOD)], []
+                return hits, []
             try:
                 await asyncio.Event().wait()
             finally:
                 cancelled.set()
 
         monkeypatch.setattr(search, "STRAGGLER_SECONDS", 0.01)
-        engine._quality_for_search = quality
+        engine._quality_for_search = healthy_pair
         engine._run_engines = engines
         try:
             rows, errors = await asyncio.wait_for(engine.search(query, news=False, time_range=None, language=None), 1)
-            assert rows == [row(GOOD)] and not errors and cancelled.is_set()
+            assert rows == hits and not errors and cancelled.is_set()
             assert not engine.soft_errors
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_single_hit_waits_for_companion(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+        engine = svc.searxng
+
+        async def engines(q, names, **kwargs):
+            if names == ["yandex"]:
+                return [row(GOOD)], []
+            await asyncio.sleep(0.02)
+            return [row(GOOD + "/issues", "duckduckgo web")], []
+
+        monkeypatch.setattr(search, "STRAGGLER_SECONDS", 0)
+        engine._quality_for_search = healthy_pair
+        engine._run_engines = engines
+        try:
+            rows, errors = await engine.search(QUERY, news=False, time_range=None, language=None)
+            assert {r["url"] for r in rows} == {GOOD, GOOD + "/issues"}
+            assert not errors
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_all_engines_down_reports_backend_failure(tmp_path):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+
+        attempted = []
+
+        async def engines(q, names, **kwargs):
+            attempted.extend(names)
+            raise search.SearchError(f"{names[0]} unreachable", "backend_down")
+
+        svc.searxng._quality_for_search = healthy_pair
+        svc.searxng._run_engines = engines
+        try:
+            res = await svc.search(["ordinary search"], backend="searxng")
+            answer = res["queries"][0]
+            assert attempted == ["yandex", "duckduckgo web"]
+            assert answer["outcome"] == "failed"
+            assert answer["route"][0]["error"] == "backend_down"
+            assert answer["route"][0]["detail"] == "yandex unreachable"
+            assert svc.counts["searxng.errors"] == 1 and not svc.counts["searxng.ok"]
         finally:
             await svc.close()
 
@@ -176,9 +231,6 @@ def test_out_of_scope_batch_neither_starts_deadline_nor_streams(tmp_path, monkey
         engine = svc.searxng
         streamed = []
 
-        async def quality():
-            return {"engines": {"yandex": {"ok": True}, "duckduckgo web": {"ok": True}}}
-
         async def engines(q, names, **kwargs):
             if names == ["yandex"]:
                 await asyncio.sleep(0.02)
@@ -186,7 +238,7 @@ def test_out_of_scope_batch_neither_starts_deadline_nor_streams(tmp_path, monkey
             return [row(BAD, "duckduckgo web")] * 10, []
 
         monkeypatch.setattr(search, "STRAGGLER_SECONDS", 0)
-        engine._quality_for_search = quality
+        engine._quality_for_search = healthy_pair
         engine._run_engines = engines
         try:
             rows, _ = await engine.search(QUERY, news=False, time_range=None, language=None, on_batch=streamed.extend)

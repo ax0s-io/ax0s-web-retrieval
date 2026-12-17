@@ -39,7 +39,7 @@ class FusionMixin:
         news = mode == "news"
         combined_q = " | ".join(queries)
         scopes = [SiteScope.parse(q) for q in queries]
-        focus_obj = objective or _site_query(combined_q)[1]
+        focus_obj = objective or " ".join(_site_query(q)[1] for q in queries)
         country, _, language = (region or "").partition("-")
         country = "GB" if country == "uk" else country.upper()
         lang = "all" if region == "wt-wt" else (f"{language}-{country}" if language else None)

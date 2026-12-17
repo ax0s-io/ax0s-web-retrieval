@@ -21,11 +21,12 @@ class URLRejected(ValueError):
     pass
 
 
-def normalize(url: str) -> str:
+def normalize(url: str, *, redirect: bool = False) -> str:
+    """Validate the authority on every hop, but keep redirect queries opaque."""
     url = (url or "").strip()
     if not url:
         raise URLRejected("empty URL")
-    if "://" not in url:
+    if not redirect and "://" not in url:
         url = "https://" + url
     try:
         parts = urlsplit(url)
@@ -35,7 +36,7 @@ def normalize(url: str) -> str:
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         raise URLRejected(f"unsupported scheme {scheme!r}; only http and https")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise URLRejected("URLs with credentials are not allowed")
     host = (parts.hostname or "").rstrip(".").lower()
     if not host:
@@ -49,7 +50,7 @@ def normalize(url: str) -> str:
     netloc = f"[{host}]" if ":" in host else host
     if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
         netloc += f":{port}"
-    query = urlencode(
+    query = parts.query if redirect else urlencode(
         [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not TRACKING.match(k)]
     )
     return urlunsplit((scheme, netloc, parts.path or "/", query, ""))

@@ -81,8 +81,11 @@ async def direct_get(url: str, *, timeout: float, **kwargs):
     """Own both the DNS cache and the connection pool until the streamed body is consumed."""
     async with asyncio.timeout(timeout):
         for hop in range(_MAX_REDIRECTS + 1):
-            url = normalize(url)
+            url = normalize(url, redirect=hop > 0)
             options = await _pin(url)
+            if hop:
+                # curl_cffi otherwise rewrites escapes like %7E in signed queries.
+                kwargs["quote"] = False
             async with AsyncSession(
                 max_clients=1, trust_env=False, verify=True, allow_redirects=False,
                 impersonate="chrome", curl_options=options,
