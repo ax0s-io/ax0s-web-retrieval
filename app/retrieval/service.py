@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
-from . import content, extract, multihop, routing, scholar, sources, wiki
+from . import content, extract, feeds, multihop, routing, scholar, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .excerpts import BranchReserve, Start, cap_service
@@ -2044,16 +2044,17 @@ class Service:
             raise Failure("invalid_url", str(e)) from None
 
     async def _robots(self, url: str, route: list, *, timeout: float | None = None):
+        t = time.monotonic()
         try:
             if timeout is not None and "robots_allows" not in self.fetcher.__dict__:
                 ok = await self.fetcher.robots_allows(url, timeout=timeout)
             else:
                 ok = await self.fetcher.robots_allows(url)
         except FetchError as e:
-            route.append({"step": "robots", "error": e.kind})
+            route.append({"step": "robots", "ms": ms(t), "error": e.kind})
             raise Failure.of(e) from None
+        route.append({"step": "robots", "ms": ms(t), "allowed": ok})
         if not ok:
-            route.append({"step": "robots", "allowed": False})
             raise Failure("robots_disallowed", "the site's robots.txt disallows this URL")
 
     async def _http(self, url: str, route: list, *, timeout: float | None = None, retries: int | None = None,
@@ -2379,6 +2380,7 @@ class Service:
                             continue
                 break
             if resp is not None:
+                parse_start = time.monotonic()
                 kind = content.kind_of(resp.content_type, resp.body, resp.final_url)
                 waf_challenge = resp.status == 202 and (
                     "x-amzn-waf-action" in resp.headers or len(resp.body) < 4096
@@ -2397,15 +2399,20 @@ class Service:
                         doc = await asyncio.to_thread(content.pdf_doc, resp.body, pdf_max_pages or PDF_MAX_PAGES)
                     except Exception as e:  # pdfium raises PdfiumError for broken or encrypted files
                         raise Failure("malformed_content", f"the PDF could not be parsed ({type(e).__name__}: {str(e)[:80]})") from None
-                    route.append({"step": "pdfium", "chars": len(doc["content"]), "pages": doc.get("pages")})
+                    route.append({"step": "pdfium", "ms": ms(parse_start), "chars": len(doc["content"]), "pages": doc.get("pages")})
                     if not doc["content"].strip():
                         doc["incomplete"] = True
                         doc["warning"] = "the PDF has no text layer (scanned or image-only); OCR is not supported"
                     return self._doc(doc, resp, "pdfium")
                 elif kind in ("markdown", "json", "text"):
+                    if kind == "text" and resp.body[:1024].lstrip().startswith((b"<", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+                        feed = await asyncio.to_thread(feeds.parse, resp.body, resp.final_url)
+                        if feed is not None:
+                            route.append({"step": "feed", "ms": ms(parse_start), "chars": len(feed["content"])})
+                            return self._doc(feed, resp, "feed")
                     fn = {"markdown": content.markdown_doc, "json": content.json_doc, "text": content.text_doc}[kind]
                     doc = fn(resp.body)
-                    route.append({"step": f"native {kind}", "chars": len(doc["content"])})
+                    route.append({"step": f"native {kind}", "ms": ms(parse_start), "chars": len(doc["content"])})
                     return self._doc(doc, resp, f"native-{kind}")
                 elif kind == "binary":
                     raise Failure("unsupported_content", f"content type {resp.content_type or 'unknown'} is not text, HTML or PDF")
@@ -2420,7 +2427,7 @@ class Service:
 
                     challenge, html, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
                     self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=challenge)
-                    route.append({**step, "challenge": challenge})
+                    route.append({**step, "ms": ms(parse_start), "challenge": challenge})
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
                     if not challenge and not js_shell:
                         return http_doc
@@ -2440,8 +2447,9 @@ class Service:
                 http_doc["warning"] = f"render failed ({e.kind}); returning the thin HTTP extraction; {BROWSER_HINT}"
                 return http_doc
             raise Failure("blocked" if e.kind == "blocked" else "render_failed", f"{e}; {BROWSER_HINT}") from None
+        parse_start = time.monotonic()
         doc, step = await asyncio.to_thread(self._html, r["html"], r["final_url"]) if r["html"] else ({"content": "", "backend": "crawl4ai"}, {})
-        route.append({**step, "on": "rendered"})
+        route.append({**step, "ms": ms(parse_start), "on": "rendered"})
         backend = "crawl4ai+" + doc.pop("backend")
         if content.text_len(doc.get("content") or "") < self.s.thin_chars and len(r["markdown"]) > len(doc.get("content") or ""):
             doc["content"] = r["markdown"]
