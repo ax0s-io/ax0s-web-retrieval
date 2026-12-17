@@ -5,6 +5,8 @@ retry, Retry-After handling, a size cap, no cookie jar, and robots.txt checks.""
 import asyncio
 import email.utils
 import random
+import socket
+from contextlib import asynccontextmanager
 import re
 import time
 from collections import defaultdict
@@ -16,7 +18,8 @@ from curl_cffi.requests import exceptions as cx
 
 from .cache import Cache, SingleFlight
 from .config import Settings
-from .urls import host_of, origin_of
+from .ssrf import direct_get
+from .urls import URLRejected, host_of, origin_of
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
 # Ask for native Markdown first (publishers that support it, such as Cloudflare's Markdown for
@@ -168,7 +171,7 @@ class Fetcher:
             allow_redirects=True,
             max_redirects=8,
             max_clients=s.fetch_concurrency + 8,
-        )
+        ) if s.egress_proxy else None
         self.sem = asyncio.Semaphore(s.fetch_concurrency)
         self.pending = 0
         self.host_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -180,7 +183,23 @@ class Fetcher:
         self.retries = 0
 
     async def close(self):
-        await self.session.close()
+        if self.session is not None:
+            await self.session.close()
+
+    @asynccontextmanager
+    async def _stream(self, url, **kwargs):
+        if self.session is None:
+            async with direct_get(url, **kwargs) as response:
+                yield response
+            return
+        response = await self.session.get(url, **kwargs)
+        try:
+            yield response
+        finally:
+            try:
+                await response.aclose()
+            except Exception:
+                pass
 
     async def pace(self, host: str):
         """At most one request start per host per domain_interval, across all clients."""
@@ -271,43 +290,42 @@ class Fetcher:
         start = time.monotonic()
         async with self.sem:
             self.requests += 1
-            r = None
             try:
                 kw = {"stream": True, "timeout": timeout, "headers": headers or HEADERS, "discard_cookies": True}
                 if impersonate:
                     kw["impersonate"] = impersonate
-                r = await self.session.get(url, **kw)
-                if proxy_error := r.headers.get("x-smokescreen-error"):  # plain-http hop refused or failed
-                    raise proxy_failure(r.status_code, proxy_error)
-                declared = int(r.headers.get("content-length") or 0)
-                if declared > max_bytes:
-                    raise FetchError(f"response is {declared} bytes, over the {max_bytes} byte cap", kind="too_large")
-                chunks, size = [], 0
-                async for chunk in r.aiter_content():
-                    size += len(chunk)
-                    if size > max_bytes:
-                        raise FetchError(f"response exceeded the {max_bytes} byte cap", kind="too_large")
-                    chunks.append(chunk)
-                headers = {k.lower(): v for k, v in r.headers.items()}
-                return Response(
-                    url=url,
-                    final_url=str(r.url),
-                    status=r.status_code,
-                    content_type=headers.get("content-type", "").split(";")[0].strip().lower(),
-                    body=b"".join(chunks),
-                    headers=headers,
-                    elapsed_ms=int((time.monotonic() - start) * 1000),
-                )
+                async with self._stream(url, **kw) as r:
+                    if proxy_error := r.headers.get("x-smokescreen-error"):  # plain-http hop refused or failed
+                        raise proxy_failure(r.status_code, proxy_error)
+                    declared = int(r.headers.get("content-length") or 0)
+                    if declared > max_bytes:
+                        raise FetchError(f"response is {declared} bytes, over the {max_bytes} byte cap", kind="too_large")
+                    chunks, size = [], 0
+                    async for chunk in r.aiter_content():
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise FetchError(f"response exceeded the {max_bytes} byte cap", kind="too_large")
+                        chunks.append(chunk)
+                    headers = {k.lower(): v for k, v in r.headers.items()}
+                    return Response(
+                        url=url,
+                        final_url=str(r.url),
+                        status=r.status_code,
+                        content_type=headers.get("content-type", "").split(";")[0].strip().lower(),
+                        body=b"".join(chunks),
+                        headers=headers,
+                        elapsed_ms=int((time.monotonic() - start) * 1000),
+                    )
+            except URLRejected as e:
+                raise FetchError(str(e), kind="blocked") from None
+            except socket.gaierror:
+                raise FetchError("host name did not resolve", kind="dns") from None
+            except TimeoutError:
+                raise FetchError("timed out", kind="timeout") from None
             except FetchError:
                 raise
             except Exception as e:  # curl_cffi raises its own hierarchy plus CurlError
                 raise describe(e) from None
-            finally:
-                if r is not None:
-                    try:
-                        await r.aclose()
-                    except Exception:
-                        pass
 
     async def _fetch_robots(self, origin: str, timeout: float = 4.0) -> str:
         try:
