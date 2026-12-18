@@ -3,7 +3,7 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **Current (`v0.2.0`):** 985 offline unit and fixture tests pass in `app/tests` with no internet access; Track 1 Scrapinghub extraction re-verified at `0.9713` F1 across all 181 pages.
+- **Current (`v0.2.1`):** 1,092 offline unit and fixture tests pass in `app/tests` with no internet access; Track 1 Scrapinghub extraction re-verified at `0.9713` F1 across all 181 pages.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
 Earlier validation runs found six bugs in the initial build. All were fixed; see "Bugs found by validation, and fixed" below.
@@ -26,7 +26,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | Crawl4AI 0.9.5 | **installed, disabled by default** | On a 30-URL comparison of rendering off vs on, rendering changed the outcome of one page (StackOverflow), which the StackExchange API now covers. It is an 8.2 GB image that would run idle. Pages that need a browser are flagged `incomplete` or `needs_browser` for a browser tool instead. One command turns it on (see `README.md`). |
 | mcp-searxng 2.6.0 | **evaluated, not adopted** | See "Comparison with mcp-searxng" below. |
 
-## Offline unit and fixture tests: 985 tests
+## Offline unit and fixture tests: 1,092 tests
 
 These run in `app/tests` against a local mock server plus 10 frozen real pages (`tests/fixtures/html`), requiring no internet access:
 

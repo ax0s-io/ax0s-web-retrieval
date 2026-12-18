@@ -1,6 +1,6 @@
 [project]
 name = "ax0s-web-retrieval"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-hosted web search, page reading and extraction gateway for AI agents"
 license = "MIT"
 requires-python = ">=3.13,<3.14"

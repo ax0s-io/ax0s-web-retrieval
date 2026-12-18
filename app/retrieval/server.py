@@ -147,7 +147,7 @@ async def lifespan(_app):
         await svc.close()
 
 
-app = FastAPI(title="web-retrieval", version="0.2.0", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
+app = FastAPI(title="web-retrieval", version="0.2.1", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
 
 
 @app.middleware("http")

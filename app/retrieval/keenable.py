@@ -25,7 +25,7 @@ from .config import Settings
 from .search import RECENCY_QUERY, SiteScope, result
 
 KEENABLE_BASE = "https://api.keenable.ai"
-KEENABLE_TITLE = "ax0s-web-retrieval/0.2.0"
+KEENABLE_TITLE = "ax0s-web-retrieval/0.2.1"
 MIN_EXCERPT_CHARS = 160
 HEDGE_PRO_AFTER_S = 0.85
 HEDGE_PRO_CAP_S = 1.6

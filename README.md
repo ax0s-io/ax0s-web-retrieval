@@ -68,6 +68,14 @@ Connect an MCP client to `http://127.0.0.1:8890/mcp`:
 
 For any deployment reachable beyond localhost, copy `.env.example` to `.env`, generate a random `SEARXNG_SECRET` with `openssl rand -hex 32`, and set `ALLOWED_HOSTS` to the hostnames clients will use.
 
+## What is in v0.2.1
+
+- **Structured RSS and Atom feed parsing:** bounded XML parsing extracts titles, publication dates, links, and summaries from RSS/Atom feeds while keeping XML-declared XHTML routed through HTML extraction.
+- **Cross-backend `site:host/path` scope enforcement:** filters search results against `site:` host and path scopes across backends before ranking and speculative excerpt reads.
+- **Resolve-once IP-pinned direct-egress SSRF dialer:** pins direct HTTP and `robots.txt` fetches to validated public IP addresses on every redirect hop (preserving redirect query strings) to close DNS-rebinding gaps when running without Smokescreen.
+- **Straggler deadlines and read-stage timings:** bounds slow companion search backends once useful coverage arrives, reports backend outages cleanly, and records fetch, extraction, and selector timings on existing read and extract routes.
+- **Cohesive module splits:** separates `service.py`, `content.py`, and `multihop.py` into focused sibling modules behind stable facades with no public API changes.
+
 ## What is in v0.2.0
 
 - **Deterministic multi-hop follow-up search (when `KEENABLE_ENABLED=true`):** local evidence planning inspects primary search results and issues bounded follow-up Wikipedia or web lookups when a multi-step question has a witnessed bridge entity and a predicate gap, without any LLM inside the gateway.
@@ -120,7 +128,7 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-Unit and offline fixture tests (985 tests, no internet required):
+Unit and offline fixture tests (1,092 tests, no internet required):
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
