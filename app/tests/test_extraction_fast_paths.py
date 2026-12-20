@@ -3,6 +3,7 @@
 import time
 from collections import OrderedDict
 
+import lxml.html
 import pytest
 from retrieval import content, service_read
 
@@ -43,6 +44,20 @@ def test_low_recall_retries_whole_article_not_mutated_candidate(monkeypatch):
     doc, _ = content.extract_html(html, URL)
     assert calls == [(True, True), (False, False)]
     assert PROSE in doc["content"] and "Additional findings" in doc["content"]
+
+
+def test_non_strict_low_recall_retries_intact_tree():
+    paragraph = PROSE + "Engineers reviewed the flight logs after each launch to check the data for missing values."
+    body = f"<p>{paragraph}</p>" * 3
+    html = ('<html><head><meta property="og:type" content="website"></head>'
+            f'<body><div class="sidebar-wrapper">{body}</div></body></html>')
+    tree = content.parse_tree(html)
+    before = lxml.html.tostring(tree)
+    assert content._trafilatura_text(tree, URL, fast=True) == paragraph
+    assert lxml.html.tostring(tree) == before
+
+    doc, _ = content.extract_html(html, URL, force_article=True)
+    assert doc["content"] == "\n\n".join([paragraph] * 3)
 
 
 def test_code_shortcut_requires_visible_examples_and_respects_explicit_article():

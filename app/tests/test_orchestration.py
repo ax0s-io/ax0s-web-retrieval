@@ -159,6 +159,19 @@ def test_hidden_answer_cannot_stop_followup_until_promoted():
     assert multihop.plan_followup(query, wide, max_results=17).coverage == 1
 
 
+def test_visible_witnesses_do_not_use_tail_promotion_slots():
+    query = "Who is older, Ivy Grey or the director of Red Lantern?"
+    rows = [hit(i) for i in range(8)] + [
+        hit(8, text="Ivy Grey was born in 1968."),
+        hit(9, text="Red Lantern was directed by Jane Hill."),
+        hit(10, text="Jane Hill was born in 1977."),
+    ]
+    plan = multihop.plan_followup(query, rows, max_results=10)
+    assert plan.tail_promotions == [10]
+    assert plan.realtime_query == '"Jane Hill" date of birth'
+    assert not multihop.plan_followup(query, rows, max_results=11).tail_promotions
+
+
 def test_stream_replans_after_failed_tail_promotion_and_caches_visible_answer(tmp_path, monkeypatch):
     query = "What year was the university that gave Alice Fields an honorary doctorate founded?"
     answer = "Lakeview University was established in 1884."
@@ -247,6 +260,52 @@ def test_fused_without_excerpts_starts_no_auxiliary_work(gateway, monkeypatch):
     monkeypatch.setattr(wiki, "search_wikipedia", unexpected)
     monkeypatch.setattr(scholar, "search_scholarly", unexpected)
     asyncio.run(gateway.search(["Mercury", "Apollo"], fuse=True))
+
+
+def test_search_leader_does_not_truncate_follower_ranking_input(gateway, monkeypatch):
+    rank = Mock(wraps=merge_rrf)
+    monkeypatch.setattr("retrieval.service.merge_rrf", rank)
+    hits = [hit(i) for i in range(3)]
+
+    async def search(q, **kwargs):
+        return hits, []
+
+    async def ask():
+        out = await gateway.search(["Mercury"], excerpts=False, objective="Flight log", max_results=2)
+        return out["queries"][0]
+
+    async def run():
+        leader, follower = await asyncio.gather(ask(), ask())
+        assert leader == follower and len(leader["results"]) == 2
+        assert [call.args[0] for call in rank.call_args_list] == [hits, hits]
+        leader["results"][0]["excerpts"].clear()
+        assert follower["results"][0]["excerpts"] == hits[0]["excerpts"] == ["Flight log."]
+
+    gateway.searxng.search = search
+    asyncio.run(run())
+
+
+def test_fused_search_leader_cannot_mutate_pending_follower(gateway):
+    calls = []
+
+    async def search(q, **kwargs):
+        calls.append(q)
+        return [hit(1)], []
+
+    async def ask(leader):
+        out = await gateway.search(["Mercury", "Apollo"], fuse=True, excerpts=True)
+        excerpts = out["queries"][0]["results"][0]["excerpts"]
+        if leader:
+            excerpts.clear()
+        return excerpts
+
+    async def run():
+        leader, follower = await asyncio.gather(ask(True), ask(False))
+        assert len(calls) == 2
+        assert leader == [] and follower == ["Flight log."]
+
+    gateway.searxng.search = search
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("fuse", [False, True])

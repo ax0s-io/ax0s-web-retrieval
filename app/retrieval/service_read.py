@@ -38,6 +38,7 @@ def _focused_view(text: str, digest: str | None, view: dict) -> tuple[str, bool,
     if sum(map(sys.getsizeof, (*key, result[0]))) <= 32 * 1024:
         with _FOCUS_LOCK:
             _FOCUS_VIEWS[key] = result
+            _FOCUS_VIEWS.move_to_end(key)
             if len(_FOCUS_VIEWS) > 256:
                 _FOCUS_VIEWS.popitem(last=False)
     return result

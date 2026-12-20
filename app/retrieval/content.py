@@ -152,18 +152,15 @@ def _prose_article(tree: lxml.html.HtmlElement, url: str, strict: bool,
     Trafilatura 2.3.1 looks for descendants, not the root itself. Wrap a copy of
     the candidate and keep the full normalized tree for the low-recall retry.
     """
-    if not strict:
-        return _trafilatura_text(tree, url, fast=True)
-    if body is None:
-        body = tree.find(".//article")
     minimum = max(400, int(prose_chars * 0.35))
-    if body is not None and _prose_stats(body)[1] >= minimum:
+    candidate = tree  # Trafilatura copies HtmlElement inputs before pruning.
+    if strict and body is None:
+        body = tree.find(".//article")
+    if strict and body is not None and _prose_stats(body)[1] >= minimum:
         candidate = lxml.html.Element("html")
         candidate.append(copy.deepcopy(body))
         candidate[0].tail = None
-    else:
-        candidate = copy.deepcopy(tree)
-    article = _trafilatura_text(candidate, url, favor_precision=True, fast=True)
+    article = _trafilatura_text(candidate, url, favor_precision=strict, fast=True)
     a = text_len(article)
     if a < minimum:
         fallback = _trafilatura_text(tree, url)

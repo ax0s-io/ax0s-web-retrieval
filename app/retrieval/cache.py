@@ -12,6 +12,7 @@ import threading
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Hashable
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -101,6 +102,12 @@ class Cache:
         }
 
 
+@dataclass(slots=True)
+class _Flight:
+    task: asyncio.Task
+    shared: bool = False
+
+
 class SingleFlight:
     """Concurrent callers with the same key share one execution.
 
@@ -108,19 +115,22 @@ class SingleFlight:
     """
 
     def __init__(self):
-        self.inflight: dict[Hashable, asyncio.Task] = {}
+        self.inflight: dict[Hashable, _Flight] = {}
 
     async def do(self, key: Hashable, fn: Callable[[], Awaitable[Any]]) -> tuple[Any, bool]:
-        task = self.inflight.get(key)
-        shared = task is not None
-        if task is None:
-            task = asyncio.create_task(fn())
-            self.inflight[key] = task
+        flight = self.inflight.get(key)
+        if flight is None:
+            flight = _Flight(asyncio.create_task(fn()))
+            self.inflight[key] = flight
 
             def done(t: asyncio.Task, key=key):
                 self.inflight.pop(key, None)
                 if not t.cancelled():
                     t.exception()  # mark retrieved; callers still see it
 
-            task.add_done_callback(done)
-        return await asyncio.shield(task), shared
+            flight.task.add_done_callback(done)
+        else:
+            # Sticky even after cancellation: the first caller to wake must copy too.
+            flight.shared = True
+        value = await asyncio.shield(flight.task)
+        return value, flight.shared

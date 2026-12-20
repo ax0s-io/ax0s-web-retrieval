@@ -69,6 +69,7 @@ def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None
         return plan
     # The tail can suggest a bridge or promotion, never close a gap by itself.
     window = len(rows) if max_results is None else max_results
+    tail_start = 8 if max_results is None else window
     primary = list(_documents(query, rows, None, excluded_fn, mirror_fn, limit=limit))
     visible_docs = [d for d in primary if d.rank < window]
     q = " ".join(query.split())
@@ -91,13 +92,13 @@ def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None
     best = None
     missing = []
     for need in needs:
-        if need.source is not None and need.source >= min(8, window):
+        if need.source is not None and need.source >= tail_start:
             promotions.add(need.source)
         strict = typed or need.kind in {"clause", "coordinated"}
         scores = [(_coverage(need, doc, verify=strict), doc.rank) for doc in primary]
         coverage = max((score for score, rank in scores if rank < window), default=0.0)
         best_score, rank = max(scores, key=lambda hit: hit[0], default=(0.0, -1))
-        if best_score >= .67 and rank >= min(8, window):
+        if best_score >= .67 and rank >= tail_start:
             promotions.add(rank)
         if coverage < .67:
             # A local article is a candidate until its passage reaches the reader.
