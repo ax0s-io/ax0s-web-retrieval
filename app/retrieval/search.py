@@ -139,6 +139,12 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
     return False
 
 
+def clean_rows(rows: list[dict], query: str) -> list[dict]:
+    return [r for r in rows if not is_query_echo_spam(
+        r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
+    )]
+
+
 def sanitize_query_for_engine(query: str, engine: str) -> str:
     """Adapt query syntax for engines that break on quotes or operators.
 
@@ -210,11 +216,33 @@ def result(url: str, title: str, snippet: str, backend: str, engines: list[str],
     }
 
 
+def _ranked_keywords(text: str, limit: int, skip: frozenset[str], *, relaxed: bool = False) -> list[str]:
+    """Select the most salient distinct words, breaking ties and rendering in input order."""
+    seen: set[str] = set()
+    scored = []
+    min_length = 3 if relaxed else 2
+    for idx, word in enumerate(WORD_TOKEN.findall(text)):
+        key = word.lower().strip("'’-")
+        if len(key) < min_length or key in content.STOP or key in skip or key in seen:
+            continue
+        seen.add(key)
+        capital = word[0].isupper() and idx > 0
+        numeric = any(c.isdigit() for c in word)
+        if relaxed:
+            score = 3 * capital + 2 * numeric + (len(key) >= 6) + (len(key) >= 8)
+        else:
+            score = 2 if capital or numeric else int(len(key) >= 6)
+        scored.append((-score, idx, word))
+    if relaxed and len(scored) < 2:
+        return []
+    chosen = sorted(scored)[:limit]
+    return [word for _, _, word in sorted(chosen, key=lambda item: item[1])]
+
+
 def _keywords(text: str, limit: int = 9) -> str:
     """Distill a verbose natural-language sentence into compact search keywords across any script,
     keeping proper nouns, quoted phrases, numbers and rare words."""
     quoted = re.findall(r'"([^"]{2,60})"', text)
-    words = WORD_TOKEN.findall(text)
     keep: list[str] = []
     seen: set[str] = set()
     for q in quoted:
@@ -222,19 +250,7 @@ def _keywords(text: str, limit: int = 9) -> str:
         if ql not in seen:
             seen.add(ql)
             keep.append(f'"{q}"')
-    # Prefer proper nouns / numbers / rare longer words in original order.
-    scored = []
-    for idx, w in enumerate(words):
-        wl = w.lower().strip("'’-")
-        if not wl or len(wl) < 2 or wl in content.STOP or wl in QUESTION_FILLER:
-            continue
-        if wl in seen:
-            continue
-        seen.add(wl)
-        salience = 2 if (w[0].isupper() and idx > 0) or any(c.isdigit() for c in w) else (1 if len(wl) >= 6 else 0)
-        scored.append((salience, idx, w))
-    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[: max(1, limit - len(keep))], key=lambda x: x[1])
-    keep.extend(w for _, _, w in chosen)
+    keep.extend(_ranked_keywords(text, max(1, limit - len(keep)), QUESTION_FILLER | seen))
     return " ".join(keep)
 
 
@@ -264,6 +280,12 @@ def distill_queries(query: str) -> list[str]:
     return extras[:2]
 
 
+def backfill_publication(old: dict, row: dict) -> None:
+    for key in ("published_at", "publisher"):
+        if not old.get(key) and row.get(key):
+            old[key] = row[key]
+
+
 def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective: str | None = None) -> list[dict]:
     """Merge and rank results across engines with Reciprocal Rank Fusion + optional lexical
     query-term coverage, script/language alignment, and recency boosts.
@@ -285,10 +307,7 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
             merged[canon] = {**row, "engines": []}
         else:
             cur = merged[canon]
-            if not cur.get("published_at") and row.get("published_at"):
-                cur["published_at"] = row["published_at"]
-            if not cur.get("publisher") and row.get("publisher"):
-                cur["publisher"] = row["publisher"]
+            backfill_publication(cur, row)
             if len(row.get("snippet") or "") > len(cur.get("snippet") or ""):
                 cur["snippet"] = row["snippet"]
             if row.get("excerpts"):
@@ -606,13 +625,7 @@ class SearXNG:
         ]
         # On `site:` queries where only 1 non-DDG engine was picked (e.g. yandex), fire a companion
         # sanitized domain query on `duckduckgo web` when healthy so English/US recall stays high.
-        if (
-            SITE_OP.search(query)
-            and len(chosen) == 1
-            and "duckduckgo web" in healthy
-            and "duckduckgo web" not in chosen
-            and len([e for e in healthy if e not in SITE_UNSUPPORTED]) == 1
-        ):
+        if SITE_OP.search(query) and len(chosen) == 1 and "duckduckgo web" in healthy and "duckduckgo web" not in chosen:
             ddg_q = sanitize_query_for_engine(query, "duckduckgo web")
             if ddg_q and ddg_q != query:
                 tried.add("duckduckgo web")
@@ -627,9 +640,8 @@ class SearXNG:
             if not avail:
                 break
             sub_eng = self._pick_engines(avail, sq, limit=1)
-            if sub_eng:
-                used_for_subs.update(sub_eng)
-                tasks.append(asyncio.create_task(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page)))
+            used_for_subs.update(sub_eng)
+            tasks.append(asyncio.create_task(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page)))
 
         pending = set(tasks)
         deadline = None
@@ -657,9 +669,7 @@ class SearXNG:
                         batch, failures = [], [f"searxng: {exc}"]
                     batch = scoped(batch, scope)
                     batches[task] = (batch, failures)
-                    clean = [r for r in batch if not is_query_echo_spam(
-                        r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
-                    )]
+                    clean = clean_rows(batch, query)
                     if task in primary and deadline is None:
                         # A sparse first batch still needs its companion and recovery wave.
                         primary_urls.update(r["canonical_url"] for r in clean)
@@ -711,14 +721,13 @@ class SearXNG:
 
     async def _recover_sparse(self, query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch):
         loop = asyncio.get_running_loop()
-        # Quoted-query zero-result recovery: if strict quotes caused an engine (e.g. yandex) to
-        # return 0 rows, or SEO spam stripped DDG down to <5 clean rows, run one fast backup wave.
-        clean_rows = [r for r in rows if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
-        ddg_clean = [r for r in clean_rows if "duckduckgo web" in (r.get("engines") or [])]
-        ddg_raw = [r for r in rows if "duckduckgo web" in (r.get("engines") or [])]
-        yandex_clean = [r for r in clean_rows if "yandex" in (r.get("engines") or [])]
+        def count_engine(batch, engine):
+            return sum(engine in (r.get("engines") or []) for r in batch)
+
+        # Recover sparse quoted searches and DDG batches dominated by spam.
+        clean = clean_rows(rows, query)
         recovery_tasks: list[asyncio.Task] = []
-        if '"' in query and "yandex" in chosen and len(yandex_clean) < 3 and self.verdicts.get("yandex", {}).get("ok"):
+        if '"' in query and "yandex" in chosen and count_engine(clean, "yandex") < 3 and self.verdicts.get("yandex", {}).get("ok"):
             relaxed_q = " ".join(query.replace('"', " ").split())
             if relaxed_q and relaxed_q != query:
                 recovery_tasks.append(asyncio.create_task(
@@ -726,8 +735,8 @@ class SearXNG:
                 ))
         if (
             "duckduckgo web" in chosen
-            and len(ddg_raw) >= 6
-            and len(ddg_clean) <= 5
+            and count_engine(rows, "duckduckgo web") >= 6
+            and count_engine(clean, "duckduckgo web") <= 5
             and page == 1
             and self.verdicts.get("duckduckgo web", {}).get("ok")
         ):
@@ -742,7 +751,7 @@ class SearXNG:
                 for rr in rec_runs:
                     if isinstance(rr, tuple):
                         rlist, ulist = rr
-                        rclean = [r for r in scoped(rlist, scope) if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
+                        rclean = clean_rows(scoped(rlist, scope), query)
                         rows.extend(rclean)
                         live_err.extend(ulist)
                         if on_batch is not None and rclean:
@@ -793,7 +802,7 @@ class SearXNG:
                 item.get("title", ""),
                 item.get("content", ""),
                 "searxng",
-                item.get("engines") or [item.get("engine", "")],
+                sources,
                 item.get("publishedDate") or item.get("pubdate"),
             )
             if res:

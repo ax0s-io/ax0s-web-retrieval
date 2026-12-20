@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import content
 from .net import FetchError, Fetcher
+from .search import _ranked_keywords
 from .urls import normalize
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
@@ -184,23 +185,15 @@ def extract_entity_queries(query: str, limit: int = 3) -> list[str]:
     return cands[:limit]
 
 
+def _cirrus_text(query: str) -> str:
+    # Split hyphenated year ranges ("1818-1880" -> "1818 1880") so CirrusSearch matches en-dash ranges.
+    return re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
+
+
 def cirrus_query(query: str, limit: int = 7) -> str:
     """Compact entity/keyword query for Wikipedia CirrusSearch (drops question/date filler words
     that break CirrusSearch's implicit AND matching)."""
-    # Split hyphenated year ranges ("1818-1880" -> "1818 1880") so CirrusSearch matches en-dash ranges.
-    q_norm = re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
-    words = re.findall(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", q_norm, re.U)
-    scored = []
-    seen: set[str] = set()
-    for idx, w in enumerate(words):
-        wl = w.lower().strip("'’-")
-        if not wl or len(wl) < 2 or wl in CIRRUS_FILLER or wl in content.STOP or wl in seen:
-            continue
-        seen.add(wl)
-        salience = 2 if (w[0].isupper() and idx > 0) or any(c.isdigit() for c in w) else (1 if len(wl) >= 6 else 0)
-        scored.append((salience, idx, w))
-    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:limit], key=lambda x: x[1])
-    return " ".join(w for _, _, w in chosen)
+    return " ".join(_ranked_keywords(_cirrus_text(query), limit, CIRRUS_FILLER))
 
 
 def wikipedia_title_from_url(url: str) -> str | None:
@@ -621,20 +614,10 @@ def _parse_pages(
         title_toks = set(content.tokens(title))
         obj_toks = [w for w in content.tokens(focus) if w not in CIRRUS_FILLER]
         pred_toks = {w for w in obj_toks if w not in title_toks and (len(w) >= 4 or any(c.isdigit() for c in w))}
-        ex_toks = set(content.tokens(focused))
-        ex_stems = {content._stem(w) for w in ex_toks if len(w) >= 6}
-        if pred_toks:
-            pred_hits = sum(
-                1 for w in pred_toks
-                if w in ex_toks or (len(w) >= 6 and content._stem(w) in ex_stems)
-            )
-            pred_cov = pred_hits / len(pred_toks)
-            # Every numeric token / year / alphanumeric identifier in pred_toks must appear verbatim
-            # (prevents generic pages like "Lunar New Year" early-committing for "Lunar New Year 2023").
-            codes = [w for w in pred_toks if any(c.isdigit() for c in w)]
-            if any(c not in ex_toks and c not in focused.lower() for c in codes):
-                pred_cov = 0.0
-        else:
+        pred_cov = content._salient_coverage(focused, pred_toks) if pred_toks else 0.0
+        # A missing year or identifier vetoes otherwise strong predicate coverage.
+        codes = [w for w in pred_toks if any(c.isdigit() for c in w)]
+        if any(code not in focused.lower() for code in codes):
             pred_cov = 0.0
         tl = title.lower()
         obj_l = focus.lower()
@@ -895,23 +878,33 @@ def cirrus_relaxed_query(query: str, limit: int = 4) -> str:
     """Compact high-IDF subset (top 3-4 distinctive terms/entities) so Wikipedia CirrusSearch's
     implicit AND does not drop relevant articles when a multi-clue query mixes clues from
     multiple sources."""
-    q_norm = re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
-    words = re.findall(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", q_norm, re.U)
-    scored = []
-    seen: set[str] = set()
-    for idx, w in enumerate(words):
-        wl = w.lower().strip("'’-")
-        if not wl or len(wl) < 3 or wl in CIRRUS_FILLER or wl in content.STOP or wl in RELAXED_GENERIC or wl in seen:
-            continue
-        seen.add(wl)
-        is_cap = w[0].isupper() and idx > 0
-        is_num = any(c.isdigit() for c in w)
-        salience = (3 if is_cap else 0) + (2 if is_num else 0) + (2 if len(wl) >= 8 else (1 if len(wl) >= 6 else 0))
-        scored.append((salience, idx, w))
-    if len(scored) < 2:
-        return ""
-    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:limit], key=lambda x: x[1])
-    return " ".join(w for _, _, w in chosen)
+    return " ".join(_ranked_keywords(_cirrus_text(query), limit, CIRRUS_FILLER | RELAXED_GENERIC, relaxed=True))
+
+
+def _wiki_names(row: dict) -> list[str]:
+    return [row.get("wiki_title") or "", *(row.get("wiki_aliases") or [])]
+
+
+def _entity_terms(entities: list[str]) -> list[tuple[str, set[str]]]:
+    return [(e.lower(), set(content.tokens(e))) for e in entities]
+
+
+def _matches_entity(names: list[str], terms: list[tuple[str, set[str]]], focus_tokens: set[str] | None = None) -> bool:
+    """Early acceptance requires a focus hit even when there is no explicit entity to rank."""
+    for name in names:
+        tokens = set(content.tokens(name))
+        if focus_tokens is not None:
+            if tokens.isdisjoint(focus_tokens):
+                continue
+            if not terms:
+                return True
+        lower = name.lower()
+        for entity, words in terms:
+            if entity in lower or (words and words <= tokens):
+                return True
+            if tokens and tokens <= words and (len(tokens) >= 2 or len(name) >= 5):
+                return True
+    return False
 
 
 async def search_wikipedia(
@@ -962,19 +955,7 @@ async def search_wikipedia(
     if not tasks:
         return []
 
-    ent_toks_list = [set(content.tokens(e)) for e in entities]
-    ent_lowers = [e.lower() for e in entities]
-
-    def _matches_entity(row: dict) -> bool:
-        names = [row.get("wiki_title") or "", *(row.get("wiki_aliases") or [])]
-        for nm in names:
-            nml = nm.lower()
-            ntoks = set(content.tokens(nm))
-            for el, et in zip(ent_lowers, ent_toks_list):
-                if el in nml or (et and et.issubset(ntoks)) or (ntoks and ntoks.issubset(et) and (len(ntoks) >= 2 or len(nm) >= 5)):
-                    return True
-        return False
-
+    terms = _entity_terms(entities)
     merged: dict[str, dict] = {}
     revisions = {}
     pending = set(tasks)
@@ -983,7 +964,7 @@ async def search_wikipedia(
         res = list(merged.values())
         res.sort(key=lambda r: (
             1 if (r.get("wiki_disambig") or r.get("wiki_generic")) else 0,
-            0 if _matches_entity(r) else 1,
+            0 if _matches_entity(_wiki_names(r), terms) else 1,
             -float(r.get("wiki_pred_coverage", 0.0)),
             -float(r.get("wiki_coverage", 0.0)),
         ))

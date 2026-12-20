@@ -96,23 +96,34 @@ def is_multihop_candidate(query: str) -> bool:
     return bool((relatives and _NESTED.search(rest)) or wiki.is_indirect_multihop(q))
 
 
+def _eligible_words(query: str, explicit_mode: str | None, has_api_key: bool, limit: int) -> list[str]:
+    if not has_api_key or (explicit_mode or "").strip().lower() not in ("", "auto", "realtime"):
+        return []
+    if len(query) > 500:
+        return []
+    words = query.split()
+    if not words or len(words) > limit or not any(c.isalnum() for c in query):
+        return []
+    return words
+
+
+def _requires_pro(q: str, low: str) -> bool:
+    return bool(
+        search.SITE_OP.search(q) or search.CODE_QUERY.search(q)
+        or _SPECIAL.search(low) or scholar.is_scholarly_query(q)
+    )
+
+
 def classify_query_mode(
     query: str, *, explicit_mode: str | None = None, has_api_key: bool = True,
 ) -> str:
     """Pick the initial keyed search. Neither freshness nor a realtime hint bypasses safety gates."""
-    if not has_api_key or (explicit_mode or "").strip().lower() not in ("", "auto", "realtime"):
-        return "pro"
-    if len(query) > 500:
-        return "pro"
-    words = query.split()
-    if not words or len(words) > 40 or not any(c.isalnum() for c in query):
+    words = _eligible_words(query, explicit_mode, has_api_key, 40)
+    if not words:
         return "pro"
     q = " ".join(words)
     low = q.lower()
-    if (
-        _SYNTAX.search(q) or is_multihop_candidate(q) or search.SITE_OP.search(q)
-        or search.CODE_QUERY.search(q) or _SPECIAL.search(low) or scholar.is_scholarly_query(q)
-    ):
+    if _SYNTAX.search(q) or is_multihop_candidate(q) or _requires_pro(q, low):
         return "pro"
     if q.endswith("?") or len(words) <= 5 or _QUESTION.match(low) or search.RECENCY_QUERY.search(q):
         return "realtime"
@@ -145,12 +156,8 @@ def classify_fast_first(
     query: str, *, explicit_mode: str | None = None, has_api_key: bool = True,
 ) -> str:
     """Try realtime on direct questions that can be checked against the returned evidence."""
-    if not has_api_key or (explicit_mode or "").strip().lower() not in ("", "auto", "realtime"):
-        return "pro"
-    if len(query) > 500:
-        return "pro"
-    words = query.split()
-    if not words or len(words) > 45 or not any(c.isalnum() for c in query):
+    words = _eligible_words(query, explicit_mode, has_api_key, 45)
+    if not words:
         return "pro"
     q = " ".join(words)
     low = q.lower()
@@ -173,10 +180,7 @@ def classify_fast_first(
     # A trailing predicate can refer back to an unnamed subject ("the university that ... founded?").
     if _DATE_QUESTION.match(low) and _NESTED.search(syntax_query.lower()) and re.search(r" (?:born|\w+ed)\??$", low):
         return "pro"
-    if (
-        _SYNTAX.search(syntax_query) or search.SITE_OP.search(q)
-        or search.CODE_QUERY.search(q) or _SPECIAL.search(low) or scholar.is_scholarly_query(q)
-    ):
+    if _SYNTAX.search(syntax_query) or _requires_pro(q, low):
         return "pro"
     return "realtime"
 
@@ -288,7 +292,6 @@ def needs_pro_escalation(query: str, rows: list[dict], *, visible_results: int =
         return True
 
     found = False
-    seen_anchors: set[str] = set()
     count = rank = 0
     limit = min(5, visible_results)
     echo = query.strip().casefold()
@@ -302,14 +305,10 @@ def needs_pro_escalation(query: str, rows: list[dict], *, visible_results: int =
         passages = [p for p in evidence_passages(row) if p.strip().casefold() != echo]
         if passages:
             count += 1
-            if rank <= limit:
-                row_toks = {w.casefold() for w in _terms(f"{title} " + " ".join(passages))}
-                seen_anchors.update(anchors & row_toks)
-                if not found:
-                    found = any(adequate(f"{title} {passage}") for passage in passages)
+            if rank <= limit and not found:
+                found = any(adequate(f"{title} {passage}") for passage in passages)
         if rank >= max(3, visible_results) or (count >= 3 and rank >= limit):
             break
 
-    # Require top-5 pool to cover at least 50% of multi-anchor lists (and all anchors when <=2).
-    anchors_ok = (anchors <= seen_anchors) if len(anchors) <= 2 else (len(seen_anchors) >= 0.5 * len(anchors))
-    return count < 3 or not found or not anchors_ok
+    # An adequate passage already meets the anchor threshold on its own.
+    return count < 3 or not found

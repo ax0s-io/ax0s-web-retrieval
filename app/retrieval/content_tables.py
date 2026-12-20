@@ -122,12 +122,7 @@ def _structure(text: str) -> str:
     ):
         lines = text.splitlines()
         for i, line in enumerate(lines):
-            if (
-                not i
-                or "|" not in lines[i - 1]
-                or "|" not in line
-                or not re.fullmatch(r"[ :|-]+", line)
-            ):
+            if not re.fullmatch(r"[ :|-]+", line):
                 continue
             if _table_header_end(lines[i - 1 : i + 2]) != 2:
                 continue
@@ -233,8 +228,6 @@ def _pack(
                 rs += 4
             if rs or hs:
                 candidates.append((rs + hs * (0.45 if rs else 0.08), j, i))
-    if not candidates and not extra and primary:
-        return None
     chosen = {}
     for _, j, i in sorted(candidates, key=lambda t: -t[0]):
         header, rows = blocks[j]

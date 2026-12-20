@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, partial
 import re
 import string
 import time
@@ -410,13 +410,13 @@ class KeenableSearch:
                     self.last_remaining = int(rem_hdr)
                 except ValueError:
                     pass
-            if r.status_code == 429:
-                # Distinguish short burst 429 (hourly quota still plenty) from hourly exhaustion.
-                hourly_exhausted = self.last_remaining is not None and self.last_remaining <= 1
-                if hourly_exhausted:
-                    delay = _reset_delay_seconds(reset_hdr, default_s=180.0)
-                    self.cooldown_until = time.monotonic() + delay
+            # Hourly exhaustion cools down even on success. Other 429s are short bursts.
+            if self.last_remaining is not None and self.last_remaining <= 1:
+                delay = _reset_delay_seconds(reset_hdr, default_s=180.0)
+                self.cooldown_until = time.monotonic() + delay
+                if r.status_code == 429:
                     return None, [f"keenable: HTTP 429 quota exhausted (cooldown {int(delay)}s)"]
+            elif r.status_code == 429:
                 burst_wait = 0.35 * (attempt + 1)
                 if retry_hdr:
                     try:
@@ -427,9 +427,6 @@ class KeenableSearch:
                     await asyncio.sleep(burst_wait)
                     continue
                 return None, ["keenable: HTTP 429 burst"]
-            if self.last_remaining is not None and self.last_remaining <= 1:
-                delay = _reset_delay_seconds(reset_hdr, default_s=180.0)
-                self.cooldown_until = time.monotonic() + delay
             break
         return r, []
 
@@ -548,8 +545,10 @@ class KeenableSearch:
             after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
             payload["published_after"] = after
 
-        focus_obj = objective or query
-        scope = SiteScope.parse(query)
+        parse_items = partial(
+            self._parse_items, focus_obj=objective or query, excerpts=excerpts,
+            excerpt_chars=excerpt_chars, scope=SiteScope.parse(query),
+        )
 
         def parse(response: httpx.Response) -> list[dict] | None:
             # Each contender owns its dedup state. Distinguish malformed from a valid empty pool.
@@ -559,9 +558,7 @@ class KeenableSearch:
                     return []
                 if not isinstance(items, list):
                     return None
-                return self._parse_items(
-                    items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars, seen_keys=set(), scope=scope,
-                )
+                return parse_items(items, seen_keys=set())
             except (ValueError, TypeError, AttributeError, RecursionError):
                 return None
 
@@ -637,19 +634,13 @@ class KeenableSearch:
             return [], ["keenable: malformed JSON"]
 
         self.consecutive_errors = 0
-        seen_keys = {_dedup_key(row["canonical_url"]) for row in parsed}
         out = _rank_candidates(parsed)
-        allow_rescue = allow_rescue and self.s.keenable_rescue_enabled
+        if not (allow_rescue and self.s.keenable_rescue_enabled and api_key and self._tokens >= 1.5):
+            return out, []
 
         # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
         # misses salient entities/numbers, escalate once to `pro` and keep the richer pool.
-        if (
-            routed_realtime
-            and allow_rescue
-            and api_key
-            and self._tokens >= 1.5
-            and routing.needs_pro_escalation(query, out, visible_results=vis_n)
-        ):
+        if routed_realtime and routing.needs_pro_escalation(query, out, visible_results=vis_n):
             pro_payload = {**payload, "mode": "pro", "max_results": 15}
             pr, _ = await self._post_once(url, pro_payload, headers, api_key=api_key, timeout=min(timeout, 2.5))
             if pr is not None and pr.status_code == 200:
@@ -660,20 +651,13 @@ class KeenableSearch:
                     pro_items = []
                 if isinstance(pro_items, list) and pro_items:
                     pro_seen: set[tuple[str, str, str]] = set()
-                    pro_rows = self._parse_items(
-                        pro_items,
-                        focus_obj=focus_obj,
-                        excerpts=excerpts,
-                        excerpt_chars=excerpt_chars,
-                        seen_keys=pro_seen, scope=scope,
-                    )
+                    pro_rows = parse_items(pro_items, seen_keys=pro_seen)
                     if pro_rows:
                         complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
                         out = _rank_candidates(pro_rows, realtime=complementary)
-                        seen_keys = {_dedup_key(row["canonical_url"]) for row in out}
+            if self._tokens < 1.5:
+                return out, []
 
-        if not (allow_rescue and api_key and self._tokens >= 1.5):
-            return out, []
         plan = _rescue(_straight_quotes(query), out, vis_n, hedged_realtime=hedged_realtime)
         if not plan:
             return out, []
@@ -686,9 +670,7 @@ class KeenableSearch:
             except (ValueError, AttributeError):
                 comp_items = []
             if isinstance(comp_items, list) and comp_items:
-                comp_rows = self._parse_items(
-                    comp_items, focus_obj=focus_obj, excerpts=excerpts, excerpt_chars=excerpt_chars,
-                    seen_keys=seen_keys, rank_offset=plan.head, scope=scope,
-                )
+                seen_keys = {_dedup_key(row["canonical_url"]) for row in out}
+                comp_rows = parse_items(comp_items, seen_keys=seen_keys, rank_offset=plan.head)
                 out[plan.head:plan.head] = [row for row in comp_rows if plan.accept(row)][:plan.slots]
         return out, []

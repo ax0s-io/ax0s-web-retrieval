@@ -247,6 +247,34 @@ def _institution(q: str, d: _Doc, anchors: list[str]) -> _Need | None:
     return None
 
 
+def _award_nomination(q: str, d: _Doc, title: str, offset: tuple[str, str]) -> _Need | None:
+    if offset[0] not in d.body or not re.search(r"\bnominations?\b", q, re.I):
+        return None
+    category = re.search(r"\bfor (best [\w ]+)$", offset[1].strip(), re.I)
+    for line in d.body.splitlines():
+        if (re.search(rf"\b{offset[0]}\b.{{0,45}}\b(?:winner|won)\b", line, re.I)
+                and (not category or category[1].lower() in line.lower()) and not _NEGATIVE.search(line)
+                and _SPAN.fullmatch(title) and 2 <= len(title.split()) <= 4):
+            attr = re.search(r"(?:total |many (?:total )?)(.{2,45}?nominations?)\b", q, re.I)
+            return _Need(title, attr[1] if attr else "nominations", "award", d.rank)
+    return None
+
+
+def _location(q: str, d: _Doc, title: str, anchors: list[str], dates: list[str]) -> _Need | None:
+    if not ("population" in q.lower() or "coordinates" in q.lower() or _CHAIN.search(q)):
+        return None
+    tail = ("population " + " ".join(dates)).strip() if "population" in q.lower() else _keys(
+        re.split(r"\b(?:that|which|where)\b", q, maxsplit=1, flags=re.I)[0])
+    for line in d.clauses():
+        if (m := _LOCATION.search(line)) and tail and not _NEGATIVE.search(line):
+            local = line[max(0, m.start() - 140):m.end() + 140].lower()
+            implicit = re.match(r"(?:It|Currently,|The \w+ is)\b", line)
+            if (any(a in local or a == title.lower() and implicit for a in anchors)
+                    and m[1].lower() not in q.lower()):
+                return _Need(m[1].rstrip("."), tail, "place", d.rank)
+    return None
+
+
 def _bind(q: str, docs: list[_Doc], *, allow_time: bool = True) -> list[_Need]:
     """Each branch needs a subject with the field, clause, row or exact page title."""
     if m := _THRESHOLD.search(q):
@@ -284,14 +312,8 @@ def _bind(q: str, docs: list[_Doc], *, allow_time: bool = True) -> list[_Need]:
                 if ("most " + record[1].lower() in line.lower() and "single" in line.lower()
                         and event <= _stems(line) and len(years := _YEAR.findall(line)) == 1):
                     return [_Need(years[0], _keys(q[:record.start()].split(",")[-1]), "record", d.rank)]
-        if offset and offset[0] in d.body and re.search(r"\bnominations?\b", q, re.I):
-            category = re.search(r"\bfor (best [\w ]+)$", offset[1].strip(), re.I)
-            for line in d.body.splitlines():
-                if (re.search(rf"\b{offset[0]}\b.{{0,45}}\b(?:winner|won)\b", line, re.I)
-                        and (not category or category[1].lower() in line.lower()) and not _NEGATIVE.search(line)
-                        and _SPAN.fullmatch(title) and 2 <= len(title.split()) <= 4):
-                    attr = re.search(r"(?:total |many (?:total )?)(.{2,45}?nominations?)\b", q, re.I)
-                    return [_Need(title, attr[1] if attr else "nominations", "award", d.rank)]
+        if offset and (need := _award_nomination(q, d, title, offset)):
+            return [need]
         if (quote and len(quote[1]) >= 16 and quote[1].lower().rstrip(".") in d.low
                 and (need := _publication(q, d, quote[1]))):
             return [need]
@@ -306,16 +328,8 @@ def _bind(q: str, docs: list[_Doc], *, allow_time: bool = True) -> list[_Need]:
                 if m := re.search(rf"(?:Relatives|Family): [^\n]*?({_CAP} {_CAP}) \({kin[1]}\)", d.body):
                     subject = next(a for a in original_names if a.lower() in anchors)
                     return [_Need(m[1], subject + " years served", "relative", d.rank)]
-        if place and ("population" in q.lower() or "coordinates" in q.lower() or _CHAIN.search(q)):
-            tail = ("population " + " ".join(dates)).strip() if "population" in q.lower() else _keys(
-                re.split(r"\b(?:that|which|where)\b", q, maxsplit=1, flags=re.I)[0])
-            for line in d.clauses():
-                if (m := _LOCATION.search(line)) and tail and not _NEGATIVE.search(line):
-                    local = line[max(0, m.start() - 140):m.end() + 140].lower()
-                    implicit = re.match(r"(?:It|Currently,|The \w+ is)\b", line)
-                    if (any(a in local or a == title.lower() and implicit for a in anchors)
-                            and m[1].lower() not in q.lower()):
-                        return [_Need(m[1].rstrip("."), tail, "place", d.rank)]
+        if place and (need := _location(q, d, title, anchors, dates)):
+            return [need]
         if alias and (m := re.fullmatch(r"(.+?) \(([^()]+)\)", title)):
             if any(a in m[2].lower() for a in anchors) and _valid_title(m[1]) and _keys(alias[1]):
                 return [_Need(m[1], _keys(alias[1]), "homonym", d.rank)]

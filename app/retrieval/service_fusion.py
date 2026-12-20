@@ -4,8 +4,7 @@ import asyncio
 import time
 
 from . import scholar, wiki
-from .search import CODE_QUERY, SITE_OP, SiteScope, is_query_echo_spam, merge_rrf, scoped, site_query
-from .urls import URLRejected, host_of, normalize
+from .search import CODE_QUERY, SITE_OP, SiteScope, clean_rows, merge_rrf, result as search_result, scoped, site_query
 from .service_common import SECRET, _can_append_wiki, _domain_excluded, _is_direct_file_site_target, ms
 from .service_excerpts import Speculation
 
@@ -45,9 +44,7 @@ class FusionMixin:
             def allowed(row):
                 return not _domain_excluded(row.get("url") or row.get("canonical_url") or "", excluded)
             web, articles, papers = ([r for r in group if allowed(r)] for group in (web, articles, papers))
-        web = [r for r in web if not is_query_echo_spam(
-            r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
-        )] or web
+        web = clean_rows(web, query) or web
         articles = [r for r in articles if not r.get("wiki_generic") and (r.get("wiki_coverage") or 0) >= .35]
         if not fused:
             cap = 3 if len(query.split()) >= 10 or wiki.is_indirect_multihop(query) else 2
@@ -136,14 +133,9 @@ class FusionMixin:
                 route.extend(result.get("route") or [])
                 hits = scoped(result.get("results") or [], scopes[i])
                 site, _ = site_query(queries[i])
-                if excerpts and site and _is_direct_file_site_target(site, len(hits)):
-                    direct = "https://" + site
-                    try:
-                        canon = normalize(direct)
-                        hits = [*hits, {"url": direct, "canonical_url": canon, "title": site, "snippet": "",
-                                        "source": host_of(canon).removeprefix("www."), "published_at": None, "backend": "direct"}]
-                    except URLRejected:
-                        pass
+                if (excerpts and site and _is_direct_file_site_target(site, len(hits))
+                        and (direct := search_result("https://" + site, site, "", "direct", ["direct"], None))):
+                    hits = [*hits, direct]
                 for r in hits:
                     # Distinct query/engine pairs may vote independently for one URL.
                     engines = r.get("engines") or [r.get("backend") or "web"]

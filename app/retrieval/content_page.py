@@ -64,6 +64,13 @@ def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
         return None
 
 
+def _script_json(raw: str):
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
 def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     """Fast metadata extraction directly from a parsed lxml tree (~0.3ms vs ~28ms for htmldate)."""
     title = author = date = sitename = desc = canonical = None
@@ -94,10 +101,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
             raw = (sc.text or "").strip()
             if not raw or len(raw) > 200_000:
                 continue
-            try:
-                data = json.loads(raw)
-            except (ValueError, RecursionError):
-                continue
+            data = _script_json(raw)
             stack = data if isinstance(data, list) else [data]
             while stack:
                 obj = stack.pop()
