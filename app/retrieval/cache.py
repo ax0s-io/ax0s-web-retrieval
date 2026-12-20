@@ -12,6 +12,7 @@ import threading
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Hashable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -117,9 +118,10 @@ class SingleFlight:
     def __init__(self):
         self.inflight: dict[Hashable, _Flight] = {}
 
-    async def do(self, key: Hashable, fn: Callable[[], Awaitable[Any]]) -> tuple[Any, bool]:
+    async def do(self, key: Hashable, fn: Callable[[], Awaitable[Any]], *, copy_shared: bool = False) -> tuple[Any, bool]:
         flight = self.inflight.get(key)
-        if flight is None:
+        joined = flight is not None
+        if not joined:
             flight = _Flight(asyncio.create_task(fn()))
             self.inflight[key] = flight
 
@@ -133,4 +135,6 @@ class SingleFlight:
             # Sticky even after cancellation: the first caller to wake must copy too.
             flight.shared = True
         value = await asyncio.shield(flight.task)
-        return value, flight.shared
+        if copy_shared and flight.shared:
+            value = deepcopy(value)
+        return value, joined

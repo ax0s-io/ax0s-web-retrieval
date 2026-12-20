@@ -303,6 +303,7 @@ def test_fused_search_leader_cannot_mutate_pending_follower(gateway):
         leader, follower = await asyncio.gather(ask(True), ask(False))
         assert len(calls) == 2
         assert leader == [] and follower == ["Flight log."]
+        assert gateway.counts["singleflight.shared"] == 1
 
     gateway.searxng.search = search
     asyncio.run(run())

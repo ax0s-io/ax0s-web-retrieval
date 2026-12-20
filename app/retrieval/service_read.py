@@ -188,6 +188,7 @@ class ReadMixin:
                     doc, shared = await self.flight.do(
                         flight_key,
                         lambda: self._read_uncached(canon, render, force_article=want_article, pdf_max_pages=pdf_max_pages),
+                        copy_shared=True,
                     )
                 if shared:
                     self.counts["singleflight.shared"] += 1

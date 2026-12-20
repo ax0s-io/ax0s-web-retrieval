@@ -14,7 +14,6 @@ import os
 import sys
 import time
 from collections import Counter, deque
-from copy import deepcopy
 
 import httpx
 
@@ -84,10 +83,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
     _search_cache_key = staticmethod(_search_cache_key)
 
     async def _shared(self, key, run):
-        value, shared = await self.flight.do(key, run)
-        if shared:
+        value, joined = await self.flight.do(key, run, copy_shared=True)
+        if joined:
             self.counts["singleflight.shared"] += 1
-            return deepcopy(value)
         return value
 
     async def _cached_search(self, key, news, fresh, run):
