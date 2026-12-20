@@ -42,7 +42,12 @@ class Cache:
             self.misses += 1
             return None
         self.hits += 1
-        return json.loads(zlib.decompress(row[0]))
+        value = json.loads(zlib.decompress(row[0]))
+        if ns == "doc" and isinstance(value, dict):
+            for name, text in (value.get("variants") or {}).items():
+                if text is True:
+                    value["variants"][name] = value["content"]
+        return value
 
     def present(self, ns: str, keys: list[str]) -> set[str]:
         """Return the subset of keys currently unexpired in `ns` without decompressing or counting misses."""
@@ -63,6 +68,11 @@ class Cache:
     def set(self, ns: str, key: str, value: Any, ttl: float) -> None:
         if ttl <= 0:
             return
+        # Only the serialized copy aliases identical text. None still means not extracted.
+        if ns == "doc" and isinstance(value, dict) and value.get("variants"):
+            variants = {k: True if v is not None and v == value.get("content") else v
+                        for k, v in value["variants"].items()}
+            value = {**value, "variants": variants}
         blob = zlib.compress(json.dumps(value, ensure_ascii=False).encode(), 1)
         now = time.time()
         with self.lock:
@@ -71,22 +81,38 @@ class Cache:
                 (f"{self.version}:{ns}:{key}", blob, now + ttl, now),
             )
 
+    def _reclaim(self, *, full: bool = False) -> None:
+        # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait
+        # for external readers to release WAL snapshots while holding our lock.
+        self.db.execute("pragma incremental_vacuum" if full else "pragma incremental_vacuum(256)").fetchall()
+        self.db.execute("pragma busy_timeout=0")
+        try:
+            self.db.execute("pragma wal_checkpoint(truncate)").fetchone()
+        finally:
+            self.db.execute("pragma busy_timeout=5000")
+
+    def clear(self) -> int:
+        with self.lock:
+            n = self.db.execute("delete from kv").rowcount
+            if n or self.db.execute("pragma freelist_count").fetchone()[0]:
+                self._reclaim(full=True)
+            return n
+
     def purge(self) -> int:
-        """Drop expired rows, then the oldest rows while the file is over its size budget."""
+        """Drop expired rows, then the oldest rows while live data exceeds the budget."""
         with self.lock:
             n = self.db.execute("delete from kv where expires < ?", (time.time(),)).rowcount
-            if n:
-                self.db.execute("pragma incremental_vacuum(200)")
-            size = os.path.getsize(self.path)
-            if size > self.max_bytes:
+            # Count live pages including the WAL, not free space waiting for vacuum.
+            free = self.db.execute("pragma freelist_count").fetchone()[0]
+            pages = self.db.execute("pragma page_count").fetchone()[0]
+            if (pages - free) * self.db.execute("pragma page_size").fetchone()[0] > self.max_bytes:
                 total = self.db.execute("select count(*) from kv").fetchone()[0]
-                drop = max(1, total // 4)
                 n += self.db.execute(
-                    "delete from kv where k in (select k from kv order by created limit ?)", (drop,)
+                    "delete from kv where k in (select k from kv order by created limit ?)", (max(1, total // 4),)
                 ).rowcount
-                self.db.execute("pragma wal_checkpoint(truncate)")
-                self.db.execute("vacuum")
-        return n
+            if n or free:  # Continue bounded reclamation on subsequent hourly sweeps.
+                self._reclaim()
+            return n
 
     def stats(self) -> dict:
         with self.lock:

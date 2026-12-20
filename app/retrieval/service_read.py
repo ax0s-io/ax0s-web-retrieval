@@ -44,6 +44,26 @@ def _focused_view(text: str, digest: str | None, view: dict) -> tuple[str, bool,
     return result
 
 
+def _compact_urls(row: dict) -> None:
+    if row.get("canonical_url") in (row.get("url"), row.get("final_url")):
+        row.pop("canonical_url", None)
+    if row.get("final_url") == row.get("url"):
+        row.pop("final_url", None)
+
+
+def _needs_variant(doc: dict, want: str) -> bool:
+    variants = doc.get("variants")
+    return want != "auto" and variants is not None and variants.get(want) is None
+
+
+def _materialize(doc: dict, want: str, html: str, url: str) -> None:
+    if want == "article":
+        text = content._trafilatura_text(content.XML_DECLARATION.sub("", html, count=1), url)
+    else:
+        text = content.page_markdown(html, url)
+    doc["variants"][want] = text
+
+
 class ReadMixin:
     # ---- fetching -------------------------------------------------------------------------------
 
@@ -127,7 +147,7 @@ class ReadMixin:
 
     async def read(self, urls: list[str], *, objective: str | None = None, max_chars: int | None = None,
                    offset: int = 0, section: str | None = None, format: str = "auto", render: str = "auto",
-                   fresh: bool = False, client: str = "?") -> dict:
+                   fresh: bool = False, compact: bool = False, client: str = "?") -> dict:
         start = time.monotonic()
         if render not in RENDER:
             raise BadRequest(f"render must be one of {RENDER}")
@@ -144,6 +164,11 @@ class ReadMixin:
         view = {"objective": objective, "max_chars": budget, "offset": max(0, int(offset or 0)),
                 "section": section, "format": format}
         docs = await asyncio.gather(*(self._read_one(u, view, render, fresh) for u in urls))
+        if compact:
+            for doc in docs:
+                _compact_urls(doc)
+                if doc.get("focused") and doc["outcome"] == "ok" and not view["offset"]:
+                    doc.pop("headings", None)
         took = self.record("web_read", client, start, {
             "urls": len(urls),
             "backends": [d.get("backend") for d in docs],
@@ -159,11 +184,17 @@ class ReadMixin:
             return None
         return doc
 
+    def _cached_variant(self, doc: dict, canon: str, want: str) -> None:
+        # Raw HTML can expire first. Never refetch just for an alternate view.
+        rendered = int(doc["backend"].startswith("crawl4ai+"))
+        if raw := self.cache.get("raw", f"{canon}|{rendered}"):
+            _materialize(doc, want, raw["html"], raw["final_url"])
+
     async def _read_one(self, url: str, view: dict, render: str, fresh: bool, *,
                         http_timeout: float | None = None, http_retries: int | None = None,
                         http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         start = time.monotonic()
-        want_article = view["format"] == "article"
+        want = view["format"]
         try:
             canon = self._canon(url)
             doc = None if fresh else self._cached_doc(canon, pdf_max_pages)
@@ -174,12 +205,12 @@ class ReadMixin:
             if doc:
                 doc["cached"] = True
             else:
-                flight_key = f"read:{canon}:{render}:{int(want_article)}:{pdf_max_pages or PDF_MAX_PAGES}"
+                flight_key = ("read", canon, render, want == "article", pdf_max_pages or PDF_MAX_PAGES)
                 if http_timeout is not None:
                     # Fast excerpt fetches use a bounded socket timeout and zero retries so a
                     # cancelled straggler can never hold a Fetcher slot for 20-40s in the background.
                     doc = await self._read_uncached(
-                        canon, render, force_article=want_article,
+                        canon, render, want=want,
                         http_timeout=http_timeout, http_retries=http_retries,
                         http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
                     )
@@ -187,56 +218,42 @@ class ReadMixin:
                 else:
                     doc, shared = await self.flight.do(
                         flight_key,
-                        lambda: self._read_uncached(canon, render, force_article=want_article, pdf_max_pages=pdf_max_pages),
+                        lambda: self._read_uncached(canon, render, want=want, pdf_max_pages=pdf_max_pages),
                         copy_shared=True,
                     )
                 if shared:
                     self.counts["singleflight.shared"] += 1
                 doc = dict(doc)
                 doc["cached"] = shared
-            # Lazy variant materialization on demand when a page skipped article or page-markdown.
-            variants = doc.get("variants")
-            if want_article and variants is not None and variants.get("article") is None:
-                rendered_flag = int(doc["backend"].startswith("crawl4ai+"))
-                raw = self.cache.get("raw", f"{canon}|{rendered_flag}")
-                if raw:
-                    art = await asyncio.to_thread(content._trafilatura_text,
-                                                  content.XML_DECLARATION.sub("", raw["html"], count=1),
-                                                  raw["final_url"])
-                    doc["variants"] = {**variants, "article": art}
-                else:
-                    doc = await self._read_uncached(canon, render, force_article=True)
-                    doc["cached"] = False
-            elif view["format"] == "page" and variants is not None and variants.get("page") is None:
-                rendered_flag = int(doc["backend"].startswith("crawl4ai+"))
-                raw = self.cache.get("raw", f"{canon}|{rendered_flag}")
-                if raw:
-                    pg = await asyncio.to_thread(content.page_markdown, raw["html"], raw["final_url"])
-                    doc["variants"] = {**variants, "page": pg}
-                else:
-                    doc = await self._read_uncached(canon, render, force_article=False)
-                    doc["cached"] = False
+            # Auto and page requests share one flight. A page follower can use
+            # the leader's transient HTML even when raw caching is forbidden.
+            source = doc.pop("_page_source", None)
+            if _needs_variant(doc, want):
+                if source is not None:
+                    await asyncio.to_thread(_materialize, doc, want, source, doc["final_url"])
+                elif doc["cached"] and doc["backend"] != "arxiv-html":
+                    await asyncio.to_thread(self._cached_variant, doc, canon, want)
+            doc["url"] = url
+            cache_focus = not doc.pop("_no_store", False) and not fresh
+            if view["objective"]:
+                # Ranking large tables can otherwise block unrelated reads on this loop.
+                variant = (doc.get("variants") or {}).get(view["format"])
+                if len(variant or doc.get("content") or "") >= 64_000:
+                    return await asyncio.to_thread(self._shape, doc, view, start, cache_focus=cache_focus)
+            return self._shape(doc, view, start, cache_focus=cache_focus)
         except Failure as f:
             return {"url": url, "outcome": "failed", "error": f.as_dict(), "route": f.route, "duration_ms": ms(start)}
         except Exception as e:  # a bug or a parser crash fails this URL, not the whole batch
             log.exception("read %s", url)
             return {"url": url, "outcome": "failed", "duration_ms": ms(start),
                     "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
-        doc["url"] = url
-        cache_focus = not doc.pop("_no_store", False) and not fresh
-        if view["objective"]:
-            # Ranking large tables can otherwise block unrelated reads on this loop.
-            variant = (doc.get("variants") or {}).get(view["format"])
-            if len(variant or doc.get("content") or "") >= 200_000:
-                return await asyncio.to_thread(self._shape, doc, view, start, cache_focus=cache_focus)
-        return self._shape(doc, view, start, cache_focus=cache_focus)
 
     def _shape(self, doc: dict, view: dict, start: float, *, cache_focus: bool = True) -> dict:
         """Cut the cached document down to what was asked for: a format, a section, an objective's
         passages, or a window starting at `offset`."""
         variants = doc.pop("variants", None)
-        text = doc.pop("content", "")
-        if view["format"] != "auto" and variants:
+        text = doc.pop("content", None) or ""
+        if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
             text = variants[view["format"]]
             prefix = "crawl4ai+" if doc["backend"].startswith("crawl4ai+") else ""
             doc["backend"] = prefix + {"article": "trafilatura", "page": "page-markdown"}[view["format"]]
@@ -278,20 +295,20 @@ class ReadMixin:
         doc["duration_ms"] = ms(start)
         return doc
 
-    async def _read_uncached(self, canon: str, render: str, *, force_article: bool = False,
+    async def _read_uncached(self, canon: str, render: str, *, want: str = "auto",
                              http_timeout: float | None = None, http_retries: int | None = None,
                              http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         route: list[dict] = []
         try:
             doc = await self._read_route(
-                canon, render, route, force_article=force_article,
+                canon, render, route, want=want,
                 http_timeout=http_timeout, http_retries=http_retries,
                 http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
             )
         except Failure as f:
             f.route = route
-            if not force_article and f.kind == "not_found":  # worth remembering briefly; transient failures are not
-                self.cache.set("doc", canon, {"error": f.as_dict(), "route": route}, self.s.error_ttl)
+            if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
+                await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route}, self.s.error_ttl)
             raise
         page_limit = pdf_max_pages or PDF_MAX_PAGES
         if (doc.get("pages") or 0) > page_limit:
@@ -302,53 +319,57 @@ class ReadMixin:
         if "no-store" in policy:
             doc["_no_store"] = True
             route.append({"step": "cache", "stored": False, "why": "the site sent Cache-Control: no-store"})
-        elif not force_article:  # A requested variant is not the automatic document.
+        elif want != "article":  # A forced article is not the automatic document.
             # `private` pages are cached briefly: we never send credentials, so every caller gets the
             # same anonymous representation, but it may still be per-visitor.
             short = doc.get("incomplete") or "private" in policy
-            self.cache.set("doc", canon, doc, self.s.error_ttl if short else self.s.page_ttl)
+            stored = doc.copy()
+            stored.pop("_page_source", None)
+            await asyncio.to_thread(self.cache.set, "doc", canon, stored, self.s.error_ttl if short else self.s.page_ttl)
         return doc
 
-    async def _read_route(self, canon: str, render: str, route: list, *, force_article: bool = False,
-                          http_timeout: float | None = None, http_retries: int | None = None,
-                          http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
-        if render == "always" and not self.renderer:
-            raise Failure("render_unavailable", f"browser rendering is not enabled on this server; {BROWSER_HINT}")
-
-        # 1. Sources with a native representation.
-        if render != "always" and (se := sources.stackexchange_target(canon)):
-            t = time.monotonic()
-            try:
-                doc = await sources.stackexchange(self.fetcher, *se)
-                route.append({"step": "stackexchange_api", "ms": ms(t), "chars": len(doc["content"]),
-                              "quota_remaining": doc.pop("quota_remaining", None)})
+    async def _native(self, canon: str, route: list, want: str, http_timeout: float | None) -> dict | None:
+        for name, target, fetch in (
+            ("stackexchange", sources.stackexchange_target, sources.stackexchange),
+            ("github", sources.github_issue_target, sources.github_issue),
+        ):
+            if args := target(canon):
+                t = time.monotonic()
+                try:
+                    doc = await fetch(self.fetcher, *args)
+                except FetchError as e:
+                    route.append({"step": f"{name}_api", "ms": ms(t), "error": e.kind, "detail": str(e)[:160]})
+                    continue
+                step = {"step": f"{name}_api", "ms": ms(t), "chars": len(doc["content"])}
+                if name == "stackexchange":
+                    step["quota_remaining"] = doc.pop("quota_remaining", None)
+                route.append(step)
                 return {**doc, "final_url": doc.get("final_url") or canon, "http_status": 200,
-                        "content_type": "application/json", "backend": "stackexchange-api"}
-            except FetchError as e:
-                route.append({"step": "stackexchange_api", "ms": ms(t), "error": e.kind, "detail": str(e)[:160]})
-        if render != "always" and (gh := sources.github_issue_target(canon)):
-            t = time.monotonic()
-            try:
-                doc = await sources.github_issue(self.fetcher, *gh)
-                route.append({"step": "github_api", "ms": ms(t), "chars": len(doc["content"])})
-                return {**doc, "final_url": doc.get("final_url") or canon, "http_status": 200,
-                        "content_type": "application/json", "backend": "github-api"}
-            except FetchError as e:
-                route.append({"step": "github_api", "ms": ms(t), "error": e.kind, "detail": str(e)[:160]})
-        if render != "always" and (ax_html := sources.arxiv_html_url(canon)):
+                        "content_type": "application/json", "backend": f"{name}-api"}
+        if ax_html := sources.arxiv_html_url(canon):
             t = time.monotonic()
             try:
                 if await self.fetcher.robots_allows(ax_html):
                     ax_resp = await self.fetcher.get(ax_html, timeout=min(http_timeout or 12.0, 12.0), retries=0)
                     if ax_resp.status == 200 and content.kind_of(ax_resp.content_type, ax_resp.body, ax_resp.final_url) == "html" and b"HTML is not available" not in ax_resp.body[:4096]:
-                        html_txt = content.decode_html(ax_resp.body, ax_resp.headers.get("content-type", ""))
-                        doc, step = await asyncio.to_thread(self._html, html_txt, ax_resp.final_url, force_article=force_article)
+                        html_txt = await asyncio.to_thread(content.decode_html, ax_resp.body, ax_resp.headers.get("content-type", ""))
+                        doc, step = await asyncio.to_thread(self._html, html_txt, ax_resp.final_url, want=want)
                         if content.text_len(doc.get("content") or "") >= self.s.thin_chars:
                             route.append({**step, "step": "arxiv_html", "to": ax_html, "ms": ms(t)})
                             return self._doc(doc, ax_resp, "arxiv-html")
                     route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "status": ax_resp.status, "fallback": True})
             except FetchError as e:
                 route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "error": e.kind, "fallback": True})
+        return None
+
+    async def _read_route(self, canon: str, render: str, route: list, *, want: str = "auto",
+                          http_timeout: float | None = None, http_retries: int | None = None,
+                          http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
+        if render == "always" and not self.renderer:
+            raise Failure("render_unavailable", f"browser rendering is not enabled on this server; {BROWSER_HINT}")
+
+        if render != "always" and (native := await self._native(canon, route, want, http_timeout)):
+            return native
         target = canon
         raw_rewritten = False
         if rw := sources.rewrite_url(canon):
@@ -430,13 +451,13 @@ class ReadMixin:
                 else:
                     def parse_html():
                         ch = content.looks_blocked(resp.body, self.s.thin_chars)
-                        d, st = self._html(html, resp.final_url, force_article=force_article)
+                        d, st = self._html(html, resp.final_url, want=want)
                         n_chars = content.text_len(d.get("content") or "")
                         js_shell = False if ch else content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
+                        self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 
                     challenge, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
-                    self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=challenge)
                     route.append({**step, "ms": ms(parse_start), "challenge": challenge})
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
                     if not challenge and not js_shell:
@@ -458,12 +479,13 @@ class ReadMixin:
                 return http_doc
             raise Failure("blocked" if e.kind == "blocked" else "render_failed", f"{e}; {BROWSER_HINT}") from None
         parse_start = time.monotonic()
-        doc, step = await asyncio.to_thread(self._html, r["html"], r["final_url"]) if r["html"] else ({"content": "", "backend": "crawl4ai"}, {})
+        doc, step = await asyncio.to_thread(self._html, r["html"], r["final_url"], want=want) if r["html"] else ({"content": "", "backend": "crawl4ai"}, {})
         route.append({**step, "ms": ms(parse_start), "on": "rendered"})
         backend = "crawl4ai+" + doc.pop("backend")
         if content.text_len(doc.get("content") or "") < self.s.thin_chars and len(r["markdown"]) > len(doc.get("content") or ""):
             doc["content"] = r["markdown"]
             doc.pop("variants", None)
+            doc.pop("_page_source", None)
             backend = "crawl4ai"
             route.append({"step": "choose", "picked": "crawl4ai markdown", "why": "the HTML extraction was thin"})
         if http_doc and not challenge and len(http_doc["content"]) > len(doc.get("content") or ""):
@@ -474,20 +496,25 @@ class ReadMixin:
             doc["incomplete"] = True
             doc["warning"] = f"the rendered page still needs JavaScript: {chars} chars of text came back; {BROWSER_HINT}"
         else:
-            self._store_raw(canon, True, r["final_url"], r["html"].encode())
+            await asyncio.to_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
         meta = r.get("metadata") or {}
         doc["title"] = doc.get("title") or meta.get("title")
         return {**doc, "final_url": r["final_url"], "http_status": r["status"], "content_type": "text/html", "backend": backend}
 
-    def _html(self, body: bytes | str, url: str, *, force_article: bool = False) -> tuple[dict, dict]:
+    def _html(self, body: bytes | str, url: str, *, want: str = "auto") -> tuple[dict, dict]:
         """Single-tree HTML extraction: whole-page Markdown first, Trafilatura only when needed."""
-        return content.extract_html(
+        doc, step = content.extract_html(
             body, url,
             article_keep_ratio=self.s.article_keep_ratio,
             hub_link_share=self.s.hub_link_share,
-            force_article=force_article,
+            force_article=want == "article",
             thin_chars=self.s.thin_chars,
         )
+        if want == "auto" and _needs_variant(doc, "page"):
+            doc["_page_source"] = body
+        elif _needs_variant(doc, want):
+            _materialize(doc, want, content.decode_html(body), url)
+        return doc, step
 
     @staticmethod
     def _doc(doc: dict, resp: Response, backend: str) -> dict:
@@ -582,7 +609,7 @@ class ReadMixin:
                 r = await self._render(canon, route, reason)
             except RenderError as e:
                 raise Failure("blocked" if e.kind == "blocked" else "render_failed", str(e)) from None
-            self._store_raw(canon, True, r["final_url"], r["html"].encode())
+            await asyncio.to_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
             return r["html"], r["final_url"], False
         try:
             resp = await self._http(canon, route)
@@ -601,7 +628,7 @@ class ReadMixin:
         if kind != "html":
             raise Failure("unsupported_content", f"web_extract needs HTML; got {resp.content_type or kind}")
         html = content.decode_html(resp.body, resp.headers.get("content-type", ""))
-        self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""))
+        await asyncio.to_thread(self._store_raw, canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=False)
         return html, resp.final_url, False
 
     async def _run_extract(self, html, final_url, fields, tables, adaptive):

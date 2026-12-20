@@ -26,9 +26,8 @@ from .net import FetchError, Fetcher, Response, retry_after_seconds
 from .render import Crawl4AI, RenderError
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
-    merge_rrf, scoped, site_query as _site_query,
+    merge_rrf, result, scoped, site_query as _site_query,
 )
-from .urls import URLRejected, host_of, normalize
 
 # Re-export the original helpers and error types alongside the service facade.
 from .service_common import (
@@ -42,7 +41,7 @@ from .service_common import (
 )
 from .service_fusion import FusionMixin
 from .service_stream import StreamingMixin
-from .service_read import ReadMixin
+from .service_read import ReadMixin, _compact_urls
 from .service_excerpts import ExcerptMixin
 
 
@@ -218,7 +217,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                      objective: str | None = None,
                      excerpts: bool = False, excerpt_chars: int = 2200,
                      exclude_domains: list[str] | None = None,
-                     fuse: bool = False,
+                     fuse: bool = False, compact: bool = False,
                      fresh: bool = False, client: str = "?") -> dict:
         start = time.monotonic()
         if mode not in MODES:
@@ -242,6 +241,14 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                 self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
                 for q in queries
             ))
+        if compact:
+            for query in out:
+                for row in query["results"]:
+                    _compact_urls(row)
+                    if row.get("excerpts"):
+                        snippet = " ".join((row.get("snippet") or "").split())
+                        if snippet in " ".join(" ".join(row["excerpts"]).split()):
+                            row.pop("snippet", None)
         took = self.record("web_search", client, start, {
             "queries": len(queries), "mode": mode, "excerpts": bool(excerpts), "fuse": bool(fuse),
             "backends": [s["backend"] for q in out for s in q["route"] if "backend" in s],
@@ -307,23 +314,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         res["route"] = list(res.get("route") or [])
         raw_results = scoped(res["results"], scope)
         if excerpts and site and _is_direct_file_site_target(site, len(raw_results)):
-            direct_url = "https://" + site
-            if not (excluded and _domain_excluded(direct_url, excluded)):
-                try:
-                    dc = normalize(direct_url)
-                    if not any((r.get("canonical_url") or "") == dc for r in raw_results):
-                        raw_results = [{
-                            "url": direct_url,
-                            "canonical_url": dc,
-                            "title": site,
-                            "snippet": "",
-                            "source": host_of(dc).removeprefix("www."),
-                            "published_at": None,
-                            "backend": "direct",
-                            "engines": ["direct"],
-                        }, *raw_results]
-                except URLRejected:
-                    pass
+            direct = result("https://" + site, site, "", "direct", ["direct"], None)
+            if direct and not any(r.get("canonical_url") == direct["canonical_url"] for r in raw_results):
+                raw_results = [direct, *raw_results]
         if excluded:
             raw_results = [r for r in raw_results if not _domain_excluded(r.get("url") or "", excluded)]
         if objective and len(raw_results) > 1 and not any(r.get("backend") == "keenable" for r in raw_results):

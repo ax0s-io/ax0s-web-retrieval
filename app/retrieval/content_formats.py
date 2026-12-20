@@ -144,7 +144,7 @@ MD_FEEDBACK = re.compile(r"^(?:was this helpful\??|yes\s*no|comments are closed|
 def _is_prose_block(block: str) -> bool:
     """True when a Markdown block has substantial non-link prose (>= 100 chars outside links)."""
     s = block.strip()
-    if not s or s.startswith("#") or s.startswith("```"):
+    if len(s) < 100 or s.startswith(("#", "```")):
         return False
     plain_txt = re.sub(r"\s+", " ", MD_NAV_LINK.sub("", s)).strip()
     return len(plain_txt) >= 100
@@ -189,8 +189,8 @@ def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
     """Drop leading navigation mega-menus / logo / login chrome sitting before the first H1 (`# `),
     only when the preamble clearly looks like site navigation (multiple nav-link blocks and no
     long standalone prose paragraph)."""
-    h1_idx = next((i for i, b in enumerate(blocks) if b.startswith("# ") and not b.startswith("##")), -1)
-    if h1_idx <= 0 or h1_idx > 60:
+    h1_idx = next((i for i, b in enumerate(blocks[:61]) if b.startswith("# ")), -1)
+    if h1_idx <= 0:
         return blocks
     preamble = blocks[:h1_idx]
     link_blocks = sum(1 for b in preamble if _is_link_only_block(b))
@@ -208,10 +208,7 @@ def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
 def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     """Drop multi-column footer link menus (short headings + consecutive link-only blocks +
     address/copyright lines) sitting wholly after the last real prose paragraph."""
-    last_prose = -1
-    for i, b in enumerate(blocks):
-        if _is_prose_block(b):
-            last_prose = i
+    last_prose = next((i for i in reversed(range(len(blocks))) if _is_prose_block(blocks[i])), -1)
     if last_prose < 0 or last_prose >= len(blocks) - 4:
         return blocks
     tail = blocks[last_prose + 1:]
@@ -220,9 +217,10 @@ def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     link_blocks = 0
     for b in tail:
         s = b.strip()
-        if _is_link_only_block(s) or _is_md_chrome_block(s, edge="tail"):
-            if _is_link_only_block(s):
-                link_blocks += 1
+        if _is_link_only_block(s):
+            link_blocks += 1
+            continue
+        if _is_md_chrome_block(s, edge="tail"):
             continue
         if s.startswith("```") or s.startswith("|") or len(s) > 100:
             return blocks
@@ -235,8 +233,9 @@ def _clean_native_markdown(text: str) -> str:
     """Trim YAML frontmatter, trailing schema.org JSON-LD dumps, and leading/trailing nav,
     cookie-banner, or multi-column footer link blocks from native `text/markdown` responses."""
     body = FRONTMATTER.sub("", text, count=1).strip()
-    body = SCHEMA_JSON_BLOCK.sub("\n\n", body).strip()
-    blocks = [b.strip() for b in re.split(r"\n{2,}", body) if b.strip()]
+    if "```" in body and re.search(r"```json", body, re.IGNORECASE):
+        body = SCHEMA_JSON_BLOCK.sub("\n\n", body).strip()
+    blocks = [block for b in body.split("\n\n") if (block := b.strip())]
     if len(blocks) < 3:
         return body
     blocks = _trim_md_head_before_h1(blocks)
