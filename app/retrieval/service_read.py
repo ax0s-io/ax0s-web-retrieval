@@ -193,9 +193,8 @@ class ReadMixin:
         raw = None if doc["backend"] == "arxiv-html" else self.cache.get("raw", f"{canon}|{rendered}")
         if raw:
             _materialize(doc, want, raw["html"], raw["final_url"])
-        elif want == "page":
-            return None  # Refetch through the normal page route and cache both views.
-        return doc
+            return doc
+        return None  # Refetch when raw HTML is absent so explicit article/page views materialize cleanly.
 
     async def _read_one(self, url: str, view: dict, render: str, fresh: bool, *,
                         http_timeout: float | None = None, http_retries: int | None = None,

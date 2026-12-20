@@ -90,11 +90,28 @@ def test_warm_page_after_auto_without_raw_html(svc, monkeypatch, url):
 
 @pytest.mark.parametrize("fmt", ["page", "article"])
 def test_warm_native_and_missing_views_do_not_refetch(svc, fmt):
-    svc.cache.set("doc", ARXIV, {"content": "Full paper", "backend": "arxiv-html", "variants": {"article": None}}, 60)
+    svc.cache.set("doc", ARXIV, {"content": "Full paper", "backend": "arxiv-html", "variants": {}}, 60)
     svc.cache.set("doc", URL, {"content": None, "backend": "native-markdown", "variants": {}}, 60)
     docs = asyncio.run(svc.read([ARXIV, URL], format=fmt))["results"]
     assert [(d["content"], d["backend"]) for d in docs] == [("Full paper", "arxiv-html"), ("", "native-markdown")]
     svc.fetcher.get.assert_not_called()
+
+
+def test_warm_article_after_auto_without_raw_html_refetches_without_polluting_cache(svc, monkeypatch):
+    blocks = "".join(f"<pre><code>val_{i} = {i} * 2</code></pre>" for i in range(45))
+    code_html = f"<html><head><title>Code Guide</title></head><body><article><h1>Code Guide</h1><p>{'Prose sentence about code. ' * 25}</p>{blocks}</article></body></html>".encode()
+    monkeypatch.setattr(service_read, "RAW_CACHE_MAX", len(code_html) - 1)
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 200, "text/html", code_html))
+    auto = asyncio.run(post("read", urls=[URL]))["results"][0]
+    assert auto["backend"] == "page-markdown"
+    assert svc.cache.get("doc", URL)["variants"]["article"] is None
+    assert svc.cache.get("raw", URL + "|0") is None
+    art = asyncio.run(post("read", urls=[URL], format="article"))["results"][0]
+    assert art["backend"] == "trafilatura" and art["cached"] is False
+    assert art["content"] != auto["content"]
+    assert svc.fetcher.get.await_count == 2
+    assert svc.cache.get("doc", URL)["backend"] == "page-markdown"
+    assert svc.cache.get("doc", URL)["content"] == auto["content"]
 
 
 @pytest.mark.parametrize("policy", ["no-store", "public"])

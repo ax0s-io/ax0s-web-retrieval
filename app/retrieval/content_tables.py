@@ -122,7 +122,7 @@ def _structure(text: str) -> str:
     ):
         lines = text.splitlines()
         for i, line in enumerate(lines):
-            if not re.fullmatch(r"[ :|-]+", line):
+            if not i or not re.fullmatch(r"[ :|-]+", line):
                 continue
             if _table_header_end(lines[i - 1 : i + 2]) != 2:
                 continue

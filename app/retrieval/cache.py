@@ -85,11 +85,11 @@ class Cache:
         # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait
         # for external readers to release WAL snapshots while holding our lock.
         self.db.execute("pragma incremental_vacuum" if full else "pragma incremental_vacuum(2048)").fetchall()
-        self.db.execute("pragma busy_timeout=0")
+        self.db.execute("pragma busy_timeout=0").fetchone()
         try:
             self.db.execute("pragma wal_checkpoint(truncate)").fetchone()
         finally:
-            self.db.execute("pragma busy_timeout=5000")
+            self.db.execute("pragma busy_timeout=5000").fetchone()
 
     def clear(self) -> int:
         with self.lock:
