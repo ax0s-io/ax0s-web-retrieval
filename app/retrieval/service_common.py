@@ -22,7 +22,6 @@ EXCERPT_MAX_PAGES = 6
 EXCERPT_MAX_BYTES = 2_500_000
 EXCERPT_PDF_MAX_PAGES = 40
 PDF_MAX_PAGES = 300
-WIKI_EARLY_COVERAGE = 0.72
 QUOTED_PHRASE_RE = re.compile(r'"([^"]{3,80})"')
 QUESTION_START = re.compile(
     r"^(?:(?:in|on|at|by|from|for)\s+)?(?:who|whom|whose|what|when|where|which|why|how|name|specify)\b", re.I
@@ -166,6 +165,8 @@ def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64)
 
 
 def _domain_excluded(url: str, excluded: tuple[str, ...]) -> bool:
+    if not excluded:
+        return False
     for candidate in _unwrap_proxy_urls(url):
         try:
             host = host_of(candidate).removeprefix("www.").rstrip(".")

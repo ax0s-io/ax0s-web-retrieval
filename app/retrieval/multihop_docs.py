@@ -66,10 +66,11 @@ def _norm(s: str) -> str:
 
 def _documents(query: str, rows: list[dict], ready: list[dict] | None = None,
                excluded: _Exclude | None = None, mirror: _Mirror | None = None, *,
-               full_wiki: bool = False) -> Iterator[_Doc]:
+               full_wiki: bool = False, limit: int = 15) -> Iterator[_Doc]:
     echo = _norm(query)
     guards = sorted(set(echo.split()), key=len, reverse=True)[:4]
-    for i, row in enumerate(rows[:15] + (ready or [])):
+    primary = rows[:limit]
+    for i, row in enumerate(primary + (ready or [])):
         url = row.get("url") or row.get("canonical_url") or ""
         canon = row.get("canonical_url") or url
         title = row.get("wiki_title") or row.get("title") or ""
@@ -84,7 +85,7 @@ def _documents(query: str, rows: list[dict], ready: list[dict] | None = None,
             continue
         if mirror and mirror(url, title, query):
             continue
-        rank = i if i < min(15, len(rows)) else -1
+        rank = i if i < len(primary) else -1
         article = (row.get("full_text") or "")[:64000] if full_wiki and (rank == -1 or row.get("wiki_title")) else ""
         fields = (row.get("snippet"), row.get("description") if full_wiki else None, *(row.get("excerpts") or []))
         body = "\n".join(dict.fromkeys(x for x in fields if x and x.strip()))
@@ -224,6 +225,28 @@ def _role_need(q: str, names: list[str], docs: list[_Doc]) -> _Need | None:
     return None
 
 
+def _publication(q: str, doc: _Doc, quote: str) -> _Need | None:
+    phrase = quote.lower().rstrip(".")
+    for line in doc.clauses():
+        if phrase in line.lower():
+            for name in _names(line):
+                if _PRESS.search(name) and name.lower() not in q.lower():
+                    return _Need(name, "founded first publication", "publication", doc.rank)
+    return None
+
+
+def _institution(q: str, d: _Doc, anchors: list[str]) -> _Need | None:
+    """The school and its connection to the subject must share a clause."""
+    for line in d.clauses():
+        if (_INST.search(line) and not _NEGATIVE.search(line) and any(a in line.lower() for a in anchors)
+                and re.search(r"\b(?:gave|award\w*|honor\w*|doctorate|degree|attend\w*|graduat\w*|studied|"
+                              r"teach\w*|taught)\b", line, re.I)):
+            for x in _names(line):
+                if _INST.search(x) and len(x.split()) >= 2 and x.lower() not in q.lower():
+                    return _Need(x, "founded established year", "institution", d.rank)
+    return None
+
+
 def _bind(q: str, docs: list[_Doc], *, allow_time: bool = True) -> list[_Need]:
     """Each branch needs a subject with the field, clause, row or exact page title."""
     if m := _THRESHOLD.search(q):
@@ -269,23 +292,14 @@ def _bind(q: str, docs: list[_Doc], *, allow_time: bool = True) -> list[_Need]:
                         and _SPAN.fullmatch(title) and 2 <= len(title.split()) <= 4):
                     attr = re.search(r"(?:total |many (?:total )?)(.{2,45}?nominations?)\b", q, re.I)
                     return [_Need(title, attr[1] if attr else "nominations", "award", d.rank)]
-        if quote and len(quote[1]) >= 16 and quote[1].lower().rstrip(".") in d.low:
-            for line in d.clauses():
-                if quote[1].lower().rstrip(".") in line.lower():
-                    for x in _names(line):
-                        if _PRESS.search(x) and x.lower() not in q.lower():
-                            return [_Need(x, "founded first publication", "publication", d.rank)]
+        if (quote and len(quote[1]) >= 16 and quote[1].lower().rstrip(".") in d.low
+                and (need := _publication(q, d, quote[1]))):
+            return [need]
         anchors = [a for a in names if a in d.low or a in d.title.lower()]
         if not anchors:
             continue
-        if institution and _INST.search(d.body):
-            for line in d.clauses():
-                if (_INST.search(line) and not _NEGATIVE.search(line) and any(a in line.lower() for a in anchors)
-                        and re.search(r"\b(?:gave|award\w*|honor\w*|doctorate|degree|attend\w*|graduat\w*|studied|"
-                                      r"teach\w*|taught)\b", line, re.I)):
-                    for x in _names(line):
-                        if _INST.search(x) and len(x.split()) >= 2 and x.lower() not in q.lower():
-                            return [_Need(x, "founded established year", "institution", d.rank)]
+        if institution and _INST.search(d.body) and (need := _institution(q, d, anchors)):
+            return [need]
         if kin and f"({kin[1].lower()})" in d.low and re.search(r"\b(?:served|tenure)\b", q, re.I):
             # A kinship field belongs to its subject's profile, not arbitrary nearby dates.
             if _SPAN.fullmatch(title) and title.split()[-1].lower() in d.low and (not dates or any(y in d.body for y in dates)):

@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from collections import Counter, deque
+from copy import deepcopy
 
 import httpx
 
@@ -34,7 +35,7 @@ from .urls import URLRejected, host_of, normalize
 from .service_common import (
     log, SKIP_EXCERPT_HOSTS, SKIP_EXCERPT_EXT, EXCERPT_FETCH_TIMEOUT, EXCERPT_EARLY_TIMEOUT,
     EXCERPT_QUORUM_OK, EXCERPT_MAX_PAGES, EXCERPT_MAX_BYTES, EXCERPT_PDF_MAX_PAGES, PDF_MAX_PAGES,
-    WIKI_EARLY_COVERAGE, QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
+    QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
     _is_structured_doc, _phrase_text, _quoted_phrases, _phrase_hits, _can_append_wiki, _can_excerpt,
     _normalize_exclude_domains, _EMBEDDED_HTTP_RE, _WAYBACK_PATH_RE, _PROXY_URL_PARAMS,
     _unwrap_proxy_urls, _domain_excluded, NOTICE, MODES, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
@@ -55,12 +56,10 @@ def _search_cache_key(
     key = (settings.keenable_api_key or "").strip()
     active = settings.keenable_enabled and backend == "auto" and mode != "news" and bool(key or settings.egress_proxy)
     tenant = hmac.digest(key.encode(), b"retrieval/search-cache/v16", "sha256")[:16].hex() if active and key else None
-    # SearXNG/DDGS cache the whole pool. Explicit Wikipedia fast-path hits
-    # instead cache an already sliced list, and keyed rescue uses the window.
-    wiki_window = (not fused and excerpts and mode != "news" and backend != "ddgs"
-                   and settings.wikipedia_fast_path and wiki.strip_wiki_site(query)[1])
+    # Streaming responses are final, not reusable unsliced pools.
+    wiki_window = not fused and excerpts and mode != "news" and backend != "ddgs" and settings.wikipedia_fast_path
     return json.dumps([
-        "v16", max_results if tenant or wiki_window else None, fused, active, tenant, bool(settings.egress_proxy),
+        "v16", max_results if active or wiki_window else None, fused, active, tenant, bool(settings.egress_proxy),
         settings.keenable_mode.strip().lower(), initial_mode(query, settings) if active else None,
         settings.keenable_hedge_enabled, settings.keenable_rescue_enabled, settings.wikipedia_fast_path,
         " ".join(query.lower().split()), _site_query(query)[0], mode, time_range, region, backend,
@@ -84,8 +83,30 @@ def code_version() -> str:
 class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
     _search_cache_key = staticmethod(_search_cache_key)
 
-    def _uses_default_search(self) -> bool:
-        return type(self)._search_uncached is Service._search_uncached and "_search_uncached" not in self.__dict__
+    async def _shared(self, key, run):
+        value, shared = await self.flight.do(key, run)
+        if shared:
+            self.counts["singleflight.shared"] += 1
+            return deepcopy(value)
+        return value
+
+    async def _cached_search(self, key, news, fresh, run):
+        if not fresh and (hit := self.cache.get("search", key)):
+            return {**hit, "cached": True}
+        result = await run()
+        if result["outcome"] in ("ok", "empty", "degraded"):
+            ttl = self.s.news_ttl if news else self.s.search_ttl
+            self.cache.set("search", key, result, self.s.degraded_ttl if result["outcome"] == "degraded" else ttl)
+        return {**result, "cached": False}
+
+    def _web_search(self, query, news, limit, time_range, region, backend, **options):
+        # DDGS uses country-language, SearXNG uses language-COUNTRY.
+        country, _, language = (region or "").partition("-")
+        country = "GB" if country == "uk" else country.upper()
+        lang = "all" if region == "wt-wt" else (f"{language}-{country}" if language else None)
+        if "_search_uncached" in self.__dict__ or type(self)._search_uncached is not Service._search_uncached:
+            options = {}  # Legacy positional-only overrides.
+        return self._search_uncached(query, news, limit, time_range, region, lang, backend, **options)
 
     def __init__(self, s: Settings):
         self.s = s
@@ -216,9 +237,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         obj = (objective or "").strip() or None
         excluded = _normalize_exclude_domains(exclude_domains)
         if fuse and len(queries) > 1:
-            out = [await self._search_fused(
-                queries, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj,
-            )]
+            options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
+            out = [await self._shared(("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options))]
         else:
             out = await asyncio.gather(*(
                 self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
@@ -263,47 +283,30 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             and not has_other_site
             and not CODE_QUERY.search(query)
             and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)
-            and (fresh or not self.cache.get("search", key))
         )
+
         if can_wiki:
-            return await self._search_one_streaming(
-                query, focus_obj, max_results, time_range, region, backend, fresh, excerpt_chars, excluded, key,
-                is_site_wiki=is_site_wiki,
+            key = "stream:" + key
+
+        def run():
+            if can_wiki:
+                return self._search_one_streaming(
+                    query, focus_obj, max_results, time_range, region, backend, fresh, excerpt_chars, excluded,
+                    is_site_wiki=is_site_wiki,
+                )
+            return self._web_search(
+                query, news, 20, time_range, region, backend,
+                objective=focus_obj if objective or site else None, excerpts=excerpts,
+                excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
             )
 
-        if not fresh and (hit := self.cache.get("search", key)):
-            res = dict(hit)
-            res["route"] = list(res.get("route") or [])
-            res["cached"] = True
-        else:
-            # DDGS uses country-language; SearXNG needs language-COUNTRY. Keeping
-            # only "en" lost the region and could select DDG's CAPTCHA-prone [all].
-            country, _, language = (region or "").partition("-")
-            country = "GB" if country == "uk" else country.upper()
-            lang = f"{language}-{country}" if language else None
-            if region == "wt-wt":
-                lang = "all"
-            def run_uncached():
-                if self._uses_default_search():
-                    return self._search_uncached(
-                        query, news, 20, time_range, region, lang, backend,
-                        objective=focus_obj if objective or site else None,
-                        excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded,
-                        visible_results=max_results,
-                    )
-                return self._search_uncached(query, news, 20, time_range, region, lang, backend)
-
-            (res, shared) = await self.flight.do("search:" + key, run_uncached)
-            if shared:
-                self.counts["singleflight.shared"] += 1
-            res = dict(res)
-            res["route"] = list(res.get("route") or [])
-            if res["outcome"] in ("ok", "empty"):
-                self.cache.set("search", key, res, self.s.news_ttl if news else self.s.search_ttl)
-            elif res["outcome"] == "degraded":  # repeating it now would only re-hit the failing engines
-                self.cache.set("search", key, res, self.s.degraded_ttl)
-            res["cached"] = False
+        res = await self._shared(
+            ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),
+        )
         res["query"] = query
+        if can_wiki:
+            return res
+        res["route"] = list(res.get("route") or [])
         raw_results = scoped(res["results"], scope)
         if excerpts and site and _is_direct_file_site_target(site, len(raw_results)):
             direct_url = "https://" + site

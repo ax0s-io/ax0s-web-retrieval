@@ -113,6 +113,7 @@ def merge_followup_evidence(primary_rows: list[dict], followup_rows: list[dict],
     budget = min(2, max_injected)
     if len(query) > 500 or budget <= 0 or not (target_predicate or extra_needs) or not followup_rows or max_results <= 0:
         return result
+    original = list(_documents(query, result, limit=max_results))
     if extra_needs:
         needs = [_Need(title, focus.removeprefix(title + " "), "pair")
                  for title, focus in extra_needs[:4] if _valid_title(title) and focus]
@@ -123,7 +124,7 @@ def merge_followup_evidence(primary_rows: list[dict], followup_rows: list[dict],
         needs = (operands if any(n.kind == "pair" and n.search == target_predicate for n in operands)
                  else [_Need(m[1], m[2], "operand")])
     elif m := _THRESHOLD.search(query):
-        needs = _roster(m, list(_documents(query, primary_rows)))
+        needs = _roster(m, original)
     else:
         needs = [_Need(a, target_predicate, "pair") for a in _names(query)]
     needs = [n for n in needs if _safe_need(n)]
@@ -132,7 +133,6 @@ def merge_followup_evidence(primary_rows: list[dict], followup_rows: list[dict],
     keep = max(max_results - budget, min(8, max(6, max_results - 2))) if trusted_followup else max(max_results - budget, 8)
     anchors = _names(query) + [n.anchor for n in needs]
     seen = {_canonical(r): i for i, r in enumerate(result)}
-    original = list(_documents(query, result))
     missing = [n for n in needs if not any(_coverage(n, d, verify=True) >= .67 for d in original)]
     protected: set[int] = set()
     # Process in-place upgrades first so a new article can't evict their old URLs.

@@ -7,7 +7,7 @@ import re
 from collections import Counter, deque
 from dataclasses import dataclass
 
-from .content import PAGE, ROW, SEP
+from .content import PAGE, ROW, SEP, focus
 
 log = logging.getLogger(__name__)
 # Keep structural qualifications attached. Ordinary language such as
@@ -79,8 +79,15 @@ def _trim_prose(ex: str, cap: int) -> str:
     return prefix
 
 
-def _atomic(passages: list[str], cap: int, protected: bool) -> list[str]:
+def _atomic(passages: list[str], cap: int, protected: bool, objective: str | None) -> list[str]:
     """Preserve provider passage boundaries, cutting only unqualified prose."""
+    if objective and not protected and cap >= 120:
+        text = "\n".join(passages)
+        if len(text) > cap:
+            # The best sentence may be near the end of a previously focused passage.
+            piece, matched = focus(text, objective, cap)
+            if matched and piece and len(piece) <= cap:
+                return [piece]
     kept = []
     for passage in passages:
         if len(passage) > cap:
@@ -98,6 +105,7 @@ def cap_service(
     enriched: list[dict],
     excerpt_chars: int,
     *,
+    objective: str | None = None,
     total_budget: int | None = None,
     is_neural: bool = False,
     additive: bool = True,
@@ -157,9 +165,11 @@ def cap_service(
         cap = min(excerpt_chars, available)
         if default and not qualified:
             cap = min(cap, limits[min(i, 4)])
-        candidate = _atomic(passages, cap, qualified)
-        if additive and snippet and snippet not in "\n".join(candidate):
-            candidate = _atomic(passages, min(cap, free - 1), qualified)
+        if additive and snippet and snippet not in "\n".join(passages):
+            cap = min(cap, free - 1)
+        candidate = _atomic(passages, cap, qualified, objective)
+        if additive and snippet and cap > free - 1 and snippet not in "\n".join(candidate):
+            candidate = _atomic(passages, free - 1, qualified, objective)
         if not candidate:
             continue
         row.update(excerpts=candidate, excerpt_matched=matched)

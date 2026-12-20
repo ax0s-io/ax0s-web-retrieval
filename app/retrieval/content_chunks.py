@@ -82,6 +82,8 @@ def _split_long(para: str, target: int) -> list[str]:
 
 
 def _is_table(block: str) -> bool:
+    if "\n" not in block:
+        return block.startswith("|")
     lines = block.split("\n", 4)
     return block.startswith("|") or bool(_table_header_end(lines)) or _series_header_end(lines) is not None
 

@@ -3,7 +3,10 @@
 import asyncio
 import hashlib
 import os
+import sys
+import threading
 import time
+from collections import OrderedDict
 
 from . import content, extract, feeds, sources
 from .net import FetchError, Response, retry_after_seconds
@@ -13,6 +16,31 @@ from .service_common import (
     BROWSER_HINT, BadRequest, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
     now_iso,
 )
+
+
+# Cache only immutable ranking results, never source documents or response metadata.
+# Cap both entry count and retained string bytes (8 MiB total, plus fixed overhead).
+_FOCUS_VIEWS = OrderedDict()
+_FOCUS_LOCK = threading.Lock()
+
+
+def _focused_view(text: str, digest: str | None, view: dict) -> tuple[str, bool, float]:
+    objective, budget = view["objective"], view["max_chars"]
+    lead = bool(view.get("include_lead"))
+    if digest is None:  # Fresh reads and Cache-Control: no-store bypass the LRU.
+        return content.focus_with_coverage(text, objective, budget, include_lead=lead)
+    key = (digest, objective, budget, view["format"], view["section"], lead)
+    with _FOCUS_LOCK:
+        if key in _FOCUS_VIEWS:
+            _FOCUS_VIEWS.move_to_end(key)
+            return _FOCUS_VIEWS[key]
+    result = content.focus_with_coverage(text, objective, budget, include_lead=lead)
+    if sum(map(sys.getsizeof, (*key, result[0]))) <= 32 * 1024:
+        with _FOCUS_LOCK:
+            _FOCUS_VIEWS[key] = result
+            if len(_FOCUS_VIEWS) > 256:
+                _FOCUS_VIEWS.popitem(last=False)
+    return result
 
 
 class ReadMixin:
@@ -193,14 +221,15 @@ class ReadMixin:
             return {"url": url, "outcome": "failed", "duration_ms": ms(start),
                     "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
         doc["url"] = url
+        cache_focus = not doc.pop("_no_store", False) and not fresh
         if view["objective"]:
             # Ranking large tables can otherwise block unrelated reads on this loop.
             variant = (doc.get("variants") or {}).get(view["format"])
             if len(variant or doc.get("content") or "") >= 200_000:
-                return await asyncio.to_thread(self._shape, doc, view, start)
-        return self._shape(doc, view, start)
+                return await asyncio.to_thread(self._shape, doc, view, start, cache_focus=cache_focus)
+        return self._shape(doc, view, start, cache_focus=cache_focus)
 
-    def _shape(self, doc: dict, view: dict, start: float) -> dict:
+    def _shape(self, doc: dict, view: dict, start: float, *, cache_focus: bool = True) -> dict:
         """Cut the cached document down to what was asked for: a format, a section, an objective's
         passages, or a window starting at `offset`."""
         variants = doc.pop("variants", None)
@@ -223,10 +252,7 @@ class ReadMixin:
         doc["chars_total"] = len(text)
         piece = ""
         if view["objective"]:
-            if view.get("include_lead"):
-                piece, matched, cov = content.focus_with_coverage(text, view["objective"], budget, include_lead=True)
-            else:
-                piece, matched, cov = content.focus_with_coverage(text, view["objective"], budget)
+            piece, matched, cov = _focused_view(text, doc["content_sha256"] if cache_focus else None, view)
             if not piece and text:
                 matched = False
                 doc["warning"] = ("No complete focused passage fit. Showing a document window; "
@@ -262,7 +288,7 @@ class ReadMixin:
             )
         except Failure as f:
             f.route = route
-            if f.kind == "not_found":  # worth remembering briefly; transient failures are not
+            if not force_article and f.kind == "not_found":  # worth remembering briefly; transient failures are not
                 self.cache.set("doc", canon, {"error": f.as_dict(), "route": route}, self.s.error_ttl)
             raise
         page_limit = pdf_max_pages or PDF_MAX_PAGES
@@ -272,8 +298,9 @@ class ReadMixin:
         doc["retrieved_at"] = now_iso()
         policy = doc.pop("cache_control", "")
         if "no-store" in policy:
+            doc["_no_store"] = True
             route.append({"step": "cache", "stored": False, "why": "the site sent Cache-Control: no-store"})
-        else:
+        elif not force_article:  # A requested variant is not the automatic document.
             # `private` pages are cached briefly: we never send credentials, so every caller gets the
             # same anonymous representation, but it may still be per-visitor.
             short = doc.get("incomplete") or "private" in policy
@@ -351,8 +378,10 @@ class ReadMixin:
                     target = canon
                     await self._robots(target, route, timeout=robots_to)
                     continue
-                if hop < 3 and resp.status < 400 and content.kind_of(resp.content_type, resp.body, resp.final_url) == "html":
-                    if nxt := content.meta_refresh_target(content.decode_html(resp.body, resp.headers.get("content-type", "")), resp.final_url):
+                kind = content.kind_of(resp.content_type, resp.body, resp.final_url)
+                if kind == "html" and resp.status < 400:
+                    html = await asyncio.to_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
+                    if hop < 3 and (nxt := content.meta_refresh_target(html, resp.final_url)):
                         nxt_canon = self._canon(nxt)
                         if nxt_canon != target:
                             route.append({"step": "meta_refresh", "to": nxt_canon})
@@ -362,7 +391,6 @@ class ReadMixin:
                 break
             if resp is not None:
                 parse_start = time.monotonic()
-                kind = content.kind_of(resp.content_type, resp.body, resp.final_url)
                 waf_challenge = resp.status == 202 and (
                     "x-amzn-waf-action" in resp.headers or len(resp.body) < 4096
                 )
@@ -400,13 +428,12 @@ class ReadMixin:
                 else:
                     def parse_html():
                         ch = content.looks_blocked(resp.body, self.s.thin_chars)
-                        h = content.decode_html(resp.body, resp.headers.get("content-type", ""))
-                        d, st = self._html(h, resp.final_url, force_article=force_article)
+                        d, st = self._html(html, resp.final_url, force_article=force_article)
                         n_chars = content.text_len(d.get("content") or "")
                         js_shell = False if ch else content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
-                        return ch, h, d, st, n_chars, js_shell
+                        return ch, d, st, n_chars, js_shell
 
-                    challenge, html, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
+                    challenge, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
                     self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=challenge)
                     route.append({**step, "ms": ms(parse_start), "challenge": challenge})
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
@@ -529,6 +556,24 @@ class ReadMixin:
                     return None, None, False
                 raise Failure("needs_browser", f"the cached page is an anti-bot challenge; {BROWSER_HINT}")
             return hit["html"], hit["final_url"], True
+
+        async def fetch():
+            steps = []
+            try:
+                return await self._fetch_raw(canon, rendered, steps, render, reason), steps
+            except Failure as exc:
+                exc.route = steps
+                raise
+
+        try:
+            result, steps = await self._shared(("raw", key, fresh, render, reason), fetch)
+        except Failure as exc:
+            route.extend(exc.route)
+            raise
+        route.extend(steps)
+        return result
+
+    async def _fetch_raw(self, canon, rendered, route, render, reason):
         await self._robots(canon, route)
         if rendered:
             try:

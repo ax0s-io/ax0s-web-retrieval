@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
 from typing import Any
 
 
@@ -108,9 +108,9 @@ class SingleFlight:
     """
 
     def __init__(self):
-        self.inflight: dict[str, asyncio.Task] = {}
+        self.inflight: dict[Hashable, asyncio.Task] = {}
 
-    async def do(self, key: str, fn: Callable[[], Awaitable[Any]]) -> tuple[Any, bool]:
+    async def do(self, key: Hashable, fn: Callable[[], Awaitable[Any]]) -> tuple[Any, bool]:
         task = self.inflight.get(key)
         shared = task is not None
         if task is None:

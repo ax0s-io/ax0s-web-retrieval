@@ -278,28 +278,29 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
     per_engine_rank: defaultdict[str, int] = defaultdict(int)
     scores: defaultdict[str, float] = defaultdict(float)
     merged: dict[str, dict] = {}
-    order: list[str] = []
     for row in rows:
         canon = row["canonical_url"]
         engines = [e for e in (row.get("engines") or []) if e] or [row.get("backend", "")]
         if canon not in merged:
-            merged[canon] = {**row, "engines": list(dict.fromkeys(engines))}
-            order.append(canon)
+            merged[canon] = {**row, "engines": []}
         else:
             cur = merged[canon]
-            cur["engines"] = list(dict.fromkeys([*cur["engines"], *engines]))
             if not cur.get("published_at") and row.get("published_at"):
                 cur["published_at"] = row["published_at"]
             if not cur.get("publisher") and row.get("publisher"):
                 cur["publisher"] = row["publisher"]
             if len(row.get("snippet") or "") > len(cur.get("snippet") or ""):
                 cur["snippet"] = row["snippet"]
-            if not cur.get("excerpts") and row.get("excerpts"):
-                cur["excerpts"] = row["excerpts"]
-                cur["excerpt_matched"] = row.get("excerpt_matched", False)
+            if row.get("excerpts"):
+                cur["excerpts"] = list(dict.fromkeys([*(cur.get("excerpts") or []), *row["excerpts"]]))
+                cur["excerpt_matched"] = bool(cur.get("excerpt_matched") or row.get("excerpt_matched"))
             if row.get("wiki_coverage", 0.0) > cur.get("wiki_coverage", 0.0):
                 cur["wiki_coverage"] = row["wiki_coverage"]
+        votes = merged[canon]["engines"]
         for eng in engines:
+            if eng in votes:
+                continue
+            votes.append(eng)
             per_engine_rank[eng] += 1
             scores[canon] += 1.0 / (k + per_engine_rank[eng])
     rank_text = objective or query
@@ -349,9 +350,7 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
                     pub = row.get("published_at") or ""
                     if pub[:4] >= "2025" or RECENT_YEAR_RE.search(title_raw) or RECENT_YEAR_RE.search(snip_l):
                         scores[canon] += 0.006
-    idx = {c: i for i, c in enumerate(order)}
-    order.sort(key=lambda c: (-scores[c], idx[c]))
-    return [merged[c] for c in order]
+    return [merged[c] for c in sorted(merged, key=scores.__getitem__, reverse=True)]
 
 
 # Multi-term canaries catch an engine silently answering only one of the words.
@@ -681,6 +680,37 @@ class SearXNG:
             # Intentional cutoff, not an engine failure. Don't re-launch the straggler.
             return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
+        await self._recover_sparse(query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch)
+
+        # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
+        # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another
+        # healthy engine remains, try it so results stay multi-engine corroborated.
+        active_engines = {e for r in rows for e in (r.get("engines") or []) if e}
+        single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
+        if (not rows or (live_err and len(rows) < 3) or single_engine_collapse) and len(tried) < len(healthy):
+            still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
+            backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
+            if backup:
+                fallback_q = sub_queries[0] if (not rows and sub_queries) else query
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        more_rows, more_err = await self._run_engines(
+                            fallback_q, backup, time_range=time_range, language=language, page=page,
+                        )
+                except TimeoutError:
+                    if deadline is None:
+                        raise
+                    more_rows, more_err = [], []
+                more_rows = scoped(more_rows, scope)
+                rows = [*rows, *more_rows]
+                live_err = [*live_err, *more_err]
+                if on_batch is not None and more_rows:
+                    on_batch(more_rows)
+
+        return merge_rrf(rows, query=query, objective=objective), errors + live_err
+
+    async def _recover_sparse(self, query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch):
+        loop = asyncio.get_running_loop()
         # Quoted-query zero-result recovery: if strict quotes caused an engine (e.g. yandex) to
         # return 0 rows, or SEO spam stripped DDG down to <5 clean rows, run one fast backup wave.
         clean_rows = [r for r in rows if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)]
@@ -722,32 +752,6 @@ class SearXNG:
                     rt.cancel()
                 await asyncio.gather(*recovery_tasks, return_exceptions=True)
 
-        # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
-        # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another
-        # healthy engine remains, try it so results stay multi-engine corroborated.
-        active_engines = {e for r in rows for e in (r.get("engines") or []) if e}
-        single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
-        if (not rows or (live_err and len(rows) < 3) or single_engine_collapse) and len(tried) < len(healthy):
-            still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
-            backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
-            if backup:
-                fallback_q = sub_queries[0] if (not rows and sub_queries) else query
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        more_rows, more_err = await self._run_engines(
-                            fallback_q, backup, time_range=time_range, language=language, page=page,
-                        )
-                except TimeoutError:
-                    if deadline is None:
-                        raise
-                    more_rows, more_err = [], []
-                more_rows = scoped(more_rows, scope)
-                rows = [*rows, *more_rows]
-                live_err = [*live_err, *more_err]
-                if on_batch is not None and more_rows:
-                    on_batch(more_rows)
-
-        return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
     async def _search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1, engines: list[str] | None = None, paced: bool = True) -> tuple[list[dict], list[str]]:
         params = {"q": query, "format": "json", "pageno": page}

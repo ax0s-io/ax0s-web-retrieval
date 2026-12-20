@@ -1,293 +1,177 @@
-"""Cross-query fusion and speculative excerpt scheduling."""
+"""Cross-query fusion and shared web/Wikipedia/scholarly result policy."""
 
 import asyncio
 import time
 
 from . import scholar, wiki
-from .excerpts import BranchReserve, Start
-from .search import CODE_QUERY, SITE_OP, SiteScope, is_query_echo_spam, merge_rrf, scoped, site_query as _site_query
+from .search import CODE_QUERY, SITE_OP, SiteScope, is_query_echo_spam, merge_rrf, scoped, site_query
 from .urls import URLRejected, host_of, normalize
-from .service_common import (
-    EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES, EXCERPT_PDF_MAX_PAGES, SECRET,
-    _can_append_wiki, _can_excerpt, _domain_excluded, _is_direct_file_site_target, ms,
-)
+from .service_common import SECRET, _can_append_wiki, _domain_excluded, _is_direct_file_site_target, ms
+from .service_excerpts import Speculation
+
+
+async def cancel_tasks(tasks):
+    tasks = [t for t in tasks if t is not None]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _finished(tasks):
+    return [r for t in tasks if t.done() and not t.cancelled() and not t.exception() for r in t.result() or []]
+
+
+def _wiki_upgrade(row, article, chars, fused):
+    new = article.get("excerpts")
+    if not new:
+        return
+    # Cross-query fusion prefers Wikipedia. A single neural query keeps a rich
+    # passage unless the article has strong predicate or better term coverage.
+    if not fused:
+        old = row.get("excerpts") or []
+        coverage = article.get("wiki_coverage") or 0
+        if not (len(" ".join(old)) < 600 or (article.get("wiki_pred_coverage") or 0) >= .80
+                or (coverage >= .55 and coverage > (row.get("_cov") or 0) + .10)):
+            return
+        if old and sum(map(len, new + old)) <= chars + 400:
+            new = list(dict.fromkeys(new + old))
+    row.update(excerpts=new, excerpt_matched=bool(article.get("excerpt_matched")))
 
 
 class FusionMixin:
-    async def _search_fused(
-        self,
-        queries: list[str],
-        mode: str,
-        max_results: int,
-        time_range: str | None,
-        region: str,
-        backend: str,
-        fresh: bool,
-        excerpts: bool,
-        excerpt_chars: int,
-        excluded: tuple[str, ...],
-        objective: str | None,
-    ) -> dict:
-        """Run multiple complementary queries in parallel, deduplicate and fuse via RRF,
-        and fetch excerpts ONCE across the top unique candidates."""
+    def _combine(self, query, focus, web, articles, papers, limit, chars, excluded, *, fused=False):
+        """Keep neural order; use lexical RRF only for non-neural results."""
+        if excluded:
+            def allowed(row):
+                return not _domain_excluded(row.get("url") or row.get("canonical_url") or "", excluded)
+            web, articles, papers = ([r for r in group if allowed(r)] for group in (web, articles, papers))
+        web = [r for r in web if not is_query_echo_spam(
+            r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query,
+        )] or web
+        articles = [r for r in articles if not r.get("wiki_generic") and (r.get("wiki_coverage") or 0) >= .35]
+        if not fused:
+            cap = 3 if len(query.split()) >= 10 or wiki.is_indirect_multihop(query) else 2
+            articles = articles[:cap]
+        if not any(r.get("backend") == "keenable" for r in web):
+            if not fused and not articles and not papers:
+                return web
+            extra = [self._clean_wiki_row(r) for r in articles[:4]]
+            return merge_rrf([*web, *extra, *(papers[:3] if fused else papers)], query=query, objective=focus)
+
+        rows = merge_rrf(web) if fused else [dict(r) for r in web]
+        by_url = {r["canonical_url"]: r for r in rows}
+        added = []
+        for article in articles:
+            url = article["canonical_url"]
+            if url in by_url:
+                _wiki_upgrade(by_url[url], article, chars, fused)
+            elif not added and _can_append_wiki(query, article):
+                added.append(self._clean_wiki_row(article))
+        for paper in papers:
+            url = paper["canonical_url"]
+            if url in by_url:
+                row = by_url[url]
+                if paper.get("excerpts") and not row.get("excerpts"):
+                    row.update(excerpts=paper["excerpts"], excerpt_matched=bool(paper.get("excerpt_matched")))
+            elif len(added) < 2 and (fused or paper.get("excerpts") or (paper.get("snippet") or "").strip()):
+                added.append(paper)
+                by_url[url] = paper
+        # Protect the top eight and retain displaced witnesses for multihop discovery.
+        at = min(len(rows), max(8, limit - len(added)))
+        rows[at:at] = added[:max(0, limit - at)]
+        return rows
+
+    async def _search_fused(self, queries, mode, max_results, time_range, region, backend, fresh,
+                            excerpts, excerpt_chars, excluded, objective):
         t0 = time.monotonic()
-        for q in queries:
-            if SECRET.search(q):
-                return {"query": " | ".join(queries), "queries": queries, "outcome": "failed", "results": [], "route": [], "cached": False,
-                        "error": {"kind": "sensitive_query", "message": "the query looks like it contains a credential; "
-                                  "queries go to public search engines, so remove it and search again"}}
+        combined = " | ".join(queries)
+        if any(SECRET.search(q) for q in queries):
+            return {"query": combined, "queries": queries, "outcome": "failed", "results": [], "route": [], "cached": False,
+                    "error": {"kind": "sensitive_query", "message": "the query looks like it contains a credential; "
+                              "queries go to public search engines, so remove it and search again"}}
         news = mode == "news"
-        combined_q = " | ".join(queries)
         scopes = [SiteScope.parse(q) for q in queries]
-        focus_obj = objective or " ".join(_site_query(q)[1] for q in queries)
-        country, _, language = (region or "").partition("-")
-        country = "GB" if country == "uk" else country.upper()
-        lang = "all" if region == "wt-wt" else (f"{language}-{country}" if language else None)
+        focus = objective or " ".join(site_query(q)[1] for q in queries)
+        reserve = excerpts and self.s.fused_branch_reserve
+        reads = Speculation(self, combined, focus, excerpt_chars, fresh, excluded, max_results, len(queries) if reserve else 1)
 
-        spec_tasks: dict[str, asyncio.Task] = {}
-        spec_hosts: dict[str, int] = {}
-        first_batch_at: float | None = None
-        spec_view = {"objective": focus_obj, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
+        async def branch(i, q):
+            key = self._search_cache_key(q, mode, time_range, region, backend, excerpts, excerpt_chars, focus,
+                                         excluded, settings=self.s, max_results=max_results, fused=True)
 
-        reserve = BranchReserve(len(queries), EXCERPT_MAX_PAGES) if excerpts and self.s.fused_branch_reserve else None
+            def on_batch(rows):
+                reads.offer(scoped(rows, scopes[i]), i if reserve else 0)
 
-        def start_read(item: Start) -> None:
-            spec_tasks[item.canonical] = asyncio.create_task(
-                self._read_one(
-                    item.url, spec_view, "never", fresh,
-                    http_timeout=EXCERPT_FETCH_TIMEOUT, http_retries=0,
-                    http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES,
-                )
-            )
-
-        def on_batch(index: int, batch_rows: list[dict]) -> None:
-            nonlocal first_batch_at
-            if not excerpts:
-                return
-            if first_batch_at is None:
-                first_batch_at = time.monotonic()
-            candidates = []
-            for r in scoped(batch_rows, scopes[index]):
-                if len(spec_tasks) >= EXCERPT_MAX_PAGES:
-                    break
-                url = r.get("url") or ""
-                canon = r.get("canonical_url") or url
-                if not url or canon in spec_tasks or (excluded and _domain_excluded(url, excluded)):
-                    continue
-                if wiki.wikipedia_title_from_url(url) or not _can_excerpt(url):
-                    continue
-                if is_query_echo_spam(url, r.get("title") or "", combined_q):
-                    continue
-                host = host_of(url).removeprefix("www.")
-                item = Start(url, canon, host)
-                if reserve:
-                    candidates.append(item)
-                elif spec_hosts.get(host, 0) < 2:
-                    spec_hosts[host] = spec_hosts.get(host, 0) + 1
-                    start_read(item)
-            if reserve:
-                for item in reserve.offer(index, candidates):
-                    start_read(item)
-
-        async def fetch_sub(index: int, q: str) -> dict:
-            ckey = self._search_cache_key(
-                q, mode, time_range, region, backend, excerpts, excerpt_chars, focus_obj, excluded,
-                settings=self.s, max_results=max_results, fused=True,
-            )
-            if not fresh and (hit := self.cache.get("search", ckey)):
-                r = dict(hit)
-                r["route"] = list(r.get("route") or [])
-                return r
-            uncached_is_default = self._uses_default_search()
-            if uncached_is_default:
-                r = await self._search_uncached(
-                    q, news, 16, time_range, region, lang, backend,
-                    objective=focus_obj, on_batch=lambda rows: on_batch(index, rows),
-                    excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded,
-                    visible_results=max_results,
-                )
-            else:
-                r = await self._search_uncached(q, news, 16, time_range, region, lang, backend)
-            if r["outcome"] in ("ok", "empty"):
-                self.cache.set("search", ckey, r, self.s.news_ttl if news else self.s.search_ttl)
-            elif r["outcome"] == "degraded":
-                self.cache.set("search", ckey, r, self.s.degraded_ttl)
-            return r
-
-        async def run_one_sub(index: int, q: str) -> dict:
             try:
-                return await fetch_sub(index, q)
+                return await self._cached_search(key, news, fresh, lambda: self._web_search(
+                    q, news, 16, time_range, region, backend, objective=focus, on_batch=on_batch if excerpts else None,
+                    excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
+                ))
             finally:
-                # Cache hits, errors and empty searches also release their unused slots.
-                # Cancellation is teardown: don't add tasks after the cleanup snapshot.
-                if reserve and not asyncio.current_task().cancelling():
-                    for item in reserve.finish(index):
-                        start_read(item)
+                if reserve:
+                    reads.finish(i)
 
-        # Launch all web queries + parallel Wikipedia + parallel Scholarly lanes concurrently.
-        web_tasks = [asyncio.create_task(run_one_sub(i, q)) for i, q in enumerate(queries)]
-        wiki_tasks: list[asyncio.Task] = []
-        scholar_tasks: list[asyncio.Task] = []
-        if (
-            not news
-            and backend != "ddgs"
-            and self.s.wikipedia_fast_path
-            and "_search_uncached" not in self.__dict__
-            and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)
-        ):
+        web = [asyncio.create_task(branch(i, q)) for i, q in enumerate(queries)]
+        articles, papers = [], []
+        if (excerpts and not news and backend != "ddgs" and self.s.wikipedia_fast_path
+                and "_search_uncached" not in self.__dict__
+                and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)):
             for q, scope in zip(queries, scopes):
                 if scope:
                     continue
-                _, is_sw, _ = wiki.strip_wiki_site(q)
-                if not (SITE_OP.search(q) and not is_sw) and not CODE_QUERY.search(q):
-                    wiki_tasks.append(asyncio.create_task(
-                        wiki.search_wikipedia(self.fetcher, q, focus_obj, excerpt_chars, timeout=1.35)
-                    ))
+                if not (SITE_OP.search(q) and not wiki.strip_wiki_site(q)[1]) and not CODE_QUERY.search(q):
+                    articles.append(asyncio.create_task(wiki.search_wikipedia(self.fetcher, q, focus, excerpt_chars, timeout=1.35)))
                 if scholar.is_scholarly_query(q):
-                    scholar_tasks.append(asyncio.create_task(
-                        scholar.search_scholarly(self.fetcher, q, focus_obj, timeout=0.85)
-                    ))
-
+                    papers.append(asyncio.create_task(scholar.search_scholarly(self.fetcher, q, focus, timeout=.85)))
         try:
-            web_results = await asyncio.gather(*web_tasks, return_exceptions=True)
-            aux_tasks = [*wiki_tasks, *scholar_tasks]
-            if aux_tasks:
-                is_k_fused = any(
-                    isinstance(wr, dict) and any(r.get("backend") == "keenable" for r in (wr.get("results") or []))
-                    for wr in web_results
-                )
-                _, aux_pending = await asyncio.wait(aux_tasks, timeout=0.05 if is_k_fused else 0.20)
-                for pt in aux_pending:
-                    pt.cancel()
-                if aux_pending:
-                    await asyncio.gather(*aux_pending, return_exceptions=True)
-            wiki_res = [t.result() if (t.done() and not t.cancelled() and not t.exception()) else [] for t in wiki_tasks]
-            scholar_res = [t.result() if (t.done() and not t.cancelled() and not t.exception()) else [] for t in scholar_tasks]
-
-            all_rows: list[dict] = []
-            route: list[dict] = []
-            outcomes: list[str] = []
-            errors: list[dict] = []
-            for idx_q, wr in enumerate(web_results):
-                if not isinstance(wr, dict):
+            results = await asyncio.gather(*web, return_exceptions=True)
+            rows, route = [], []
+            outcomes, errors = set(), []
+            for i, result in enumerate(results):
+                if not isinstance(result, dict):
                     continue
-                outcomes.append(wr.get("outcome") or "failed")
-                if wr.get("error"):
-                    errors.append(wr["error"])
-                route.extend(wr.get("route") or [])
-                q_str = queries[idx_q]
-                q_res = scoped(wr.get("results") or [], scopes[idx_q])
-                for r in q_res:
-                    # Tag engine with subquery index so cross-query URL corroboration boosts RRF naturally.
-                    engs = [f"q{idx_q}:{e}" for e in (r.get("engines") or [r.get("backend") or "web"])]
-                    all_rows.append({**r, "engines": engs, "_orig_engines": r.get("engines") or []})
-                site, _ = _site_query(q_str)
-                if excerpts and site and _is_direct_file_site_target(site, len(q_res)):
-                    direct_url = "https://" + site
-                    if not (excluded and _domain_excluded(direct_url, excluded)):
-                        try:
-                            dc = normalize(direct_url)
-                            all_rows.append({
-                                "url": direct_url, "canonical_url": dc, "title": site,
-                                "snippet": "", "source": host_of(dc).removeprefix("www."),
-                                "published_at": None, "backend": "direct",
-                                "engines": [f"q{idx_q}:direct"], "_orig_engines": ["direct"],
-                            })
-                        except URLRejected:
-                            pass
-
-            wiki_raw_extra: list[dict] = []
-            for wr in wiki_res:
-                if isinstance(wr, list):
-                    for r in wr:
-                        if not r.get("wiki_generic") and float(r.get("wiki_coverage") or 0.0) >= 0.35:
-                            wiki_raw_extra.append(r)
-            wiki_extra = [self._clean_wiki_row(r) for r in wiki_raw_extra]
-            if wiki_extra:
-                route.insert(0, {"backend": "wikipedia", "ms": ms(t0), "results": len(wiki_extra)})
-
-            scholar_extra: list[dict] = []
-            for sr in scholar_res:
-                if isinstance(sr, list):
-                    scholar_extra.extend(sr)
-            if scholar_extra:
-                route.insert(0, {"backend": "scholar", "ms": ms(t0), "results": len(scholar_extra)})
-
-            if excluded:
-                all_rows = [r for r in all_rows if not _domain_excluded(r.get("url") or "", excluded)]
-            non_spam = [r for r in all_rows if not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", combined_q)]
-            if non_spam:
-                all_rows = non_spam
-
-            if any(r.get("backend") == "keenable" for r in all_rows):
-                # Pure cross-query RRF preserves Keenable's neural rank order across subqueries
-                # without bag-of-words penalties, while upgrading matching Wikipedia URLs in-place.
-                fused = merge_rrf(all_rows)
-                by_canon = {r["canonical_url"]: r for r in fused}
-                appends: list[dict] = []
-                for er in wiki_raw_extra:
-                    c = er["canonical_url"]
-                    if c in by_canon:
-                        if er.get("excerpts"):
-                            by_canon[c]["excerpts"] = er["excerpts"]
-                            by_canon[c]["excerpt_matched"] = bool(er.get("excerpt_matched"))
-                    elif not appends and _can_append_wiki(combined_q, er):
-                        appends.append(self._clean_wiki_row(er))
-                for sr in scholar_extra:
-                    c = sr["canonical_url"]
-                    if c in by_canon:
-                        if sr.get("excerpts") and not by_canon[c].get("excerpts"):
-                            by_canon[c]["excerpts"] = sr["excerpts"]
-                            by_canon[c]["excerpt_matched"] = bool(sr.get("excerpt_matched"))
-                    elif len(appends) < 2:
-                        appends.append(sr)
-                if appends:
-                    if len(fused) >= max_results:
-                        keep_n = max(min(len(fused), 8), max_results - len(appends))
-                        fused = [*fused[:keep_n], *appends[: max(0, max_results - keep_n)]]
-                    else:
-                        fused.extend(appends)
-            else:
-                fused = merge_rrf([*all_rows, *wiki_extra[:4], *scholar_extra[:3]], query=combined_q, objective=focus_obj)
-            # Restore clean engine names after cross-query RRF fusion.
-            rows: list[dict] = []
-            for i, r in enumerate(fused[:max_results], 1):
-                orig = r.pop("_orig_engines", None)
-                if orig:
-                    r["engines"] = list(dict.fromkeys(orig))
-                else:
-                    r["engines"] = list(dict.fromkeys(e.split(":", 1)[-1] for e in (r.get("engines") or [])))
+                outcomes.add(result.get("outcome") or "failed")
+                if result.get("error"):
+                    errors.append(result["error"])
+                route.extend(result.get("route") or [])
+                hits = scoped(result.get("results") or [], scopes[i])
+                site, _ = site_query(queries[i])
+                if excerpts and site and _is_direct_file_site_target(site, len(hits)):
+                    direct = "https://" + site
+                    try:
+                        canon = normalize(direct)
+                        hits = [*hits, {"url": direct, "canonical_url": canon, "title": site, "snippet": "",
+                                        "source": host_of(canon).removeprefix("www."), "published_at": None, "backend": "direct"}]
+                    except URLRejected:
+                        pass
+                for r in hits:
+                    # Distinct query/engine pairs may vote independently for one URL.
+                    engines = r.get("engines") or [r.get("backend") or "web"]
+                    rows.append({**r, "engines": [f"q{i}:{e}" for e in engines]})
+            if articles or papers:
+                neural = any(r.get("backend") == "keenable" for r in rows)
+                _, pending = await asyncio.wait([*articles, *papers], timeout=.05 if neural else .20)
+                await cancel_tasks(pending)
+            wiki_rows, scholar_rows = _finished(articles), _finished(papers)
+            for source, extra in (("wikipedia", wiki_rows), ("scholar", scholar_rows)):
+                if extra:
+                    route.insert(0, {"backend": source, "ms": ms(t0), "results": len(extra)})
+            rows = self._combine(combined, focus, rows, wiki_rows, scholar_rows,
+                                 max_results, excerpt_chars, excluded, fused=True)[:max_results]
+            for i, r in enumerate(rows, 1):
+                r["engines"] = list(dict.fromkeys(e.split(":", 1)[-1] for e in r.get("engines") or []))
                 r["rank"] = i
-                rows.append(r)
-
             if excerpts and rows:
-                rows = await self._attach_excerpts(
-                    combined_q, rows, excerpt_chars, route, fresh,
-                    objective=focus_obj, prefetched_tasks=spec_tasks, first_batch_at=first_batch_at,
-                )
+                rows = await self._attach_excerpts(combined, rows, excerpt_chars, route, fresh, objective=focus,
+                                                   prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at)
             route.append({"step": "fuse", "queries": len(queries), "results": len(rows), "ms": ms(t0)})
             if rows:
-                outcome = "degraded" if ("degraded" in outcomes or ("failed" in outcomes and "ok" not in outcomes)) else "ok"
-            elif "failed" in outcomes and "ok" not in outcomes and "empty" not in outcomes:
-                outcome = "failed"
+                outcome = "degraded" if "degraded" in outcomes or ("failed" in outcomes and "ok" not in outcomes) else "ok"
             else:
-                outcome = "empty"
-            out = {
-                "query": " | ".join(queries),
-                "queries": queries,
-                "outcome": outcome,
-                "results": rows,
-                "route": route,
-                "cached": False,
-            }
+                outcome = "failed" if "failed" in outcomes and not outcomes.intersection(("ok", "empty")) else "empty"
+            out = {"query": combined, "queries": queries, "outcome": outcome, "results": rows, "route": route, "cached": False}
             if not rows and errors:
                 out["error"] = errors[0]
             return out
         finally:
-            cleanup = [*web_tasks, *wiki_tasks, *scholar_tasks, *spec_tasks.values()]
-            for t in cleanup:
-                if not t.done():
-                    t.cancel()
-            pending_all = [t for t in cleanup if not t.done()]
-            if pending_all:
-                await asyncio.gather(*pending_all, return_exceptions=True)
+            await cancel_tasks([*web, *articles, *papers, *reads.tasks.values()])

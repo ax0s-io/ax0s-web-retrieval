@@ -52,7 +52,7 @@ __all__ = [
 ]
 
 
-def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None = None,
+def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None = None, max_results: int | None = None,
                   excluded_fn: _Exclude | None = None, mirror_fn: _Mirror | None = None) -> FollowupPlan:
     """Inspect first-pass evidence before truncation. Call again after the one Wiki batch.
 
@@ -63,10 +63,14 @@ def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None
     if not is_multihop_query(query):
         return FollowupPlan()
     plan = FollowupPlan(eligible=True, reason="no clean evidence")
-    discovery_docs = list(_documents(query, rows, ready_wiki, excluded_fn, mirror_fn, full_wiki=True))
+    limit = max(15, max_results or 0)  # Inspect the usual discovery pool, or a larger requested window.
+    discovery_docs = list(_documents(query, rows, ready_wiki, excluded_fn, mirror_fn, full_wiki=True, limit=limit))
     if not discovery_docs:
         return plan
-    visible_docs = list(_documents(query, rows, ready_wiki, excluded_fn, mirror_fn, full_wiki=False))
+    # The tail can suggest a bridge or promotion, never close a gap by itself.
+    window = len(rows) if max_results is None else max_results
+    primary = list(_documents(query, rows, None, excluded_fn, mirror_fn, limit=limit))
+    visible_docs = [d for d in primary if d.rank < window]
     q = " ".join(query.split())
     steps = _steps(q)
     needs = _resolve(steps, discovery_docs)
@@ -87,12 +91,13 @@ def plan_followup(query: str, rows: list[dict], *, ready_wiki: list[dict] | None
     best = None
     missing = []
     for need in needs:
-        if need.source is not None and need.source >= 8:
+        if need.source is not None and need.source >= min(8, window):
             promotions.add(need.source)
         strict = typed or need.kind in {"clause", "coordinated"}
-        coverage, rank = max(((_coverage(need, d, verify=strict), d.rank) for d in visible_docs if d.rank >= 0),
-                             key=lambda hit: hit[0], default=(0.0, -1))
-        if coverage >= .67 and rank >= 8:
+        scores = [(_coverage(need, doc, verify=strict), doc.rank) for doc in primary]
+        coverage = max((score for score, rank in scores if rank < window), default=0.0)
+        best_score, rank = max(scores, key=lambda hit: hit[0], default=(0.0, -1))
+        if best_score >= .67 and rank >= min(8, window):
             promotions.add(rank)
         if coverage < .67:
             # A local article is a candidate until its passage reaches the reader.
