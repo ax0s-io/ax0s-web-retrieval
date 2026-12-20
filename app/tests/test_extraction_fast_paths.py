@@ -114,8 +114,8 @@ def test_focus_cache_separates_inputs_and_rebuilds_response(monkeypatch):
     assert shape(section="Two")["content"] == "# Two\ndef"
     assert shape("updated")["content"] == "updated"
     assert len(calls) == 6
-    shape("界" * 20000, max_chars=20000)
-    shape("界" * 20000, max_chars=20000)
+    shape("界" * 140_000, max_chars=140_000)
+    shape("界" * 140_000, max_chars=140_000)
     assert len(calls) == 8  # Oversized Unicode excerpts are never retained.
     for i in range(260):
         shape(objective=f"instrument {i}")
@@ -123,3 +123,9 @@ def test_focus_cache_separates_inputs_and_rebuilds_response(monkeypatch):
     assert len(calls) == 268
     shape(objective="instrument 0")
     assert len(calls) == 269  # The oldest entry was evicted.
+    for i in range(44):
+        shape("界" * 100_000, objective=str(i), max_chars=100_000)
+    shape("界" * 100_000, objective="43", max_chars=100_000)
+    assert len(calls) == 313  # Large results fit individually.
+    shape("界" * 100_000, objective="0", max_chars=100_000)
+    assert len(calls) == 314  # The byte limit evicts before the count limit.

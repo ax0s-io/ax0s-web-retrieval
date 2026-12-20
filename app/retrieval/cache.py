@@ -84,7 +84,7 @@ class Cache:
     def _reclaim(self, *, full: bool = False) -> None:
         # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait
         # for external readers to release WAL snapshots while holding our lock.
-        self.db.execute("pragma incremental_vacuum" if full else "pragma incremental_vacuum(256)").fetchall()
+        self.db.execute("pragma incremental_vacuum" if full else "pragma incremental_vacuum(2048)").fetchall()
         self.db.execute("pragma busy_timeout=0")
         try:
             self.db.execute("pragma wal_checkpoint(truncate)").fetchone()
@@ -110,8 +110,8 @@ class Cache:
                 n += self.db.execute(
                     "delete from kv where k in (select k from kv order by created limit ?)", (max(1, total // 4),)
                 ).rowcount
-            if n or free:  # Continue bounded reclamation on subsequent hourly sweeps.
-                self._reclaim()
+            if n or free:  # Bound each sweep unless the entire cache is empty.
+                self._reclaim(full=self.db.execute("select 1 from kv limit 1").fetchone() is None)
             return n
 
     def stats(self) -> dict:

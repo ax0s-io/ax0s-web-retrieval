@@ -71,9 +71,26 @@ def test_alternate_html_view_needs_only_one_fetch(svc, monkeypatch, source, fmt)
         assert svc.cache.get("doc", url)["content"] == auto["content"]
 
 
+@pytest.mark.parametrize("url", [ARXIV, URL])
+def test_warm_page_after_auto_without_raw_html(svc, monkeypatch, url):
+    target = url.replace("/abs/", "/html/")
+    if url == URL:
+        monkeypatch.setattr(service_read, "RAW_CACHE_MAX", len(HTML) - 1)
+    svc.fetcher.get = AsyncMock(return_value=Response(target, target, 200, "text/html", HTML))
+    auto = asyncio.run(post("read", urls=[url]))["results"][0]
+    assert svc.cache.get("doc", url)["variants"]["page"] is None
+    assert svc.cache.get("raw", url + "|0") is None
+    for cached in (False, True):
+        page = asyncio.run(post("read", urls=[url], format="page"))["results"][0]
+        assert page["backend"] == "page-markdown" and page["cached"] is cached
+        assert page["content"] == content.page_markdown(HTML, target) != auto["content"]
+    assert [call.args[0] for call in svc.fetcher.get.await_args_list] == [target, target]
+    assert svc.cache.get("doc", url)["content"] == auto["content"]
+
+
 @pytest.mark.parametrize("fmt", ["page", "article"])
 def test_warm_native_and_missing_views_do_not_refetch(svc, fmt):
-    svc.cache.set("doc", ARXIV, {"content": "Full paper", "backend": "arxiv-html", "variants": {fmt: None}}, 60)
+    svc.cache.set("doc", ARXIV, {"content": "Full paper", "backend": "arxiv-html", "variants": {"article": None}}, 60)
     svc.cache.set("doc", URL, {"content": None, "backend": "native-markdown", "variants": {}}, 60)
     docs = asyncio.run(svc.read([ARXIV, URL], format=fmt))["results"]
     assert [(d["content"], d["backend"]) for d in docs] == [("Full paper", "arxiv-html"), ("", "native-markdown")]
@@ -184,13 +201,14 @@ def test_reclaim_shrinks_sqlite_and_wal(tmp_path, method):
     cache = Cache(str(path), 10)
     assert cache.db.execute("pragma auto_vacuum").fetchone() == (2,)
     for i in range(8):
-        cache.set("raw", str(i), random.Random(i).randbytes(65_000).hex(), 60)
+        cache.set("raw", str(i), random.Random(i).randbytes(250_000).hex(), 60)
     cache.db.execute("pragma wal_checkpoint(passive)").fetchone()
     before = path.stat().st_size
-    assert before > 400_000 and wal.stat().st_size > 0
+    assert before > 2_000_000 and wal.stat().st_size > 0
     cache.db.execute("update kv set expires=0")
     assert getattr(cache, method)() == 8
-    assert cache.stats()["rows"] == 0 and path.stat().st_size < before // 4 and wal.stat().st_size == 0
+    assert cache.stats()["rows"] == 0 and cache.db.execute("pragma freelist_count").fetchone() == (0,)
+    assert path.stat().st_size < 100_000 and wal.stat().st_size == 0
     cache.db.close()
 
 

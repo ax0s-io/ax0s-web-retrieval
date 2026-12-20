@@ -33,14 +33,17 @@ def _focused_view(text: str, digest: str | None, view: dict) -> tuple[str, bool,
     with _FOCUS_LOCK:
         if key in _FOCUS_VIEWS:
             _FOCUS_VIEWS.move_to_end(key)
-            return _FOCUS_VIEWS[key]
+            return _FOCUS_VIEWS[key][0]
     result = content.focus_with_coverage(text, objective, budget, include_lead=lead)
-    if sum(map(sys.getsizeof, (*key, result[0]))) <= 32 * 1024:
+    size = sum(map(sys.getsizeof, (*key, result[0])))
+    if size <= 256 * 1024:
         with _FOCUS_LOCK:
-            _FOCUS_VIEWS[key] = result
+            _FOCUS_VIEWS[key] = result, size
             _FOCUS_VIEWS.move_to_end(key)
-            if len(_FOCUS_VIEWS) > 256:
-                _FOCUS_VIEWS.popitem(last=False)
+            total = sum(n for _, n in _FOCUS_VIEWS.values())
+            while len(_FOCUS_VIEWS) > 256 or total > 8 * 1024 * 1024:
+                _, (_, evicted) = _FOCUS_VIEWS.popitem(last=False)
+                total -= evicted
     return result
 
 
@@ -52,8 +55,8 @@ def _compact_urls(row: dict) -> None:
 
 
 def _needs_variant(doc: dict, want: str) -> bool:
-    variants = doc.get("variants")
-    return want != "auto" and variants is not None and variants.get(want) is None
+    variants = doc.get("variants") or {}
+    return want in variants and variants[want] is None
 
 
 def _materialize(doc: dict, want: str, html: str, url: str) -> None:
@@ -184,11 +187,15 @@ class ReadMixin:
             return None
         return doc
 
-    def _cached_variant(self, doc: dict, canon: str, want: str) -> None:
-        # Raw HTML can expire first. Never refetch just for an alternate view.
+    def _cached_variant(self, doc: dict, canon: str, want: str) -> dict | None:
+        # arXiv's /abs/ raw entry is not the full paper from /html/.
         rendered = int(doc["backend"].startswith("crawl4ai+"))
-        if raw := self.cache.get("raw", f"{canon}|{rendered}"):
+        raw = None if doc["backend"] == "arxiv-html" else self.cache.get("raw", f"{canon}|{rendered}")
+        if raw:
             _materialize(doc, want, raw["html"], raw["final_url"])
+        elif want == "page":
+            return None  # Refetch through the normal page route and cache both views.
+        return doc
 
     async def _read_one(self, url: str, view: dict, render: str, fresh: bool, *,
                         http_timeout: float | None = None, http_retries: int | None = None,
@@ -202,6 +209,8 @@ class ReadMixin:
                 return {"url": url, "outcome": "failed", **doc, "cached": True, "duration_ms": ms(start)}
             if doc and render == "always" and "crawl4ai" not in doc["backend"]:
                 doc = None
+            if doc and _needs_variant(doc, want):
+                doc = await asyncio.to_thread(self._cached_variant, doc, canon, want)
             if doc:
                 doc["cached"] = True
             else:
@@ -228,11 +237,8 @@ class ReadMixin:
             # Auto and page requests share one flight. A page follower can use
             # the leader's transient HTML even when raw caching is forbidden.
             source = doc.pop("_page_source", None)
-            if _needs_variant(doc, want):
-                if source is not None:
-                    await asyncio.to_thread(_materialize, doc, want, source, doc["final_url"])
-                elif doc["cached"] and doc["backend"] != "arxiv-html":
-                    await asyncio.to_thread(self._cached_variant, doc, canon, want)
+            if source is not None and _needs_variant(doc, want):
+                await asyncio.to_thread(_materialize, doc, want, source, doc["final_url"])
             doc["url"] = url
             cache_focus = not doc.pop("_no_store", False) and not fresh
             if view["objective"]:
