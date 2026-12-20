@@ -26,7 +26,7 @@ from .net import FetchError, Fetcher, Response, retry_after_seconds
 from .render import Crawl4AI, RenderError
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
-    merge_rrf, result, scoped, site_query as _site_query,
+    backfill_publication, merge_rrf, result, scoped, site_query as _site_query,
 )
 
 # Re-export the original helpers and error types alongside the service facade.
@@ -350,7 +350,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
     ) -> dict:
         scope = SiteScope.parse(query)
         route, merged, seen = [], [], {}
-        failed_engines: set[str] = set()  # any SearXNG engine failure: makes the outcome degraded
+        engine_failed = False
         refused: set[str] = set()  # engines that refused our IP: DDGS must not hit them again
         errors: list[SearchError] = []
 
@@ -360,9 +360,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                     seen[r["canonical_url"]] = r
                     merged.append(r)
                 else:  # the same story from another backend may carry the date the first lacked
-                    for k in ("published_at", "publisher"):
-                        if not old.get(k) and r.get(k):
-                            old[k] = r[k]
+                    backfill_publication(old, r)
 
         # Fast primary general search via Keenable (official keyless public API or optional free-tier
         # API key) with rich query-focused excerpts (~300-450ms). Seamlessly falls back to SearXNG
@@ -410,8 +408,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                 step = {"backend": "searxng", "ms": ms(t), "results": len(rows)}
                 if unresponsive:
                     step["unresponsive_engines"] = unresponsive
+                    engine_failed = True
                     # "bing news: CAPTCHA" -> "bing", the name DDGS uses for the same upstream
-                    failed_engines = {u.split(":", 1)[0].strip().removesuffix(" news") for u in unresponsive}
                     refused = {u.split(":", 1)[0].strip().removesuffix(" news") for u in unresponsive if REFUSAL.search(u)}
                 route.append(step)
                 if news and not rows and unresponsive and backend == "auto":
@@ -455,7 +453,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         for i, r in enumerate(results, 1):
             r["rank"] = i
         res = {"query": query, "results": results, "route": route}
-        trouble = bool(errors or failed_engines)
+        trouble = engine_failed or bool(errors)
         if results:
             res["outcome"] = "degraded" if trouble else "ok"
         elif not trouble:
