@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
 from retrieval import content, excerpts, multihop, scholar, service_read, wiki
 from retrieval.config import Settings
 from retrieval.net import Response

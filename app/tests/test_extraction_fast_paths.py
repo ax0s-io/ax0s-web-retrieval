@@ -5,6 +5,7 @@ from collections import OrderedDict
 
 import lxml.html
 import pytest
+
 from retrieval import content, service_read
 
 URL = "https://example.org/story/"
