@@ -307,7 +307,8 @@ def test_unusable_cached_docs_leave_wiki_ready_and_batch_paths_open(tmp_path, mo
             svc.cache.set("doc", url, doc, 60)
         batches = []
 
-        async def batch(fetcher, titles, *args):
+        async def batch(fetcher, titles, *args, include_links):
+            assert not include_links
             batches.append(titles)
             return {title.lower(): {"excerpts": [title], "excerpt_matched": True} for title in titles}
 

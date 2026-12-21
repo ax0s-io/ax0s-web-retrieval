@@ -11,7 +11,9 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -40,7 +42,12 @@ class Cache:
             self.misses += 1
             return None
         self.hits += 1
-        return json.loads(zlib.decompress(row[0]))
+        value = json.loads(zlib.decompress(row[0]))
+        if ns == "doc" and isinstance(value, dict):
+            for name, text in (value.get("variants") or {}).items():
+                if text is True:
+                    value["variants"][name] = value["content"]
+        return value
 
     def present(self, ns: str, keys: list[str]) -> set[str]:
         """Return the subset of keys currently unexpired in `ns` without decompressing or counting misses."""
@@ -61,6 +68,11 @@ class Cache:
     def set(self, ns: str, key: str, value: Any, ttl: float) -> None:
         if ttl <= 0:
             return
+        # Only the serialized copy aliases identical text. None still means not extracted.
+        if ns == "doc" and isinstance(value, dict) and value.get("variants"):
+            variants = {k: True if v is not None and v == value.get("content") else v
+                        for k, v in value["variants"].items()}
+            value = {**value, "variants": variants}
         blob = zlib.compress(json.dumps(value, ensure_ascii=False).encode(), 1)
         now = time.time()
         with self.lock:
@@ -69,22 +81,38 @@ class Cache:
                 (f"{self.version}:{ns}:{key}", blob, now + ttl, now),
             )
 
+    def _reclaim(self, *, full: bool = False) -> None:
+        # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait
+        # for external readers to release WAL snapshots while holding our lock.
+        self.db.execute("pragma incremental_vacuum" if full else "pragma incremental_vacuum(2048)").fetchall()
+        self.db.execute("pragma busy_timeout=0").fetchone()
+        try:
+            self.db.execute("pragma wal_checkpoint(truncate)").fetchone()
+        finally:
+            self.db.execute("pragma busy_timeout=5000").fetchone()
+
+    def clear(self) -> int:
+        with self.lock:
+            n = self.db.execute("delete from kv").rowcount
+            if n or self.db.execute("pragma freelist_count").fetchone()[0]:
+                self._reclaim(full=True)
+            return n
+
     def purge(self) -> int:
-        """Drop expired rows, then the oldest rows while the file is over its size budget."""
+        """Drop expired rows, then the oldest rows while live data exceeds the budget."""
         with self.lock:
             n = self.db.execute("delete from kv where expires < ?", (time.time(),)).rowcount
-            if n:
-                self.db.execute("pragma incremental_vacuum(200)")
-            size = os.path.getsize(self.path)
-            if size > self.max_bytes:
+            # Count live pages including the WAL, not free space waiting for vacuum.
+            free = self.db.execute("pragma freelist_count").fetchone()[0]
+            pages = self.db.execute("pragma page_count").fetchone()[0]
+            if (pages - free) * self.db.execute("pragma page_size").fetchone()[0] > self.max_bytes:
                 total = self.db.execute("select count(*) from kv").fetchone()[0]
-                drop = max(1, total // 4)
                 n += self.db.execute(
-                    "delete from kv where k in (select k from kv order by created limit ?)", (drop,)
+                    "delete from kv where k in (select k from kv order by created limit ?)", (max(1, total // 4),)
                 ).rowcount
-                self.db.execute("pragma wal_checkpoint(truncate)")
-                self.db.execute("vacuum")
-        return n
+            if n or free:  # Bound each sweep unless the entire cache is empty.
+                self._reclaim(full=self.db.execute("select 1 from kv limit 1").fetchone() is None)
+            return n
 
     def stats(self) -> dict:
         with self.lock:
@@ -101,6 +129,12 @@ class Cache:
         }
 
 
+@dataclass(slots=True)
+class _Flight:
+    task: asyncio.Task
+    shared: bool = False
+
+
 class SingleFlight:
     """Concurrent callers with the same key share one execution.
 
@@ -108,19 +142,25 @@ class SingleFlight:
     """
 
     def __init__(self):
-        self.inflight: dict[str, asyncio.Task] = {}
+        self.inflight: dict[Hashable, _Flight] = {}
 
-    async def do(self, key: str, fn: Callable[[], Awaitable[Any]]) -> tuple[Any, bool]:
-        task = self.inflight.get(key)
-        shared = task is not None
-        if task is None:
-            task = asyncio.create_task(fn())
-            self.inflight[key] = task
+    async def do(self, key: Hashable, fn: Callable[[], Awaitable[Any]], *, copy_shared: bool = False) -> tuple[Any, bool]:
+        flight = self.inflight.get(key)
+        joined = flight is not None
+        if not joined:
+            flight = _Flight(asyncio.create_task(fn()))
+            self.inflight[key] = flight
 
             def done(t: asyncio.Task, key=key):
                 self.inflight.pop(key, None)
                 if not t.cancelled():
                     t.exception()  # mark retrieved; callers still see it
 
-            task.add_done_callback(done)
-        return await asyncio.shield(task), shared
+            flight.task.add_done_callback(done)
+        else:
+            # Sticky even after cancellation: the first caller to wake must copy too.
+            flight.shared = True
+        value = await asyncio.shield(flight.task)
+        if copy_shared and flight.shared:
+            value = deepcopy(value)
+        return value, joined

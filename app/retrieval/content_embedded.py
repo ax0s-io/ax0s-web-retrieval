@@ -6,7 +6,7 @@ import re
 import lxml.html
 
 from .content_formats import text_len
-from .content_page import HTML_SPACE, _strip_chrome, parse_tree
+from .content_page import HTML_SPACE, _script_json, _strip_chrome, parse_tree
 
 STATE_ASSIGNMENT = re.compile(r"^(?:window\.)?__(?:INITIAL_STATE|NUXT)__\s*=\s*")
 ARTICLE_ARRAY_FIELDS = ("articleBody", "paragraphs", "body", "content")
@@ -76,11 +76,7 @@ def _state_article(tree: lxml.html.HtmlElement, thin_chars: int) -> str:
         elif script.get("type") != "application/json":
             continue
         remaining -= len(raw)
-        try:
-            data = json.loads(raw)
-        except (ValueError, RecursionError):
-            continue
-        for obj, named in _article_nodes(data):
+        for obj, named in _article_nodes(_script_json(raw)):
             if paragraphs := _article_paragraphs(obj, thin_chars, named):
                 return paragraphs
             body = obj.get("articleBody")
@@ -113,11 +109,7 @@ def _extract_embedded_json(tree: lxml.html.HtmlElement, thin_chars: int = 200) -
         raw = (sc.text or "").strip()
         if not raw or len(raw) > 500_000:
             continue
-        try:
-            data = json.loads(raw)
-        except (ValueError, RecursionError):
-            continue
-        stack = [data]
+        stack = [_script_json(raw)]
         while stack:
             obj = stack.pop()
             if isinstance(obj, list):
@@ -150,10 +142,7 @@ def _extract_embedded_json(tree: lxml.html.HtmlElement, thin_chars: int = 200) -
     # 2. Next.js __NEXT_DATA__ payload
     nd = tree.xpath(".//script[@id='__NEXT_DATA__' and not(@src)]")
     if nd and (raw := (nd[0].text or "").strip()) and len(raw) <= 2_000_000:
-        try:
-            payload = json.loads(raw)
-        except (ValueError, RecursionError):
-            payload = None
+        payload = _script_json(raw)
         if isinstance(payload, dict) and isinstance(payload.get("props"), dict):
             page_props = payload["props"].get("pageProps")
             for obj, named in _article_nodes(page_props):

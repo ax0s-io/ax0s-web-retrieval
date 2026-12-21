@@ -60,15 +60,44 @@ def _clean_query(query: str) -> str:
     return " ".join(q.split())[:180]
 
 
-async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dict]:
-    url = f"{OPENALEX_API}?{urlencode({'search': clean_q, 'per-page': 4})}"
+async def _get_json(fetcher: Fetcher, url: str, timeout: float):
     try:
         r = await fetcher.get(url, timeout=timeout, retries=0, paced=False, headers=HEADERS, exclusive_host=False)
-        if r.status != 200:
-            return []
-        data = json.loads(r.body)
+        return json.loads(r.body) if r.status == 200 else {}
     except Exception:
-        return []
+        return {}
+
+
+def _paper_url(url: str) -> str | None:
+    if not url.startswith(("http://", "https://")):
+        return None
+    try:
+        return normalize(url)
+    except URLRejected:
+        return None
+
+
+def _add_paper(out, backend, url, canon, title, meta, abstract, year=None):
+    body = f"{meta}\n{abstract}".strip() if abstract else meta
+    if not body:
+        return
+    out.append({
+        "url": url,
+        "canonical_url": canon,
+        "title": title,
+        "snippet": body[:320],
+        "source": host_of(canon).removeprefix("www."),
+        "published_at": f"{year}-01-01T00:00:00+00:00" if year else None,
+        "backend": backend,
+        "engines": [backend],
+        "excerpts": [body] if abstract else [],
+        "excerpt_matched": bool(abstract),
+    })
+
+
+async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dict]:
+    url = f"{OPENALEX_API}?{urlencode({'search': clean_q, 'per-page': 4})}"
+    data = await _get_json(fetcher, url, timeout)
     out: list[dict] = []
     for w in data.get("results") or []:
         title = (w.get("display_name") or w.get("title") or "").strip()
@@ -77,11 +106,7 @@ async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
         oa = (w.get("open_access") or {}).get("oa_url")
         prim = ((w.get("primary_location") or {}).get("landing_page_url")) or w.get("doi")
         raw_url = oa or prim or w.get("id") or ""
-        if not raw_url.startswith(("http://", "https://")):
-            continue
-        try:
-            canon = normalize(raw_url)
-        except URLRejected:
+        if not (canon := _paper_url(raw_url)):
             continue
         authors = [
             ((a.get("author") or {}).get("display_name") or "").strip()
@@ -93,44 +118,20 @@ async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
         cited = w.get("cited_by_count")
         abstract = _decode_inverted_abstract(w.get("abstract_inverted_index")).strip()
         meta = " | ".join(p for p in [authors_s, venue, str(year) if year else "", f"cited {cited}" if cited is not None else ""] if p)
-        body = f"{meta}\n{abstract}".strip() if abstract else meta
-        if not body:
-            continue
-        out.append({
-            "url": raw_url,
-            "canonical_url": canon,
-            "title": title,
-            "snippet": body[:320],
-            "source": host_of(canon).removeprefix("www."),
-            "published_at": f"{year}-01-01T00:00:00+00:00" if year else None,
-            "backend": "openalex",
-            "engines": ["openalex"],
-            "excerpts": [body] if abstract else [],
-            "excerpt_matched": bool(abstract),
-        })
+        _add_paper(out, "openalex", raw_url, canon, title, meta, abstract, year)
     return out
 
 
 async def _query_crossref(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dict]:
     url = f"{CROSSREF_API}?{urlencode({'query': clean_q, 'rows': 4})}"
-    try:
-        r = await fetcher.get(url, timeout=timeout, retries=0, paced=False, headers=HEADERS, exclusive_host=False)
-        if r.status != 200:
-            return []
-        data = json.loads(r.body)
-    except Exception:
-        return []
+    data = await _get_json(fetcher, url, timeout)
     out: list[dict] = []
     for item in ((data.get("message") or {}).get("items") or []):
         titles = item.get("title") or []
         title = (titles[0] if titles else "").strip()
         doi = (item.get("DOI") or "").strip()
         raw_url = (item.get("URL") or (f"https://doi.org/{doi}" if doi else "")).strip()
-        if not title or not raw_url.startswith(("http://", "https://")):
-            continue
-        try:
-            canon = normalize(raw_url)
-        except URLRejected:
+        if not title or not (canon := _paper_url(raw_url)):
             continue
         authors = []
         for a in (item.get("author") or [])[:6]:
@@ -151,21 +152,7 @@ async def _query_crossref(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
                 str(year) if year else "",
             ] if p
         )
-        body = f"{meta}\n{abstract}".strip() if abstract else meta
-        if not body:
-            continue
-        out.append({
-            "url": raw_url,
-            "canonical_url": canon,
-            "title": title,
-            "snippet": body[:320],
-            "source": host_of(canon).removeprefix("www."),
-            "published_at": f"{year}-01-01T00:00:00+00:00" if year else None,
-            "backend": "crossref",
-            "engines": ["crossref"],
-            "excerpts": [body] if abstract else [],
-            "excerpt_matched": bool(abstract),
-        })
+        _add_paper(out, "crossref", raw_url, canon, title, meta, abstract, year)
     return out
 
 
@@ -178,8 +165,7 @@ async def _query_pmc(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dic
 
     async def request(endpoint, **params):
         url = f"{endpoint}?{urlencode(dict(db='pmc', retmode='json', **params))}"
-        r = await fetcher.get(url, timeout=timeout, retries=0, paced=False, headers=HEADERS, exclusive_host=False)
-        return json.loads(r.body) if r.status == 200 else {}
+        return await _get_json(fetcher, url, timeout)
 
     # ESearch IDs alone are not evidence. Batch the summaries under the original time budget.
     try:
@@ -204,26 +190,9 @@ async def _query_pmc(fetcher: Fetcher, clean_q: str, timeout: float) -> list[dic
         date = (item.get("pubdate") or item.get("epubdate") or "").strip()
         meta = " | ".join(filter(None, (authors, venue, date)))
         abstract = " ".join((item.get("abstract") or item.get("summary") or "").split())[:1200]
-        body = f"{meta}\n{abstract}".strip()
-        if not title or not body:
-            continue
         raw_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{sid}/"
-        try:
-            canon = normalize(raw_url)
-        except URLRejected:
-            continue
-        out.append({
-            "url": raw_url,
-            "canonical_url": canon,
-            "title": title,
-            "snippet": body[:320],
-            "source": "pmc.ncbi.nlm.nih.gov",
-            "published_at": None,
-            "backend": "pmc",
-            "engines": ["pmc"],
-            "excerpts": [body] if abstract else [],
-            "excerpt_matched": bool(abstract),
-        })
+        if title and (meta or abstract) and (canon := _paper_url(raw_url)):
+            _add_paper(out, "pmc", raw_url, canon, title, meta, abstract)
     return out
 
 

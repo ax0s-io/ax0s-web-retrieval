@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import content
 from .net import FetchError, Fetcher
+from .search import _ranked_keywords
 from .urls import normalize
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
@@ -83,7 +84,7 @@ CELL_ATTR = (
     r"""\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'|]+)"""
 )
 RE_CELL_ATTRS = re.compile(rf"^{CELL_ATTR}(?:\s+{CELL_ATTR})*\s*\|", re.I)
-RE_FILE = re.compile(r"\[\[(?:File|Image|Category):[^\]]*(?:\[\[[^\]]*\]\][^\]]*)*\]\]", re.I)
+
 RE_WIKILINK = re.compile(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]")
 RE_EXTLINK = re.compile(r"\[https?://\S+\s+([^\]]+)\]|\[https?://\S+\]")
 RE_HTML_TAG = re.compile(
@@ -184,23 +185,15 @@ def extract_entity_queries(query: str, limit: int = 3) -> list[str]:
     return cands[:limit]
 
 
+def _cirrus_text(query: str) -> str:
+    # Split hyphenated year ranges ("1818-1880" -> "1818 1880") so CirrusSearch matches en-dash ranges.
+    return re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
+
+
 def cirrus_query(query: str, limit: int = 7) -> str:
     """Compact entity/keyword query for Wikipedia CirrusSearch (drops question/date filler words
     that break CirrusSearch's implicit AND matching)."""
-    # Split hyphenated year ranges ("1818-1880" -> "1818 1880") so CirrusSearch matches en-dash ranges.
-    q_norm = re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
-    words = re.findall(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", q_norm, re.U)
-    scored = []
-    seen: set[str] = set()
-    for idx, w in enumerate(words):
-        wl = w.lower().strip("'’-")
-        if not wl or len(wl) < 2 or wl in CIRRUS_FILLER or wl in content.STOP or wl in seen:
-            continue
-        seen.add(wl)
-        salience = 2 if (w[0].isupper() and idx > 0) or any(c.isdigit() for c in w) else (1 if len(wl) >= 6 else 0)
-        scored.append((salience, idx, w))
-    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:limit], key=lambda x: x[1])
-    return " ".join(w for _, _, w in chosen)
+    return " ".join(_ranked_keywords(_cirrus_text(query), limit, CIRRUS_FILLER))
 
 
 def wikipedia_title_from_url(url: str) -> str | None:
@@ -559,21 +552,20 @@ def _title_key(title: str) -> str:
 
 def _parse_pages(
     raw_json: bytes, objective: str, excerpt_chars: int, *, objectives: dict[str, str] | None = None,
+    revisions: dict | None = None, include_links: bool = True,
 ) -> list[dict]:
     try:
         data = json.loads(raw_json)
     except ValueError:
         return []
+    if revisions is None:
+        revisions = {}
     qdata = data.get("query") or {}
     by_title = {_title_key(k): v for k, v in (objectives or {}).items()}
     # Preserve Wikipedia redirect aliases (e.g. "James Brain" -> "Jimmy Brain",
     # "Anna Yuryevna Netrebko" -> "Anna Netrebko", "Kamaʻehuakanaloa" -> "Kamaʻehuakanaloa Seamount").
     aliases_by_to: dict[str, list[str]] = {}
-    for red in qdata.get("redirects") or []:
-        src, dst = (red.get("from") or "").strip(), (red.get("to") or "").strip()
-        if src and dst:
-            aliases_by_to.setdefault(dst, []).append(src)
-    for norm in qdata.get("normalized") or []:
+    for norm in [*(qdata.get("redirects") or []), *(qdata.get("normalized") or [])]:
         src, dst = (norm.get("from") or "").strip(), (norm.get("to") or "").strip()
         if src and dst:
             aliases_by_to.setdefault(dst, []).append(src)
@@ -589,26 +581,32 @@ def _parse_pages(
         url = pg.get("fullurl") or (f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}" if title else "")
         if not title or not url:
             continue
-        wt = (((pg.get("revisions") or [{}])[0].get("slots") or {}).get("main") or {}).get("content") or ""
-        if not wt or len(wt) < 80:
+        revision = (pg.get("revisions") or [{}])[0]
+        wt = ((revision.get("slots") or {}).get("main") or {}).get("content") or ""
+        if len(wt) < 80:
+            continue
+        try:
+            canon = normalize(url)
+        except ValueError:
+            canon = url
+        # Walk backwards through normalization and redirect chains, preferring the resolved title.
+        names = [title]
+        for name in names:
+            names.extend(a for a in aliases_by_to.get(name, ()) if a not in names)
+        focus = next((by_title[k] for k in map(_title_key, names) if k in by_title), objective) if by_title else objective
+        # All lanes of one search share this memo. Old fixtures may omit ids.
+        key = (pg.get("pageid") or canon, revision.get("revid") or wt, focus)
+        if key in revisions:
+            if prior := revisions[key]:
+                aliases = [n for n in names if n != prior["wiki_title"]]
+                prior["wiki_aliases"] = list(dict.fromkeys([*prior["wiki_aliases"], *aliases]))
             continue
         is_disambig = bool(RE_DISAMBIG.search(wt[:1200]))
         body = _article_body(wt)
-        links = _body_links(body)
         cleaned = _clean_body(body)
         if not cleaned:
+            revisions[key] = None
             continue
-        focus = objective
-        if by_title:
-            # MediaWiki may normalize a request before redirecting it. Prefer the
-            # resolved title, then walk back through redirect and normalization sources.
-            names = [title]
-            for name in names:
-                key = _title_key(name)
-                if key in by_title:
-                    focus = by_title[key]
-                    break
-                names.extend(a for a in aliases_by_to.get(name, ()) if a not in names)
         focused, matched, cov = content.focus_with_coverage(cleaned, focus, excerpt_chars, include_lead=True)
         # Compute predicate coverage: fraction of NON-title content tokens (plus ALL codes/numbers)
         # from the query that appear in the focused excerpt. Prevents false early-commit when a
@@ -616,20 +614,10 @@ def _parse_pages(
         title_toks = set(content.tokens(title))
         obj_toks = [w for w in content.tokens(focus) if w not in CIRRUS_FILLER]
         pred_toks = {w for w in obj_toks if w not in title_toks and (len(w) >= 4 or any(c.isdigit() for c in w))}
-        ex_toks = set(content.tokens(focused))
-        ex_stems = {content._stem(w) for w in ex_toks if len(w) >= 6}
-        if pred_toks:
-            pred_hits = sum(
-                1 for w in pred_toks
-                if w in ex_toks or (len(w) >= 6 and content._stem(w) in ex_stems)
-            )
-            pred_cov = pred_hits / len(pred_toks)
-            # Every numeric token / year / alphanumeric identifier in pred_toks must appear verbatim
-            # (prevents generic pages like "Lunar New Year" early-committing for "Lunar New Year 2023").
-            codes = [w for w in pred_toks if any(c.isdigit() for c in w)]
-            if any(c not in ex_toks and c not in focused.lower() for c in codes):
-                pred_cov = 0.0
-        else:
+        pred_cov = content._salient_coverage(focused, pred_toks) if pred_toks else 0.0
+        # A missing year or identifier vetoes otherwise strong predicate coverage.
+        codes = [w for w in pred_toks if any(c.isdigit() for c in w)]
+        if any(code not in focused.lower() for code in codes):
             pred_cov = 0.0
         tl = title.lower()
         obj_l = focus.lower()
@@ -640,17 +628,13 @@ def _parse_pages(
         # Concise snippet from the opening lead paragraph
         paras = [p.strip() for p in cleaned.split("\n\n") if len(p.strip()) >= 40 and not p.startswith("#")]
         snippet = paras[0][:300] if paras else cleaned[:300]
-        try:
-            canon = normalize(url)
-        except Exception:
-            canon = url
-        out.append({
+        revisions[key] = {
             "url": url,
             "canonical_url": canon,
             "title": f"{title} - Wikipedia",
             "wiki_title": title,
-            "wiki_aliases": aliases_by_to.get(title, []),
-            "_wiki_links": links,
+            "wiki_aliases": names[1:],
+            "_wiki_links": _body_links(body) if include_links else [],
             "snippet": snippet,
             "source": "en.wikipedia.org",
             "published_at": None,
@@ -664,12 +648,17 @@ def _parse_pages(
             "wiki_disambig": is_disambig,
             "wiki_generic": is_generic_list,
             "full_text": cleaned,
-        })
+        }
+        out.append(revisions[key])
     return out
 
 
 async def _wiki_query(fetcher: Fetcher, params: dict, timeout: float = 1.6) -> bytes | None:
     from urllib.parse import urlencode
+    params = {
+        "action": "query", "prop": "revisions|info", "rvprop": "ids|content", "rvslots": "main",
+        "inprop": "url", "redirects": 1, "format": "json", "formatversion": 2, **params,
+    }
     url = f"{WIKI_API}?{urlencode(params)}"
     try:
         r = await fetcher.get(
@@ -889,23 +878,33 @@ def cirrus_relaxed_query(query: str, limit: int = 4) -> str:
     """Compact high-IDF subset (top 3-4 distinctive terms/entities) so Wikipedia CirrusSearch's
     implicit AND does not drop relevant articles when a multi-clue query mixes clues from
     multiple sources."""
-    q_norm = re.sub(r"\b(\d{4})[–-](\d{4})\b", r"\1 \2", query)
-    words = re.findall(r"[^\W_](?:[^\W_]|['’-])*[^\W_]|[^\W_]{2,}", q_norm, re.U)
-    scored = []
-    seen: set[str] = set()
-    for idx, w in enumerate(words):
-        wl = w.lower().strip("'’-")
-        if not wl or len(wl) < 3 or wl in CIRRUS_FILLER or wl in content.STOP or wl in RELAXED_GENERIC or wl in seen:
-            continue
-        seen.add(wl)
-        is_cap = w[0].isupper() and idx > 0
-        is_num = any(c.isdigit() for c in w)
-        salience = (3 if is_cap else 0) + (2 if is_num else 0) + (2 if len(wl) >= 8 else (1 if len(wl) >= 6 else 0))
-        scored.append((salience, idx, w))
-    if len(scored) < 2:
-        return ""
-    chosen = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:limit], key=lambda x: x[1])
-    return " ".join(w for _, _, w in chosen)
+    return " ".join(_ranked_keywords(_cirrus_text(query), limit, CIRRUS_FILLER | RELAXED_GENERIC, relaxed=True))
+
+
+def _wiki_names(row: dict) -> list[str]:
+    return [row.get("wiki_title") or "", *(row.get("wiki_aliases") or [])]
+
+
+def _entity_terms(entities: list[str]) -> list[tuple[str, set[str]]]:
+    return [(e.lower(), set(content.tokens(e))) for e in entities]
+
+
+def _matches_entity(names: list[str], terms: list[tuple[str, set[str]]], focus_tokens: set[str] | None = None) -> bool:
+    """Early acceptance requires a focus hit even when there is no explicit entity to rank."""
+    for name in names:
+        tokens = set(content.tokens(name))
+        if focus_tokens is not None:
+            if tokens.isdisjoint(focus_tokens):
+                continue
+            if not terms:
+                return True
+        lower = name.lower()
+        for entity, words in terms:
+            if entity in lower or (words and words <= tokens):
+                return True
+            if tokens and tokens <= words and (len(tokens) >= 2 or len(name) >= 5):
+                return True
+    return False
 
 
 async def search_wikipedia(
@@ -916,6 +915,7 @@ async def search_wikipedia(
     *,
     timeout: float = 1.6,
     early_accept=None,
+    include_links: bool = False,
 ) -> list[dict]:
     """Run parallel entity prefixsearch + compact/quoted CirrusSearch on Wikipedia's official API,
     returning ranked Wikipedia results with full focused excerpts already attached.
@@ -934,106 +934,37 @@ async def search_wikipedia(
     cq_relaxed = cirrus_relaxed_query(eff_q, limit=4) if len(eff_q.split()) >= 5 else ""
     sr_limit = 5 if is_site_wiki else 3
 
-    fast_tasks: set[asyncio.Task] = set()
-    tasks: list[asyncio.Task] = []
+    tasks = []
+    exact = None
+
+    def launch(**params):
+        task = asyncio.create_task(_wiki_query(fetcher, params, timeout=timeout))
+        tasks.append(task)
+        return task
+
     if entities:
-        # 1. Exact-title batch lookup (~68ms): resolves exact entity articles + redirects in ONE
-        # HTTP/2 call, including numeric titles like "66 Maja" and redirects like "James Brain".
-        t_exact = asyncio.create_task(_wiki_query(fetcher, {
-            "action": "query",
-            "titles": "|".join(entities),
-            "prop": "revisions|info",
-            "rvprop": "content",
-            "rvslots": "main",
-            "inprop": "url",
-            "redirects": 1,
-            "format": "json",
-            "formatversion": 2,
-        }, timeout=timeout))
-        tasks.append(t_exact)
-        fast_tasks.add(t_exact)
-        # 2. Prefixsearch on primary entity (~130ms) catches partial/suffixed titles.
-        t_pre = asyncio.create_task(_wiki_query(fetcher, {
-            "action": "query",
-            "generator": "prefixsearch",
-            "gpssearch": entities[0],
-            "gpslimit": 2,
-            "prop": "revisions|info",
-            "rvprop": "content",
-            "rvslots": "main",
-            "inprop": "url",
-            "redirects": 1,
-            "format": "json",
-            "formatversion": 2,
-        }, timeout=timeout))
-        tasks.append(t_pre)
+        exact = launch(titles="|".join(entities))
+        launch(generator="prefixsearch", gpssearch=entities[0], gpslimit=2)
+    primary = entities[0].lower() if entities else ""
     if cq_quoted:
-        tasks.append(asyncio.create_task(_wiki_query(fetcher, {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": cq_quoted,
-            "gsrlimit": sr_limit,
-            "prop": "revisions|info",
-            "rvprop": "content",
-            "rvslots": "main",
-            "inprop": "url",
-            "redirects": 1,
-            "format": "json",
-            "formatversion": 2,
-        }, timeout=timeout)))
-    if cq and (not entities or cq.lower() != entities[0].lower()):
-        tasks.append(asyncio.create_task(_wiki_query(fetcher, {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": cq,
-            "gsrlimit": sr_limit,
-            "prop": "revisions|info",
-            "rvprop": "content",
-            "rvslots": "main",
-            "inprop": "url",
-            "redirects": 1,
-            "format": "json",
-            "formatversion": 2,
-        }, timeout=timeout)))
-    if cq_relaxed and cq_relaxed.lower() != (cq or "").lower() and (not entities or cq_relaxed.lower() != entities[0].lower()):
-        tasks.append(asyncio.create_task(_wiki_query(fetcher, {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": cq_relaxed,
-            "gsrlimit": 3,
-            "prop": "revisions|info",
-            "rvprop": "content",
-            "rvslots": "main",
-            "inprop": "url",
-            "redirects": 1,
-            "format": "json",
-            "formatversion": 2,
-        }, timeout=timeout)))
+        launch(generator="search", gsrsearch=cq_quoted, gsrlimit=sr_limit)
+    if cq and cq.lower() != primary:
+        launch(generator="search", gsrsearch=cq, gsrlimit=sr_limit)
+    if cq_relaxed and cq_relaxed.lower() not in (primary, (cq or "").lower()):
+        launch(generator="search", gsrsearch=cq_relaxed, gsrlimit=3)
     if not tasks:
         return []
 
-    ent_toks_list = [set(content.tokens(e)) for e in entities]
-    ent_lowers = [e.lower() for e in entities]
-
-    def _matches_entity(row: dict) -> bool:
-        names = [row.get("wiki_title") or "", *(row.get("wiki_aliases") or [])]
-        for nm in names:
-            nml = nm.lower()
-            ntoks = set(content.tokens(nm))
-            for el, et in zip(ent_lowers, ent_toks_list):
-                if el in nml or (et and et.issubset(ntoks)) or (ntoks and ntoks.issubset(et) and (len(ntoks) >= 2 or len(nm) >= 5)):
-                    return True
-        return False
-
+    terms = _entity_terms(entities)
     merged: dict[str, dict] = {}
-    order: list[str] = []
+    revisions = {}
     pending = set(tasks)
 
     def current_results() -> list[dict]:
-        res = [merged[c] for c in order]
+        res = list(merged.values())
         res.sort(key=lambda r: (
             1 if (r.get("wiki_disambig") or r.get("wiki_generic")) else 0,
-            0 if _matches_entity(r) else 1,
+            0 if _matches_entity(_wiki_names(r), terms) else 1,
             -float(r.get("wiki_pred_coverage", 0.0)),
             -float(r.get("wiki_coverage", 0.0)),
         ))
@@ -1048,20 +979,17 @@ async def search_wikipedia(
                 except Exception:
                     body = None
                 if isinstance(body, (bytes, bytearray)):
-                    for row in await asyncio.to_thread(_parse_pages, body, objective, excerpt_chars):
-                        c = row["canonical_url"]
-                        if c not in merged:
-                            merged[c] = row
-                            order.append(c)
-                        elif row.get("wiki_aliases"):
-                            existing = merged[c].setdefault("wiki_aliases", [])
-                            for al in row["wiki_aliases"]:
-                                if al not in existing:
-                                    existing.append(al)
+                    rows = await asyncio.to_thread(
+                        _parse_pages, body, objective, excerpt_chars, revisions=revisions, include_links=include_links,
+                    )
+                    for row in rows:
+                        prior = merged.setdefault(row["canonical_url"], row)
+                        if prior is not row:
+                            prior["wiki_aliases"] = list(dict.fromkeys([*prior["wiki_aliases"], *row["wiki_aliases"]]))
             # Check early_accept as soon as the ~68ms exact-title batch lands (or any later task),
             # immediately cancelling slower prefixsearch / CirrusSearch once an authoritative hit
             # passes all grounding & predicate checks.
-            if early_accept is not None and merged and not (fast_tasks & pending):
+            if early_accept is not None and merged and exact not in pending:
                 cur = current_results()
                 if early_accept(cur):
                     return cur
@@ -1075,12 +1003,12 @@ async def search_wikipedia(
     # "speaker of Y", "founder of Z"), follow the infobox entity in one ~68ms batch call (finishes
     # well before SearXNG returns, adding 0ms wall time while unlocking 2-hop FreshQA/FRAMES facts).
     if res and (hops := hop_targets_from_wiki(query, res)):
-        hop_map = await fetch_wikipedia_titles(fetcher, hops, objective, excerpt_chars, timeout=min(1.0, timeout))
+        hop_map = await fetch_wikipedia_titles(fetcher, hops, objective, excerpt_chars, timeout=min(1.0, timeout),
+                                               include_links=include_links)
         for row in hop_map.values():
             c = row.get("canonical_url")
             if c and c not in merged:
                 merged[c] = row
-                order.append(c)
         res = current_results()
     return res
 
@@ -1093,27 +1021,21 @@ async def fetch_wikipedia_titles(
     *,
     timeout: float = 1.5,
     objectives: dict[str, str] | None = None,
+    include_links: bool = True,
 ) -> dict[str, dict]:
-    """Batch-fetch up to four articles. Resolved titles or request aliases may override objective."""
+    """Fetch at most four articles, keyed by canonical URL, title and redirect aliases."""
     clean_titles = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))[:4]
     if not clean_titles:
         return {}
-    body = await _wiki_query(fetcher, {
-        "action": "query",
-        "titles": "|".join(clean_titles),
-        "prop": "revisions|info",
-        "rvprop": "content",
-        "rvslots": "main",
-        "inprop": "url",
-        "redirects": 1,
-        "format": "json",
-        "formatversion": 2,
-    }, timeout=timeout)
+    body = await _wiki_query(fetcher, {"titles": "|".join(clean_titles)}, timeout=timeout)
     if not body:
         return {}
     out: dict[str, dict] = {}
-    for row in await asyncio.to_thread(_parse_pages, body, objective, excerpt_chars, objectives=objectives):
+    rows = await asyncio.to_thread(
+        _parse_pages, body, objective, excerpt_chars, objectives=objectives, include_links=include_links,
+    )
+    for row in rows:
         out[row["canonical_url"]] = row
-        if wt := row.get("wiki_title"):
-            out[wt.lower().replace(" ", "_")] = row
+        for name in [row["wiki_title"], *row["wiki_aliases"]]:
+            out[name.lower().replace(" ", "_")] = row
     return out

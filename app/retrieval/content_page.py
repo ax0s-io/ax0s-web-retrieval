@@ -9,7 +9,8 @@ import lxml.html
 from .content_formats import BLANKS, _is_prose_block, decode_html
 
 XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
-XML_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
+XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
@@ -23,9 +24,9 @@ META_DATE_KEYS = (
 # Page chrome that never carries the evidence: dropped before the whole-page conversion.
 # Note: <form> is NOT dropped unconditionally because ASP.NET WebForms wraps the entire <body> in
 # one <form>; small sign-up/search forms are stripped separately below.
+CHROME_TAGS = ("script", "style", "noscript", "svg", "template", "iframe", "nav", "footer", "aside")
 CHROME = (
-    "//script|//style|//noscript|//svg|//template|//iframe|//nav|//footer|//aside"
-    "|//*[@role='navigation' or (@role='banner' and not(self::header)) or @role='contentinfo' or @aria-hidden='true' or @hidden]"
+    "//*[@role='navigation' or (@role='banner' and not(self::header)) or @role='contentinfo' or @aria-hidden='true' or @hidden]"
     "|//a[contains(concat(' ', @class, ' '), ' headerlink ') or normalize-space()='¶']"  # heading permalinks
 )
 # Small cookie/consent banners and div-based site chrome (sidebars, nav menus, related posts,
@@ -50,7 +51,10 @@ CHROME_TOKEN_RE = re.compile(
 
 
 def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
-    cleaned = XML_CTRL.sub("", XML_DECLARATION.sub("", decode_html(html), count=1))
+    cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
+    # str membership uses native character searches, faster than a regex scan on clean HTML.
+    if any(ch in cleaned for ch in _CONTROLS):
+        cleaned = XML_CTRL.sub("", cleaned)
     try:
         return lxml.html.fromstring(
             cleaned,
@@ -60,11 +64,18 @@ def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
         return None
 
 
+def _script_json(raw: str):
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
 def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     """Fast metadata extraction directly from a parsed lxml tree (~0.3ms vs ~28ms for htmldate)."""
     title = author = date = sitename = desc = canonical = None
     metas: dict[str, str] = {}
-    for el in tree.xpath(".//head/meta | .//meta[@property or @name or @itemprop]"):
+    for el in tree.iterdescendants("meta"):
         k = (el.get("property") or el.get("name") or el.get("itemprop") or "").strip().lower()
         v = (el.get("content") or "").strip()
         if k and v and k not in metas:
@@ -90,10 +101,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
             raw = (sc.text or "").strip()
             if not raw or len(raw) > 200_000:
                 continue
-            try:
-                data = json.loads(raw)
-            except (ValueError, RecursionError):
-                continue
+            data = _script_json(raw)
             stack = data if isinstance(data, list) else [data]
             while stack:
                 obj = stack.pop()
@@ -149,40 +157,33 @@ def _trim_edge_nav(root: lxml.html.HtmlElement) -> None:
     bottom when they sit wholly outside the main content anchors. Leaves hub/list pages intact."""
     block_tags = frozenset(("ul", "ol", "menu", "nav", "div", "p", "section", "aside", "footer", "table", "dl"))
     # Find document-order span of primary content anchors (prose paragraphs, headings, media, tables).
-    prose_anchors = [
-        el for el in root.iter()
-        if isinstance(el.tag, str) and el.tag.lower() in ("p", "blockquote", "pre", "dd")
-    ]
+    prose_anchors = root.iter("p", "blockquote", "pre", "dd")
     real_prose = []
     for el in prose_anchors:
         total = len("".join(el.text_content().split()))
-        lchars = sum(len("".join(a.text_content().split())) for a in el.xpath(".//a"))
+        lchars = sum(len("".join(a.text_content().split())) for a in el.iter("a"))
         if total - lchars >= 60:
             real_prose.append((el, total - lchars))
     if len(real_prose) >= 2 and sum(c for _, c in real_prose) >= 500:
-        anchor_set = {el for el, _ in real_prose}
+        first, last = real_prose[0][0], real_prose[-1][0]
     else:
-        anchor_set = {
-            el for el in root.iter()
-            if isinstance(el.tag, str) and el.tag.lower() in ("h1", "h2", "img", "picture", "article", "main", "table")
-        }
-        if not anchor_set:
+        anchors = list(root.iter("h1", "h2", "img", "picture", "article", "main", "table"))
+        if not anchors:
             return
+        first, last = anchors[0], anchors[-1]
 
-    # Map each element to its document order index; locate first and last anchor positions.
-    order = {el: i for i, el in enumerate(root.iter())}
-    first_anchor = min(order[el] for el in anchor_set if el in order)
-    last_anchor = max(order[el] for el in anchor_set if el in order)
-
+    # A block starting before the first anchor overlaps it iff it is an ancestor.
+    # Avoid indexing every node and rescanning every block's descendants.
+    parents = set(first.iterancestors())
+    at_head, at_tail = True, False
     doomed = []
-    for el in root.iter():
-        if not isinstance(el.tag, str) or el.tag.lower() not in block_tags or el is root:
+    for el in root.iter(*block_tags, first.tag, last.tag):
+        if el is first:
+            at_head = False
+        if el is last:
+            at_tail = True
             continue
-        pos = order[el]
-        sub_end = max((order.get(d, pos) for d in el.iter()), default=pos)
-        at_head = sub_end < first_anchor
-        at_tail = pos > last_anchor
-        if not (at_head or at_tail):
+        if el is root or el.tag not in block_tags or not (at_tail or (at_head and el not in parents)):
             continue
         if el.xpath(".//h1|.//h2|.//h3|.//img|.//picture|.//video|.//pre|.//form"):
             continue
@@ -206,11 +207,11 @@ def _prose_stats(tree: lxml.html.HtmlElement) -> tuple[int, int]:
     """Count genuine non-link prose paragraphs and their total non-link character count."""
     prose_ps = 0
     prose_chars = 0
-    for p in tree.xpath("//p"):
+    for p in tree.iter("p"):
         total = len(" ".join(p.text_content().split()))
         if total < 60:
             continue
-        link_c = sum(len(" ".join(a.text_content().split())) for a in p.xpath(".//a"))
+        link_c = sum(len(" ".join(a.text_content().split())) for a in p.iter("a"))
         non_link = total - link_c
         if non_link >= 60:
             prose_ps += 1
@@ -218,16 +219,11 @@ def _prose_stats(tree: lxml.html.HtmlElement) -> tuple[int, int]:
     return prose_ps, prose_chars
 
 
-def _has_article_prose(tree: lxml.html.HtmlElement) -> bool:
-    """True when the page has genuine multi-paragraph non-link prose (not a link list/hub)."""
-    prose_ps, prose_chars = _prose_stats(tree)
-    return prose_ps >= 2 and prose_chars >= 400
-
-
 HIDDEN_STYLE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.I)
 
 
 def _strip_chrome(tree: lxml.html.HtmlElement) -> None:
+    lxml.etree.strip_elements(tree, *CHROME_TAGS, with_tail=False)
     # Strip cookie/consent overlays and div-based sidebars/menus/share/related/comment widgets
     # without touching containers that wrap real content.
     doomed = []

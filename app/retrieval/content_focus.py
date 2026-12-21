@@ -2,7 +2,6 @@
 
 import math
 import re
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -19,7 +18,7 @@ from .content_tables import (
 class _FocusRank:
     parts: list[str]
     chunk_heading: list[str]
-    docs: list[Counter]
+    docs: list[dict[str, int]]
     scores: list[tuple[float, int]]
     ranked: list[int]
     q: set[str]
@@ -107,62 +106,70 @@ def _set_excerpt(text: str, objective: str, budget: int, include_lead: bool, ran
 def _rank(text: str, objective: str) -> _FocusRank | None:
     """Shared BM25 preselection and scoring for passages and individual records."""
     parts = chunks(text)
-    if not parts:
-        return None
     q_list = tokens(objective)
     q = set(q_list)
-    if not q:
+    if not q or not parts:
         return None
     q_stems = {_stem(w) for w in q if len(w) >= 6}
     q_bigrams = {f"{q_list[i]} {q_list[i + 1]}" for i in range(len(q_list) - 1)}
     # A date or identifier must match intact, not just its components in different rows.
     literals = [p.lower().strip() for p in re.findall(r'"([^"]{3,80})"', objective) if p.strip()]
     literals.extend(NUMERIC_ID.findall(objective))
+    # The tokenizer drops single characters. Keep a numbered name together
+    # so Voyager 1 outranks Voyager 11 or an unrelated row containing 1.
+    literals.extend(re.findall(r"\b[^\W\d_]{2,} \d\b", objective.lower()))
     q_phrases = [re.compile(rf"(?<!\w){re.escape(p)}(?!\w)") for p in dict.fromkeys(literals)]
     q_salient = {m.group(0).lower() for m in PROPER_OR_NUM.finditer(objective)} & q
-    salient_eval = q_salient | {w for w in q if len(w) >= 6}
-    if not salient_eval:
-        salient_eval = q
+    salient_eval = (q_salient | {w for w in q if len(w) >= 6}) or q
 
     # Track the nearest preceding Markdown heading for each chunk (for non-contiguous context).
     chunk_heading: list[str] = []
     cur_h = ""
     for p in parts:
         chunk_heading.append(cur_h)
+        if "#" not in p:
+            continue
         for ln in p.splitlines():
             ls = ln.strip()
             if ls.startswith("#") and len(ls) <= 120:
                 cur_h = ls
 
-    docs = [Counter(tokens(p)) for p in parts]
-    doc_stems = [Counter(_stem(w) for w in d for _ in range(d[w])) for d in docs] if q_stems else []
-    n = len(docs)
-    avg = sum(sum(d.values()) for d in docs) / n or 1
-    df = Counter(t for d in docs for t in q if t in d)
-    df_s = Counter(s for ds in doc_stems for s in q_stems if s in ds) if q_stems else Counter()
+    # Keep counts only for scoreable terms, but normalize against full passage length.
+    terms = q | q_stems
+
+    def counts(passage: str):
+        words = tokens(passage)
+        exact, stems = {}, {}
+        for word in words:
+            if word in terms:
+                exact[word] = exact.get(word, 0) + 1
+            if (prefix := word[:5]) in q_stems and word.isalpha():
+                stems[prefix] = stems.get(prefix, 0) + 1
+        return exact, stems, len(words)
+
+    stats = [counts(p) for p in parts]
+    n = len(stats)
+    avg = sum(length for _, _, length in stats) / n or 1
     k1, b = 1.4, 0.75
 
-    def score(passage: str, d: Counter, ds: Counter | None) -> float:
-        length = sum(d.values()) or 1
-        norm = k1 * (1 - b + b * length / avg)
+    def idf(df):
+        return math.log(1 + (n - df + 0.5) / (df + 0.5))
+
+    weight = {t: (1.6 if t in q_salient else 1.0) * idf(sum(t in d for d, _, _ in stats)) for t in q}
+    partial = {t: 0.45 * idf(sum(t in ds for _, ds, _ in stats)) for t in q_stems}
+
+    def score(passage: str, d: dict, stems: dict, length: int) -> float:
+        norm = k1 * (1 - b + b * (length or 1) / avg)
         s = 0.0
-        for t in q:
-            tf = d.get(t, 0)
-            if tf:
-                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
-                weight = 1.6 if t in q_salient else 1.0
-                s += weight * idf * tf * (k1 + 1) / (tf + norm)
-        if ds:
-            for st in q_stems:
-                if st not in d:  # partial credit only when exact token wasn't already counted
-                    tf = ds.get(st, 0)
-                    if tf:
-                        idf = math.log(1 + (n - df_s[st] + 0.5) / (df_s[st] + 0.5))
-                        s += 0.45 * idf * tf * (k1 + 1) / (tf + norm)
+        for t, w in weight.items():
+            if tf := d.get(t):
+                s += w * tf * (k1 + 1) / (tf + norm)
+        for t, w in partial.items():
+            if t not in d and (tf := stems.get(t)):
+                s += w * tf * (k1 + 1) / (tf + norm)
         if s > 0 and (q_bigrams or q_phrases):
             low = passage.lower()
-            if q_bigrams:
-                s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
+            s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
             if q_phrases:
                 exact = [ph for ph in q_phrases if ph.search(low)]
                 s += 4.5 * len(exact)
@@ -172,13 +179,13 @@ def _rank(text: str, objective: str) -> _FocusRank | None:
         return s
 
     def score_unit(unit: str) -> float:
-        words = tokens(unit)
-        return score(unit, Counter(words), Counter(map(_stem, words)) if q_stems else None)
+        return score(unit, *counts(unit))
 
-    scores = [(score(p, docs[i], doc_stems[i] if q_stems else None), i) for i, p in enumerate(parts)]
+    scores = [(score(p, *stats[i]), i) for i, p in enumerate(parts)]
     ranked = [i for s, i in sorted(scores, reverse=True) if s > 0]
     if not ranked:
         return None
+    docs = [d for d, _, _ in stats]
     return _FocusRank(parts, chunk_heading, docs, scores, ranked, q, q_salient, salient_eval, q_phrases, score_unit)
 
 
@@ -195,13 +202,12 @@ def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool) -
             out = _focus_window(out, budget, score_unit, q, q_phrases)
         return out, True, _salient_coverage(out, salient_eval)
     sep = SEP
-    keep: list[int] = []
-    keep_set: set[int] = set()
+    keep: set[int] = set()
     used = 0
 
     def try_add(idx: int) -> bool:
         nonlocal used
-        if idx in keep_set or idx < 0 or idx >= len(parts):
+        if idx in keep or not 0 <= idx < len(parts):
             return False
         piece = parts[idx]
         # Reserve any heading before packing, even if a later neighboring hit
@@ -215,8 +221,7 @@ def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool) -
             parts[idx] = _focus_window(prefix + piece, budget - used, score_unit, q, q_phrases)
             chunk_heading[idx] = ""
             need = len(parts[idx])
-        keep.append(idx)
-        keep_set.add(idx)
+        keep.add(idx)
         used += need
         return True
 
@@ -228,51 +233,45 @@ def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool) -
     # Submodular coverage-aware selection over top BM25 candidates: after taking the top hit,
     # reward candidate chunks that cover NEW query/salient terms not yet present in selected chunks
     # so redundant paragraphs never crowd out the passage that holds the asked-for attribute.
-    score_map = {i: s for s, i in scores}
-    pool = list(ranked[:30])
-    covered: set[str] = set()
-    if pool:
-        first = pool.pop(0)
-        if try_add(first):
-            covered.update(q & set(docs[first]))
+    first = ranked[0]
+    try_add(first)
+    pool = ranked[1:30]
+    covered = q & docs[first].keys()
     while pool and used < budget - 80:
         uncov_sal = q_salient - covered
         uncov_q = q - covered
         if uncov_q:
             best_pos = max(
                 range(len(pool)),
-                key=lambda k: score_map[pool[k]] * (
+                key=lambda k: scores[pool[k]][0] * (
                     1.0
-                    + 0.9 * len(uncov_sal & set(docs[pool[k]]))
-                    + 0.4 * len(uncov_q & set(docs[pool[k]]))
+                    + 0.9 * len(uncov_sal & docs[pool[k]].keys())
+                    + 0.4 * len(uncov_q & docs[pool[k]].keys())
                 ),
             )
         else:
             best_pos = 0
         cand = pool.pop(best_pos)
         if try_add(cand):
-            covered.update(q & set(docs[cand]))
+            covered.update(q & docs[cand].keys())
     for i in ranked[30:]:
         try_add(i)
     # If budget still has room after top matches, pull immediate neighbors of the best hit
     # (often the heading/lead sentence right before or the answer sentence right after).
-    if ranked and used < int(budget * 0.92):
+    if used < int(budget * 0.92):
         best = ranked[0]
         # Preserve contiguous Markdown tables and bulleted/numbered lists so multi-item answers
         # (e.g. cabinet lists, spec tables, species lists) are not cut in half.
         best_txt = parts[best].lstrip()
         is_structured = best_txt.startswith(("- ", "* ")) or NUMBERED_ITEM.match(best_txt) or _is_table(best_txt)
+        try_add(best + 1)
         if is_structured:
-            try_add(best + 1)
             try_add(best + 2)
-            try_add(best - 1)
-        else:
-            try_add(best + 1)
-            try_add(best - 1)
+        try_add(best - 1)
 
     ordered = sorted(keep)
     # If chunk 0 ended up selected anyway, drop redundant lead_prefix.
-    if 0 in keep_set:
+    if 0 in keep:
         lead_prefix = ""
     rendered: list[str] = []
     prev_idx = -2

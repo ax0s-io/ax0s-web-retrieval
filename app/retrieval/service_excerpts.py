@@ -5,17 +5,116 @@ import re
 import time
 
 from . import content, multihop, routing, wiki
-from .excerpts import cap_service
-from .search import site_query as _site_query
+from .excerpts import BranchReserve, Start, cap_service
+from .search import is_query_echo_spam, site_query as _site_query
 from .urls import URLRejected, host_of, normalize
 from .service_common import (
     EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
-    _phrase_hits, _quoted_phrases, ms,
+    _domain_excluded, _phrase_hits, _quoted_phrases, ms,
 )
 
 
+def _rerank(rows, query):
+    phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
+
+    def score(row):
+        passages = row.get("excerpts") or []
+        text = (" ".join(passages) if passages else row.get("snippet") or "").lower()
+        hits = sum(phrase in text for phrase in phrases)
+        if row.get("excerpt_matched"):
+            tier = 0 if hits else 1
+        else:
+            tier = 2 if passages else 3
+        return tier, -hits, -round(float(row.get("_cov") or 0.0), 2)
+
+    rows.sort(key=score)
+
+
+def _excerpt_counts(rows):
+    available = [r for r in rows if r.get("excerpts")]
+    return len(available), sum(bool(r.get("excerpt_matched")) for r in available)
+
+
+def _attach_wiki(row, title, articles, *, copy: bool) -> bool | None:
+    """Return None for a miss, False for an available but unmatched passage."""
+    hit = articles.get(row.get("canonical_url") or "") or articles.get(title.lower().replace(" ", "_"))
+    if not hit or not hit.get("excerpts"):
+        return None
+    row["excerpts"] = list(hit["excerpts"]) if copy else hit["excerpts"]
+    row["excerpt_matched"] = bool(hit.get("excerpt_matched"))
+    return row["excerpt_matched"]
+
+
+def _wiki_batch(query, rows, cached_indices, neural, ready):
+    # Pre-attached passages shorten the budget but never count toward the live fetch quorum.
+    available, matched = _excerpt_counts(rows)
+    scan = len(rows)
+    if neural and available >= 3:
+        missing = sum(
+            1 for r in rows[:8]
+            if not r.get("excerpts") and wiki.wikipedia_title_from_url(r.get("url") or "")
+        )
+        if missing >= 2 or multihop.is_multihop_query(query):
+            scan = 8
+        else:
+            scan = 1 if available >= 5 else 3
+    pending = []
+    for i, row in enumerate(rows[:scan]):
+        if i in cached_indices or row.get("excerpts"):
+            continue
+        if title := wiki.wikipedia_title_from_url(row.get("url") or ""):
+            hit = _attach_wiki(row, title, ready, copy=True)
+            if hit is None:
+                pending.append((i, title))
+            else:
+                available += 1
+                matched += hit
+    return available, matched, pending[:4]
+
+
+class Speculation:
+    """One bounded read pool per search, with optional quotas for fused branches."""
+
+    def __init__(self, service, query, focus, chars, fresh, excluded, limit, branches=1):
+        self.service, self.query, self.excluded = service, query, excluded
+        self.focus, self.chars, self.fresh = focus, chars, fresh
+        self.reserve = BranchReserve(branches, min(limit, EXCERPT_MAX_PAGES))
+        self.tasks = {}
+        self.first_batch_at = None
+
+    def _start(self, items):
+        for item in items:
+            self.tasks[item.canonical] = asyncio.create_task(
+                self.service._read_excerpt(item.url, self.focus, self.chars, self.fresh, EXCERPT_FETCH_TIMEOUT)
+            )
+
+    def offer(self, rows, index=0):
+        if self.first_batch_at is None:
+            self.first_batch_at = time.monotonic()
+        if len(self.tasks) >= self.reserve.limit:
+            return
+        candidates = []
+        for row in rows:
+            url = row.get("url") or ""
+            if not url or not _can_excerpt(url) or wiki.wikipedia_title_from_url(url):
+                continue
+            if _domain_excluded(url, self.excluded) or is_query_echo_spam(url, row.get("title") or "", self.query):
+                continue
+            candidates.append(Start(url, row.get("canonical_url") or url, host_of(url).removeprefix("www.")))
+        self._start(self.reserve.offer(index, candidates))
+
+    def finish(self, index):
+        if not asyncio.current_task().cancelling():
+            self._start(self.reserve.finish(index))
+
+
 class ExcerptMixin:
+    def _read_excerpt(self, url, focus, chars, fresh, timeout):
+        view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
+        return self._read_one(url, view, "never", fresh, http_timeout=timeout, http_retries=0,
+                              http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES)
+
     @staticmethod
     def _clean_wiki_row(r: dict) -> dict:
         return {
@@ -53,23 +152,18 @@ class ExcerptMixin:
             return False
         if q_words == 6 and (pred_cov < 0.99 or cov < 0.78):
             return False
-        # Predicate threshold scales naturally with query length: short/medium queries need high
-        # predicate agreement (prevents false EC when 1 of 4 key predicates is absent); longer
-        # descriptive queries tolerate synonym phrasing once >=65% of predicates hit.
+        # Short predicates need near-complete agreement; tolerate more synonyms in longer ones.
         if pred_cov >= 0.99:
-            if cov < 0.65:
-                return False
+            min_cov, min_pred = 0.65, 0.99
         elif pred_cnt <= 3:
-            if cov < 0.80 or pred_cov < 0.85:
-                return False
+            min_cov, min_pred = 0.80, 0.85
         elif pred_cnt <= 5:
-            if cov < 0.78 or pred_cov < 0.80:
-                return False
+            min_cov, min_pred = 0.78, 0.80
         else:
-            if cov < 0.74 or pred_cov < 0.65:
-                return False
-        names = [best.get("wiki_title") or "", *(best.get("wiki_aliases") or [])]
-        qtoks = set(content.tokens(focus_obj))
+            min_cov, min_pred = 0.74, 0.65
+        if cov < min_cov or pred_cov < min_pred:
+            return False
+        names = wiki._wiki_names(best)
         ex_text_l = " ".join(
             ex for r in non_dab[:2] for ex in (r.get("excerpts") or [])
         ).lower()
@@ -97,41 +191,22 @@ class ExcerptMixin:
                 for qt in quoted for nm in names
             ):
                 return False
-        # Strong entity grounding: either an extracted entity matches the article title / official
-        # Wikipedia redirect alias (handles middle names, nicknames like "James Brain"->"Jimmy Brain",
-        # and acronyms like "SIGPLAN"), while blocking false-premise matches like "Tenth Crusade".
-        title_grounded = False
-        for nm in names:
-            nml = nm.lower()
-            ntoks = set(content.tokens(nm))
-            if not ntoks or not (ntoks & qtoks):
-                continue
-            if not entities:
-                title_grounded = True
-                break
-            for ent in entities:
-                etoks = set(content.tokens(ent))
-                if (
-                    ent.lower() in nml
-                    or (etoks and etoks.issubset(ntoks))
-                    or (ntoks.issubset(etoks) and (len(ntoks) >= 2 or len(nm) >= 5))
-                ):
-                    title_grounded = True
-                    break
-            if title_grounded:
-                break
-        if not title_grounded:
+        terms = wiki._entity_terms(entities)
+        if not wiki._matches_entity(names, terms, set(content.tokens(focus_obj))):
             return False
         # Every extracted proper-noun entity in the query must appear in the returned Wikipedia
         # excerpt(s) (or match an official redirect alias of a returned page).
         alias_toks = set(content.tokens(" ".join(
-            nm for r in non_dab[:2] for nm in [r.get("wiki_title") or "", *(r.get("wiki_aliases") or [])]
+            nm for r in non_dab[:2] for nm in wiki._wiki_names(r)
         )))
         all_ex_toks = ex_toks | alias_toks
-        for ent in entities:
-            etoks = [w for w in content.tokens(ent) if len(w) >= 3]
-            if etoks and not all(w in all_ex_toks or w in ex_text_l for w in etoks):
+        for _, words in terms:
+            if not all(w in all_ex_toks or w in ex_text_l for w in words if len(w) >= 3):
                 return False
+        return ExcerptMixin._local_answer(best, names, focus_obj, ql)
+
+    @staticmethod
+    def _local_answer(best, names, focus_obj, ql):
         # Local sentence/infobox-line co-location: require the asked-for answer type (date/year or
         # numeric count) and at least one predicate term to appear in the same sentence/line so
         # sparse Wikipedia stubs don't prematurely cancel the already-running web search.
@@ -148,7 +223,6 @@ class ExcerptMixin:
         if lines and (pred_toks or re.search(r"\b(?:when|what year|what date|which year|how many|how much|how old)\b", ql)):
             needs_year = bool(re.search(r"\b(?:when|what year|what date|which year|born|died|founded|released)\b", ql))
             needs_num = bool(re.search(r"\b(?:how many|how much|how old|how long|how tall|population|age)\b", ql))
-            has_local = False
             for seg in lines:
                 seg_toks = set(content.tokens(seg))
                 if pred_toks and not any(pt in seg_toks or pt in seg for pt in pred_toks):
@@ -157,11 +231,73 @@ class ExcerptMixin:
                     continue
                 if needs_num and not re.search(r"\b\d[\d,.]*\b", seg):
                     continue
-                has_local = True
-                break
-            if not has_local:
-                return False
+                return True
+            return False
         return True
+
+    async def _reuse_excerpts(self, rows, prefetched, fresh, focus, chars, attach):
+        hits = set()
+        candidates = {}
+        for i, row in enumerate(rows):
+            url = row.get("url") or ""
+            task = prefetched.get(row.get("canonical_url") or url)
+            if task and task.done() and not task.cancelled() and not task.exception():
+                doc = task.result()
+                if doc and doc.get("outcome") == "ok" and doc.get("content"):
+                    attach(row, doc["content"], bool(doc.get("focused")), doc.get("_focus_cov"), doc.get("published_at"))
+                    hits.add(i)
+                    continue
+            if not fresh and url and _can_excerpt(url):
+                try:
+                    candidates[i] = normalize(url)
+                except URLRejected:
+                    pass
+
+        present = self.cache.present("doc", list(candidates.values()))
+        if present:
+            def refocus():
+                for i, canon in candidates.items():
+                    if canon not in present:
+                        continue
+                    doc = self._cached_doc(canon, EXCERPT_PDF_MAX_PAGES)
+                    if not doc or doc.get("error") or doc.get("incomplete") or not doc.get("content"):
+                        continue
+                    text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
+                    if text.strip():
+                        hits.add(i)
+                        attach(rows[i], text, matched, cov, doc.get("published_at"))
+
+            await asyncio.to_thread(refocus)
+        return hits
+
+    @staticmethod
+    def _pick_live(query, rows, skip, neural, rich, matched):
+        fast = routing.classify_fast_first(query) == "realtime"
+        picked = []
+        per_host = {}
+        for i, row in enumerate(rows[:5] if rich else rows):
+            if len(picked) >= (1 if rich else EXCERPT_MAX_PAGES):
+                break
+            url = row.get("url") or ""
+            if i in skip or not url or not _can_excerpt(url):
+                continue
+            exs = row.get("excerpts") or []
+            # Only structured documents warrant upgrading an existing excerpt.
+            upgrade = (
+                neural and rich and i < 3 and (not fast or matched < (5 if i == 0 else 3))
+                and _is_structured_doc(url) and not wiki.wikipedia_title_from_url(url)
+                and (sum(map(len, exs)) < 500 or float(row.get("_cov") or 0.0) < 0.35)
+            )
+            if not upgrade:
+                if exs:
+                    continue
+                if neural and rich and row.get("backend") not in ("direct", "pmc") and (i > 0 or matched >= 5):
+                    continue
+            host = host_of(url).removeprefix("www.")
+            if per_host.get(host, 0) < 2:
+                per_host[host] = per_host.get(host, 0) + 1
+                picked.append(i)
+        return picked
 
     async def _attach_excerpts(
         self,
@@ -215,139 +351,29 @@ class ExcerptMixin:
                 row["published_at"] = published_at
             return True
 
-        # Check cheaply whether any candidate URL is cached before handing decompression/focusing
-        # off to a worker thread (avoids thread-pool contention and miss inflation on cold searches).
-        cached_indices: set[int] = set()
-        if not fresh:
-            cand_canons: list[tuple[int, str]] = []
-            for i, r in enumerate(enriched):
-                url = r.get("url") or ""
-                if not url or not _can_excerpt(url):
-                    continue
-                try:
-                    cand_canons.append((i, normalize(url)))
-                except URLRejected:
-                    continue
-            present = self.cache.present("doc", [c for _, c in cand_canons]) if cand_canons else set()
-            if present:
-                def refocus_cached() -> set[int]:
-                    hits: set[int] = set()
-                    for i, canon in cand_canons:
-                        if canon not in present:
-                            continue
-                        doc = self._cached_doc(canon, EXCERPT_PDF_MAX_PAGES)
-                        if not doc or doc.get("error") or doc.get("incomplete") or not doc.get("content"):
-                            continue
-                        text, matched, cov = content.focus_with_coverage(doc["content"], focus_obj, excerpt_chars)
-                        if text.strip():
-                            hits.add(i)
-                            attach(enriched[i], text, matched, cov, doc.get("published_at"))
-                    return hits
+        cached_indices = await self._reuse_excerpts(enriched, prefetched, fresh, focus_obj, excerpt_chars, attach)
 
-                cached_indices = await asyncio.to_thread(refocus_cached)
-
-        # Count excerpts already attached (e.g. from parallel Wikipedia search) separately from web
-        # fetches so pre-attached Wikipedia excerpts never prematurely cancel live web page fetches.
-        pre_ok = sum(1 for r in enriched if r.get("excerpts"))
-        pre_matched = sum(1 for r in enriched if r.get("excerpts") and r.get("excerpt_matched"))
-        web_ok = 0
-        web_matched = 0
-
-        # Batch-fetch any Wikipedia URLs in results that don't yet have an excerpt (~70ms for up to 4).
-        # When Keenable already supplied >=5 rich excerpts, only batch-fetch if rank #1 is a
-        # Wikipedia URL missing an excerpt so secondary stubs never add +150ms after Keenable.
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
-        missing_wiki_top8 = sum(
-            1 for r in enriched[:8]
-            if not r.get("excerpts") and wiki.wikipedia_title_from_url(r.get("url") or "")
-        )
-        if is_neural_pre and pre_ok >= 5:
-            wiki_scan = 8 if (missing_wiki_top8 >= 2 or multihop.is_multihop_query(query)) else 1
-        elif is_neural_pre and pre_ok >= 3:
-            wiki_scan = 8 if (missing_wiki_top8 >= 2 or multihop.is_multihop_query(query)) else 3
-        else:
-            wiki_scan = len(enriched)
-        ready_map = ready_wiki or {}
-        wiki_indices: list[tuple[int, str]] = []
-        for i, r in enumerate(enriched[:wiki_scan]):
-            if i in cached_indices or r.get("excerpts"):
-                continue
-            if wt := wiki.wikipedia_title_from_url(r.get("url") or ""):
-                canon = r.get("canonical_url") or ""
-                cached_w = ready_map.get(canon) or ready_map.get(wt.lower().replace(" ", "_"))
-                if cached_w and cached_w.get("excerpts"):
-                    enriched[i]["excerpts"] = list(cached_w["excerpts"])
-                    m = bool(cached_w.get("excerpt_matched"))
-                    enriched[i]["excerpt_matched"] = m
-                    pre_ok += 1
-                    if m:
-                        pre_matched += 1
-                    continue
-                wiki_indices.append((i, wt))
-
-        wiki_batch_task: asyncio.Task | None = None
-        if wiki_indices and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
+        pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {})
+        wiki_batch_task = None
+        if wiki_batch and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
             wiki_batch_task = asyncio.create_task(
                 wiki.fetch_wikipedia_titles(
-                    self.fetcher, [wt for _, wt in wiki_indices[:4]], focus_obj, excerpt_chars,
+                    self.fetcher, [wt for _, wt in wiki_batch], focus_obj, excerpt_chars, include_links=False,
                 )
             )
+            cached_indices.update(i for i, _ in wiki_batch)
 
-        # Only shorten the fetch budget when we already have enough passages.
-        rich_pre = pre_ok >= 2 if is_neural_pre else pre_ok >= 3
-        max_live = 1 if rich_pre else EXCERPT_MAX_PAGES
+        rich_pre = pre_ok >= (2 if is_neural_pre else 3)
         eff_timeout = 0.65 if rich_pre else EXCERPT_FETCH_TIMEOUT
-        is_fast_single = routing.classify_fast_first(query) == "realtime"
-        scan_limit = 5 if rich_pre else len(enriched)
-        picked: list[int] = []
-        per_host: dict[str, int] = {}
-        wiki_idx_set = {i for i, _ in wiki_indices[:4]} if wiki_batch_task is not None else set()
-        for i, r in enumerate(enriched[:scan_limit]):
-            if len(picked) >= max_live:
-                break
-            if i in cached_indices or i in wiki_idx_set:
-                continue
-            url = r.get("url") or ""
-            if not url or not _can_excerpt(url):
-                continue
-            exs = r.get("excerpts") or []
-            # Never retry ordinary HTML just because its excerpt is short or misses a quote.
-            upgrade = (
-                is_neural_pre and rich_pre and i < 3
-                and (not is_fast_single or pre_matched < (5 if i == 0 else 3))
-                and _is_structured_doc(url) and not wiki.wikipedia_title_from_url(url)
-                and (sum(map(len, exs)) < 500 or float(r.get("_cov") or 0.0) < 0.35)
-            )
-            if not upgrade:
-                if exs:
-                    continue
-                if is_neural_pre and rich_pre and r.get("backend") not in ("direct", "pmc"):
-                    if i > 0 or pre_matched >= 5:
-                        continue
-            host = host_of(url).removeprefix("www.")
-            if per_host.get(host, 0) >= 2:
-                continue
-            per_host[host] = per_host.get(host, 0) + 1
-            picked.append(i)
-
-        view = {"objective": focus_obj, "max_chars": excerpt_chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
+        picked = self._pick_live(query, enriched, cached_indices, is_neural_pre, rich_pre, pre_matched)
 
         async def fetch_one(idx: int):
             url = enriched[idx]["url"]
-            canon = enriched[idx].get("canonical_url") or url
-            if canon in prefetched:
-                try:
-                    return idx, await prefetched[canon]
-                except Exception:
-                    return idx, None
-            try:
-                return idx, await self._read_one(
-                    url, view, "never", fresh,
-                    http_timeout=eff_timeout, http_retries=0,
-                    http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES,
-                )
-            except Exception:
-                return idx, None
+            task = prefetched.get(enriched[idx].get("canonical_url") or url)
+            if task and not task.cancelled():
+                return idx, await task
+            return idx, await self._read_excerpt(url, focus_obj, excerpt_chars, fresh, eff_timeout)
 
         tasks: set[asyncio.Task] = {asyncio.create_task(fetch_one(i)) for i in picked}
         if wiki_batch_task is not None:
@@ -357,8 +383,11 @@ class ExcerptMixin:
         early_at = t + (0.25 if rich_pre else EXCERPT_EARLY_TIMEOUT)
         if first_batch_at is not None:
             early_at = max(t + 0.22, min(early_at, first_batch_at + 1.05))
-        web_quorum = min(len(picked) + len(wiki_indices[:4]), EXCERPT_QUORUM_OK)
-        web_early_need = min(len(picked) + len(wiki_indices[:4]), 3)
+        # Include batch candidates in the budget even when batching is disabled.
+        attempted = len(picked) + len(wiki_batch)
+        web_quorum = min(attempted, EXCERPT_QUORUM_OK)
+        web_early_need = min(attempted, 3)
+        web_ok = web_matched = 0
         try:
             while tasks:
                 now = time.monotonic()
@@ -374,15 +403,11 @@ class ExcerptMixin:
                             wmap = task.result() or {}
                         except Exception:
                             wmap = {}
-                        for idx, wt in wiki_indices[:4]:
-                            hit = wmap.get(enriched[idx].get("canonical_url") or "") or wmap.get(wt.lower().replace(" ", "_"))
-                            if hit and hit.get("excerpts"):
+                        for idx, wt in wiki_batch:
+                            matched = _attach_wiki(enriched[idx], wt, wmap, copy=False)
+                            if matched is not None:
                                 web_ok += 1
-                                m = bool(hit.get("excerpt_matched"))
-                                if m:
-                                    web_matched += 1
-                                enriched[idx]["excerpts"] = hit["excerpts"]
-                                enriched[idx]["excerpt_matched"] = m
+                                web_matched += matched
                         continue
                     try:
                         idx, doc = task.result()
@@ -395,8 +420,7 @@ class ExcerptMixin:
                         enriched[idx], doc.get("content") or "", matched, doc.get("_focus_cov"), doc.get("published_at"),
                     ):
                         web_ok += 1
-                        if matched:
-                            web_matched += 1
+                        web_matched += matched
         finally:
             for task in tasks:
                 task.cancel()
@@ -405,29 +429,16 @@ class ExcerptMixin:
 
         # Preserve neural ranking order when Keenable supplied the primary results; only apply
         # bag-of-words post-fetch reranking and excerpt redistribution on non-neural results.
-        is_neural = any(r.get("backend") == "keenable" for r in enriched)
-        if not is_neural:
-            q_phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
-            orig_rank = {id(r): idx for idx, r in enumerate(enriched)}
+        if not is_neural_pre:
+            _rerank(enriched, query)
 
-            def _post_score(r: dict):
-                exs = r.get("excerpts") or []
-                matched = bool(r.get("excerpt_matched"))
-                has_ex = bool(exs)
-                text_l = " ".join(exs).lower() if exs else (r.get("snippet") or "").lower()
-                ph_hits = sum(1 for ph in q_phrases if ph in text_l) if q_phrases else 0
-                cov = float(r.get("_cov") or 0.0)
-                tier = 0 if (matched and ph_hits > 0) else (1 if matched else (2 if has_ex else 3))
-                return (tier, -ph_hits, -round(cov, 2), orig_rank[id(r)])
-
-            enriched.sort(key=_post_score)
-
-        cap_service(enriched, excerpt_chars, is_neural=is_neural)
+        cap_service(enriched, excerpt_chars, is_neural=is_neural_pre, objective=focus_obj)
+        ok, matched = _excerpt_counts(enriched)
         route.append({
             "step": "excerpts",
-            "attempted": len(picked) + len(wiki_indices[:4]),
-            "ok": sum(1 for r in enriched if r.get("excerpts")),
-            "matched": sum(1 for r in enriched if r.get("excerpts") and r.get("excerpt_matched")),
+            "attempted": attempted,
+            "ok": ok,
+            "matched": matched,
             "ms": ms(t),
         })
         return enriched

@@ -6,7 +6,7 @@ import asyncio
 import email.utils
 import random
 import socket
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import re
 import time
 from collections import defaultdict
@@ -229,7 +229,7 @@ class Fetcher:
     ) -> Response:
         retries = self.s.retries if retries is None else retries
         host = host_of(url)
-        last: FetchError | None = None
+        kwargs = {"headers": headers} if headers is not None else {}
         if self.pending >= self.s.max_pending:
             raise FetchError(f"{self.pending} fetches already queued; try again shortly", kind="busy", retry_after=5)
         for attempt in range(retries + 1):
@@ -237,21 +237,11 @@ class Fetcher:
                 self.retries += 1
             self.pending += 1
             try:
-                if exclusive_host:
-                    async with self.host_slots[host]:  # one request at a time per host, across all clients
-                        if paced or attempt:
-                            await self.pace(host)
-                        if headers is not None:
-                            resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, headers=headers)
-                        else:
-                            resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes)
-                else:
-                    if headers is not None:
-                        resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, headers=headers)
-                    else:
-                        resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes)
+                async with self.host_slots[host] if exclusive_host else nullcontext():
+                    if exclusive_host and (paced or attempt):
+                        await self.pace(host)
+                    resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, **kwargs)
             except FetchError as e:
-                last = e
                 # A timeout already spent the whole budget; retrying it would multiply the wait.
                 if e.kind in ("network", "proxy") and attempt < retries:
                     await asyncio.sleep(0.5 * 2**attempt + random.random() * 0.3)
@@ -282,7 +272,7 @@ class Fetcher:
                 await asyncio.sleep(wait if wait is not None else 0.5 * 2**attempt + random.random() * 0.3)
                 continue
             return resp
-        raise last or FetchError("fetch failed")
+        raise FetchError("fetch failed")
 
     async def _once(
         self, url: str, timeout: float, max_bytes: int, headers: dict | None = None, impersonate: str | None = None,

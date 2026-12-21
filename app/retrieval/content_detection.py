@@ -27,20 +27,15 @@ CHALLENGE_TITLE = re.compile(
 )
 # Fast C-speed pre-filter tokens for looks_blocked (all ASCII lowercase):
 # strong tokens trigger immediately; pair tokens must appear within 64 chars of each other.
-CHALLENGE_STRONG_B = (b"cf-chl-", b"_cf_chl_opt", b"challenge-platform/h/", b"captcha-delivery", b"px-captcha", b"sec-if-cpt-container", b"errors/validatecaptcha")
 CHALLENGE_STRONG_S = ("cf-chl-", "_cf_chl_opt", "challenge-platform/h/", "captcha-delivery", "px-captcha", "sec-if-cpt-container", "errors/validatecaptcha")
-CHALLENGE_PAIRS_B = (
-    (b"enable", b"javascript"), (b"require", b"javascript"), (b"require", b"js"),
-    (b"checking", b"browser"), (b"verify", b"human"),
-    (b"just", b"moment"), (b"access", b"denied"), (b"attention", b"required"),
-    (b"continue", b"shopping"),
-)
+CHALLENGE_STRONG_B = tuple(hint.encode("ascii") for hint in CHALLENGE_STRONG_S)
 CHALLENGE_PAIRS_S = (
     ("enable", "javascript"), ("require", "javascript"), ("require", "js"),
     ("checking", "browser"), ("verify", "human"),
     ("just", "moment"), ("access", "denied"), ("attention", "required"),
     ("continue", "shopping"),
 )
+CHALLENGE_PAIRS_B = tuple((a.encode("ascii"), b.encode("ascii")) for a, b in CHALLENGE_PAIRS_S)
 
 
 CHALLENGE_HIDDEN = frozenset(("script", "style", "template", "noscript"))
@@ -207,12 +202,13 @@ MOUNT = re.compile(
     rb"""[^<>]{0,2048}+>\s*+</\1>|<app-root\b""", re.I,
 )
 PASS_INPUT = re.compile(rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b""", re.I)
-ACCESS_WALL = re.compile(
-    rb"""<input\b[^>]{0,1024}\btype\s*=\s*["']?password\b|"isAccessibleForFree"\s*:\s*"?false\b"""
+ACCESS_WALL_NO_PASS = re.compile(
+    rb""""isAccessibleForFree"\s*:\s*"?false\b"""
     rb"|\b(?:log(?:ged)?\s*in|sign(?:ed)?\s*in|subscribe)\b[^<>.]{0,48}?\s+to\s+(?:continue|read|view|access|see)\b"
     rb"|<(?:h1|title)\b[^>]{0,1024}>\s*(?:log\s*in|sign\s*in)\s*</",
     re.I,
 )
+ACCESS_WALL = re.compile(PASS_INPUT.pattern + b"|" + ACCESS_WALL_NO_PASS.pattern, re.I)
 EMBEDDED_WALL = re.compile(
     # Only try the alternatives at a tag opener or the start of a word/key.
     rb"(?=<|\b\w)(?:" + ACCESS_WALL.pattern
@@ -224,17 +220,24 @@ EMBEDDED_WALL = re.compile(
     + rb"""|(?:subscribers?|members?)[ -]only\b)""",
     re.I,
 )
-ACCESS_WALL_NO_PASS = re.compile(
-    rb""""isAccessibleForFree"\s*:\s*"?false\b"""
-    rb"|\b(?:log(?:ged)?\s*in|sign(?:ed)?\s*in|subscribe)\b[^<>.]{0,48}?\s+to\s+(?:continue|read|view|access|see)\b"
-    rb"|<(?:h1|title)\b[^>]{0,1024}>\s*(?:log\s*in|sign\s*in)\s*</",
-    re.I,
-)
+
+
+def _access_wall(raw: bytes) -> bool:
+    # Every alternative starts with one of these ASCII literals (bytes re.I
+    # folds ASCII only). Match on the original buffer to preserve word boundaries.
+    low = raw.lower()
+    for prefix in (b'"isaccessibleforfree"', b"log", b"sign", b"subscribe", b"<h1", b"<title"):
+        pos = low.find(prefix)
+        while pos != -1:
+            if ACCESS_WALL_NO_PASS.match(raw, pos):
+                return True
+            pos = low.find(prefix, pos + 1)
+    return False
 
 
 def _has_body_access_wall(tree, raw: bytes) -> bool:
     """True when a login/paywall sits in page content, ignoring header/nav login bars."""
-    if ACCESS_WALL_NO_PASS.search(raw):
+    if _access_wall(raw):
         return True
     if not PASS_INPUT.search(raw):
         return False
@@ -256,7 +259,7 @@ def looks_js_shell(html: bytes | str, text_chars: int, thin: int = 200) -> bool:
     if text_chars >= thin:
         return False
     raw = html.encode() if isinstance(html, str) else html
-    if MOUNT.search(raw) or NOSCRIPT_JS.search(raw) or LOADING.search(raw) or ACCESS_WALL_NO_PASS.search(raw):
+    if MOUNT.search(raw) or NOSCRIPT_JS.search(raw) or LOADING.search(raw) or _access_wall(raw):
         return True
     if PASS_INPUT.search(raw):
         if _has_body_access_wall(parse_tree(decode(raw[:2_000_000])), raw):
