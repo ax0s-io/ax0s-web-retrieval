@@ -289,12 +289,13 @@ def _general_queries(query: str) -> list[str]:
     if len(query) <= GENERAL_QUERY_LIMIT or SITE_OP.search(query) or CODE_QUERY.search(query):
         return [query, *subs]
 
-    # Use complementary views in the same parallel wave, even with just two engines.
+    # Put the whole-question keyword view first so single-engine degradation retains
+    # end-of-question terms, while a two-engine pair still splits complementary views.
     # Quoted phrases and unbroken scripts can exceed the limit even after distillation.
     compact = _keywords(query, limit=12)
     if compact and len(compact) <= GENERAL_QUERY_LIMIT and compact not in subs:
-        subs.insert(1, compact)
-    return subs or [query[:GENERAL_QUERY_LIMIT].strip()]
+        subs.insert(0, compact)
+    return subs or [query.strip()[:GENERAL_QUERY_LIMIT].strip()]
 
 
 def backfill_publication(old: dict, row: dict) -> None:
@@ -718,7 +719,10 @@ class SearXNG:
             # Intentional cutoff, not an engine failure. Don't re-launch the straggler.
             return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
-        await self._recover_sparse(primary_query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch)
+        await self._recover_sparse(
+            query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch,
+            engine_queries=dict(zip(chosen, primary_queries, strict=True)),
+        )
 
         # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
         # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another
@@ -747,20 +751,26 @@ class SearXNG:
 
         return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
-    async def _recover_sparse(self, query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch):
+    async def _recover_sparse(
+        self, query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch,
+        *, engine_queries: dict[str, str] | None = None,
+    ):
         loop = asyncio.get_running_loop()
         def count_engine(batch, engine):
             return sum(engine in (r.get("engines") or []) for r in batch)
 
+        eq = engine_queries or {}
         # Recover sparse quoted searches and DDG batches dominated by spam.
         clean = clean_rows(rows, query)
         recovery_tasks: list[asyncio.Task] = []
-        if '"' in query and "yandex" in chosen and count_engine(clean, "yandex") < 3 and self.verdicts.get("yandex", {}).get("ok"):
-            relaxed_q = " ".join(query.replace('"', " ").split())
-            if relaxed_q and relaxed_q != query:
+        yandex_q = eq.get("yandex", query)
+        if '"' in yandex_q and "yandex" in chosen and count_engine(clean, "yandex") < 3 and self.verdicts.get("yandex", {}).get("ok"):
+            relaxed_q = " ".join(yandex_q.replace('"', " ").split())
+            if relaxed_q and relaxed_q != yandex_q:
                 recovery_tasks.append(asyncio.create_task(
                     self._run_engines(relaxed_q, ["yandex"], time_range=time_range, language=language, page=page)
                 ))
+        ddg_q = eq.get("duckduckgo web", query)
         if (
             "duckduckgo web" in chosen
             and count_engine(rows, "duckduckgo web") >= 6
@@ -770,7 +780,7 @@ class SearXNG:
         ):
             # Page 2 on DDG reuses SearXNG's cached next-page URL (~300ms) to pull real hits buried under spam.
             recovery_tasks.append(asyncio.create_task(
-                self._run_engines(query, ["duckduckgo web"], time_range=time_range, language=language, page=2)
+                self._run_engines(ddg_q, ["duckduckgo web"], time_range=time_range, language=language, page=2)
             ))
         if not recovery_tasks:
             return

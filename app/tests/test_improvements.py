@@ -92,8 +92,8 @@ def test_long_questions_split_across_engines_without_poisoning_health():
                 assert len(rows) == 2 and not errors and not s.quality_status["benched"]
             assert len(requests) == 4
             queries = dict(requests)
-            assert queries["yandex"] == distill_queries(question)[0]
-            assert "Royal Society" in queries["duckduckgo web"]
+            assert "Royal Society" in queries["yandex"]
+            assert queries["duckduckgo web"] == distill_queries(question)[0]
 
     asyncio.run(run())
 
@@ -103,9 +103,52 @@ def test_general_query_bounds_and_literal_syntax():
 
     for q in ["a" * 400, "site:example.org " + "long term " * 55, "std::vector " * 50]:
         assert _general_queries(q)[0] == q
-    for q in ["文章" * 300, "and " * 125, " ".join(f'"quoted passage {i}"' for i in range(40))]:
+    for q in ["文章" * 300, "and " * 125, " ".join(f'"quoted passage {i}"' for i in range(40)), " " * 405 + "!!!"]:
         assert all(0 < len(v) <= 400 for v in _general_queries(q))
     assert _general_queries("文章" * 300) == ["文章" * 200]
+    assert _general_queries(" " * 405 + "!!!") == ["!!!"]
+
+
+def test_split_long_query_recovery_uses_per_engine_queries():
+    question = (
+        'Which inventor demonstrated "electric telegraph" in 1837? '
+        + "The experiment used copper wire and a battery. " * 10
+        + "Where did the Royal Society publish the results?"
+    )
+
+    async def run():
+        calls = []
+
+        def respond(request):
+            engine = request.url.params["engines"]
+            q = request.url.params["q"]
+            pageno = int(request.url.params.get("pageno", "1"))
+            calls.append((engine, pageno, q))
+            if engine == "yandex" and '"' in q:
+                return httpx.Response(200, json={"results": []})
+            if engine == "duckduckgo web" and pageno == 1:
+                spam = [
+                    {"url": f"https://spam{i}.example/search?q=electric%20telegraph%20copper%20wire", "title": "Search", "content": "", "engine": engine}
+                    for i in range(6)
+                ]
+                return httpx.Response(200, json={"results": spam})
+            return httpx.Response(200, json={"results": _rows(engine, [f"https://clean.example/{engine}/{pageno}"])})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            # Order yandex first so DDG web is chosen[1] (runs variants[1]), while yandex runs variants[0] (quoted).
+            s = SearXNG(Settings(searxng_text_engines="yandex,duckduckgo web", search_interval=0), client)
+            for e in s.engines:
+                s._judge(e, {"ok": True})
+            rows, errors = await s.search(question, news=False, time_range=None, language="en-US")
+            assert not errors and any("clean.example/duckduckgo web/2" in r["url"] for r in rows)
+            ddg_p1 = next(q for e, p, q in calls if e == "duckduckgo web" and p == 1)
+            ddg_p2 = next(q for e, p, q in calls if e == "duckduckgo web" and p == 2)
+            assert ddg_p2 == ddg_p1
+            yandex_p1 = next(q for e, p, q in calls if e == "yandex" and '"' in q)
+            yandex_relaxed = next(q for e, p, q in calls if e == "yandex" and '"' not in q)
+            assert yandex_relaxed == " ".join(yandex_p1.replace('"', " ").split())
+
+    asyncio.run(run())
 
 
 def test_overlong_structured_query_skips_incompatible_engines_without_benching():
