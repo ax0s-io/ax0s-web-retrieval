@@ -341,7 +341,7 @@ def _pdf_doc(body: bytes, max_pages: int) -> dict:
     finally:
         pdf.close()
     content = "\n\n".join(pages)
-    if total > max_pages:
+    if pages and total > max_pages:
         content += f"\n\n[stopped after {max_pages} of {total} pages]"
     return {
         "title": (meta.get("Title") or "").strip() or None,

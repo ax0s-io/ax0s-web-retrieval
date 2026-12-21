@@ -30,11 +30,13 @@ HIT: dict[str, int] = {}
 SEEN_COOKIES: list[str] = []
 
 
-def blank_pdf() -> bytes:
+def blank_pdf(pages=1) -> bytes:
     pdf = pdfium.PdfDocument.new()
-    pdf.new_page(200, 200)
+    for _ in range(pages):
+        pdf.new_page(200, 200).close()
     buf = io.BytesIO()
     pdf.save(buf)
+    pdf.close()
     return buf.getvalue()
 
 
@@ -205,6 +207,15 @@ def test_malformed_content_fails_one_url_not_the_batch(make):
 def test_scanned_pdf_is_incomplete_not_empty_success(make):
     doc = read(make(), "/scanned.pdf")
     assert doc["outcome"] == "incomplete" and "OCR" in doc["warning"]
+
+
+def test_capped_scanned_pdf_banner_is_not_text(make, monkeypatch):
+    monkeypatch.setitem(ROUTES, "/long.pdf", (200, {"content-type": "application/pdf"}, blank_pdf(41)))
+    monkeypatch.setattr("retrieval.service_read.PDF_MAX_PAGES", 40)
+    doc = read(make(), "/long.pdf")
+    assert doc["partial_pdf"] and doc["parsed_pages"] == 40 and doc["pages"] == 41
+    assert doc["outcome"] == "incomplete" and "OCR" in doc["warning"]
+    assert not doc["content"].strip()
 
 
 def test_short_page_without_scripts_is_complete(make):

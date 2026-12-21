@@ -47,6 +47,73 @@ def test_low_recall_retries_whole_article_not_mutated_candidate(monkeypatch):
     assert PROSE in doc["content"] and "Additional findings" in doc["content"]
 
 
+def test_unscoped_article_retries_precision_before_admitting_sidebars(monkeypatch):
+    html = ('<html><head><meta property="og:type" content="article"></head><body>'
+            + f"<p>{PROSE * 2}</p>" * 3 + "</body></html>")
+
+    def extract(tree, url, *, favor_precision=False, fast=False):
+        if fast:
+            return "Short sidebar"
+        return PROSE * 5 if favor_precision else PROSE * 5 + "Other headlines"
+
+    monkeypatch.setattr(content, "_trafilatura_text", extract)
+    doc, _ = content.extract_html(html, URL)
+    assert doc["content"] == PROSE * 5
+
+
+@pytest.mark.parametrize("wrapper", ["nav", "aside"])
+def test_unclosed_chrome_does_not_swallow_main(wrapper):
+    html = (f"<html><body><{wrapper}>menu<main><article><h1>Equipment</h1>"
+            f"<p>{PROSE * 3}</p><p>{PROSE * 3}</p></article></main></body></html>")
+    doc, _ = content.extract_html(html, URL)
+    assert PROSE in doc["content"]
+
+
+def test_product_recommendations_are_not_a_price_list():
+    cards = "".join(f'<li><a href="/{i}"><img src="/pic{i}">Recommended item {i} $25</a></li>'
+                    for i in range(50))
+    html = (f'<html><body><main><h1>Equipment</h1><p>{PROSE * 3}</p><p>{PROSE * 3}</p>'
+            f'<section class="related-products"><ul>{cards}</ul></section></main></body></html>')
+    doc, _ = content.extract_html(html, URL)
+    assert PROSE in doc["content"] and "Recommended item" not in doc["content"]
+
+
+def test_page_omits_nested_comment_articles_not_forum_posts():
+    post = '<article><p>Reply text.</p></article>'
+    comments = f'<div id="comments"><ol class="comment-list"><li>{post}</li></ol></div>'
+    assert "Reply text" not in content.page_markdown(f'<main><article>{PROSE}</article>{comments}</main>', URL)
+    assert "Reply text" in content.page_markdown(f'<main><div id="comments">{post}</div></main>', URL)
+
+
+def test_article_table_has_one_delimiter_and_separate_caption():
+    table = ('<table><caption>Mass by run</caption><thead><tr><td>Run</td><td>kg</td></tr></thead>'
+             '<tbody><tr><td rowspan="2">A</td><td>12</td></tr><tr><td>13</td></tr>'
+             '<tr><td colspan="2">End</td></tr></tbody></table>')
+    html = f'<article><p>{PROSE * 3}</p>{table}<p>{PROSE * 3}</p></article>'
+    doc, _ = content.extract_html(html, URL)
+    md = doc["variants"]["article"]
+    assert "Mass by run\n\n| Run | kg |" in md and md.count("|---|---|") == 1
+    assert "| A | 12 |" in md and "|  | 13 |" in md and "| End |  |" in md
+
+
+def test_tiny_table_is_not_an_empty_page():
+    doc, _ = content.extract_html("<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>", URL)
+    assert "| 1 | 2 |" in doc["content"]
+
+
+def test_math_source_replaces_katex_and_mathjax_preview_in_both_views():
+    html = (r'<html><body><p>Before <span class="katex"><span class="katex-mathml"><math>'
+            r'<semantics><mi>glyph</mi><annotation encoding="application/x-tex">\sqrt{x_i}</annotation>'
+            r'</semantics></math></span><span class="katex-html">glyph</span></span> after.</p>'
+            r'<span class="MathJax_Preview">preview</span><script type="math/tex; mode=display">a_1=42</script>'
+            r'<script>ignore()</script></body></html>')
+    doc, _ = content.extract_html(html, URL)
+    for md in doc["variants"].values():
+        assert md.count(r"$\sqrt{x_i}$") == 1 and "after." in md
+        assert md.count("$$") == 2 and "a_1=42" in md
+        assert not any(s in md for s in ("glyph", "preview", "ignore()"))
+
+
 def test_non_strict_low_recall_retries_intact_tree():
     paragraph = PROSE + "Engineers reviewed the flight logs after each launch to check the data for missing values."
     body = f"<p>{paragraph}</p>" * 3

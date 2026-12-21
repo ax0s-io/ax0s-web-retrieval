@@ -12,7 +12,7 @@ import pytest
 from retrieval import content, excerpts, multihop, scholar, service_read, wiki
 from retrieval.config import Settings
 from retrieval.net import Response
-from retrieval.search import merge_rrf, result
+from retrieval.search import SearchError, merge_rrf, result
 from retrieval.service import Service
 
 
@@ -35,6 +35,65 @@ def hit(i, source="searxng", text="Flight log."):
     if text:
         row.update(excerpts=[text], excerpt_matched=True)
     return row
+
+
+@pytest.mark.parametrize("excerpts", [True, False])
+def test_all_results_excluded_is_empty(gateway, excerpts):
+    async def search(query, **kwargs):
+        return [hit(1)], []
+
+    gateway.searxng.search = search
+    response = asyncio.run(gateway.search(["Flight log"], excerpts=excerpts, exclude_domains=["d1.example"]))
+    row = response["queries"][0]
+    assert row["results"] == [] and row["outcome"] == "empty"
+
+
+def test_sparse_recovery_retains_fast_sibling(gateway):
+    search = gateway.searxng
+    cancelled = asyncio.Event()
+    recovered = hit(9, "yandex")
+
+    async def request(query, engines, **kwargs):
+        if engines == ["yandex"]:
+            return [recovered], []
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async def run():
+        for engine in search.engines:
+            search._judge(engine, {"ok": True})
+        spam = [{**hit(i, "duckduckgo web"), "url": f"https://spam.example/search/{i}"} for i in range(6)]
+        batches = []
+        await search._recover_sparse('"Flight log"', search.engines, spam, [], None, None, None, 1,
+                                     asyncio.get_running_loop().time() + .05, batches.append)
+        assert cancelled.is_set()
+        assert batches == [[recovered]] and spam[-1] == recovered
+
+    search._run_engines = request
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["backend_down", "untrusted_engine"])
+def test_sparse_recovery_preserves_search_error(gateway, kind):
+    search = gateway.searxng
+    failure = SearchError("recovery failed", kind)
+
+    async def request(*args, **kwargs):
+        raise failure
+
+    search._run_engines = request
+    search.verdicts["yandex"] = {"ok": True}
+    errors = []
+    recovery = search._recover_sparse('"Flight log"', ["yandex"], [], errors, None, None, None, 1, None, None)
+    if kind == "backend_down":
+        asyncio.run(recovery)
+        assert errors == ["searxng: recovery failed"]
+    else:
+        with pytest.raises(SearchError) as raised:
+            asyncio.run(recovery)
+        assert raised.value is failure
 
 
 def test_warm_stream_preserves_enrichment_and_reads_cache_once(gateway, monkeypatch):
