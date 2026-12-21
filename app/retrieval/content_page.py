@@ -208,11 +208,13 @@ def _prose_stats(tree: lxml.html.HtmlElement) -> tuple[int, int]:
     prose_ps = 0
     prose_chars = 0
     for p in tree.iter("p"):
-        total = len(" ".join(p.text_content().split()))
-        if total < 60:
-            continue
-        link_c = sum(len(" ".join(a.text_content().split())) for a in p.iter("a"))
-        non_link = total - link_c
+        if len(p):
+            total = len(" ".join(p.text_content().split()))
+            if total < 60:
+                continue
+            non_link = total - sum(len(" ".join(a.text_content().split())) for a in p.iter("a"))
+        else:
+            non_link = len(" ".join((p.text or "").split()))
         if non_link >= 60:
             prose_ps += 1
             prose_chars += non_link
@@ -233,9 +235,13 @@ def _strip_chrome(tree: lxml.html.HtmlElement) -> None:
         if nid in CHROME_IDS or (nid and CHROME_TOKEN_RE.search(nid)) or (ncls and CHROME_TOKEN_RE.search(ncls)):
             doomed.append(node)
     for el in doomed:
-        if el.getparent() is not None and not el.xpath(".//h1|.//article|.//main"):
+        nid = (el.get("id") or "").lower()
+        # On posts each reply can be an article. In forums they may be the
+        # entire page, so require an explicit comment list before dropping them.
+        replies = nid == "comments" and el.find(".//*[@class='comment-list']") is not None
+        protected = ".//h1|.//main" if replies else ".//h1|.//article|.//main"
+        if el.getparent() is not None and not el.xpath(protected):
             # Never strip huge content wrappers, except explicit nav/sidebar/comment containers.
-            nid = (el.get("id") or "").lower()
             is_sidebar = "side" in nid or "nav" in nid or "menu" in nid or "comment" in nid
             if is_sidebar or (not el.xpath(".//table|.//pre") and len(el.text_content()) < 3000):
                 el.drop_tree()
@@ -257,7 +263,66 @@ def _drop_hidden_microdata(tree: lxml.html.HtmlElement) -> None:
                 node.drop_tree()
 
 
+def _restore_math(tree: lxml.html.HtmlElement, *, page: bool) -> None:
+    """Keep one TeX source, not the rendered glyphs plus a second accessible copy."""
+    for node in list(tree.iter("math", "script")):
+        if node.tag == "script":
+            mime, _, options = node.get("type", "").lower().partition(";")
+            if mime.strip() != "math/tex":
+                continue
+            tex = node.text or ""
+            block = "mode=display" in options.replace(" ", "")
+            prev = node.getprevious()
+            if tex.strip() and prev is not None and "MathJax_Preview" in prev.get("class", "").split():
+                prev.drop_tree()
+        else:
+            tex = next((a.text for a in node.iter("annotation") if a.text and a.text.strip() and
+                        a.get("encoding", "").lower() in ("application/x-tex", "application/x-latex")),
+                       node.get("alttext", ""))
+            block = node.get("display") == "block"
+            for parent in node.iterancestors("span"):
+                if "katex" in parent.get("class", "").split():
+                    node = parent
+                    outer = parent.getparent()
+                    if outer is not None and "katex-display" in outer.get("class", "").split():
+                        block = True
+                    break
+        if not tex.strip():
+            continue
+        # Trafilatura rewrites these delimiters and skips escaping TeX inside.
+        # The page converter instead passes dollar delimiters through unchanged.
+        left, right = (r"\[", r"\]") if block else (r"\(", r"\)")
+        if page:
+            left = right = "$$" if block else "$"
+        del node[:]
+        node.attrib.clear()
+        node.tag = "span"
+        node.text = left + tex.strip() + right
+
+
+def _unwrap_chrome_wrappers(
+    tree: lxml.html.HtmlElement, *, mains: list | None = None, has_prose: bool | None = None
+) -> None:
+    """Rewrite unclosed nav/aside/footer tags that swallowed <main> or prose-bearing <h1>."""
+    if mains is None:
+        mains = tree.xpath("//main|//*[@role='main']")
+    has_main = len(mains) == 1
+    anchor = mains[0] if has_main else tree.find(".//h1")
+    if anchor is None:
+        return
+    if not has_main:
+        if has_prose is None:
+            prose_ps, prose_chars = _prose_stats(tree)
+            has_prose = prose_ps >= 2 and prose_chars >= 400
+        if not has_prose:
+            return
+    for wrapper in anchor.iterancestors("nav", "aside", "footer"):
+        if has_main or _prose_stats(wrapper)[1] >= 400:
+            wrapper.tag = "div"
+
+
 def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
+    _restore_math(tree, page=True)
     # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
     for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
         if ("hidden" not in hdr.attrib and hdr.get("aria-hidden") != "true"
@@ -274,6 +339,7 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
             form.drop_tree()
         else:
             form.drop_tag()
+    _unwrap_chrome_wrappers(tree)
     _strip_chrome(tree)
     # Broken markup can put the entire main region inside a site header. Strip
     # headers inside the sole visible main, not its ancestors: we emit only main.

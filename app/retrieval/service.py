@@ -325,7 +325,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         if excerpts and rows:
             rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj)
         res["results"] = rows
-        if scope and not rows and res["outcome"] == "ok":
+        if not rows and res["outcome"] == "ok":
             res["outcome"] = "empty"
         elif rows and res["outcome"] == "empty":
             res["outcome"] = "ok"

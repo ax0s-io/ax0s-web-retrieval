@@ -439,7 +439,7 @@ class ReadMixin:
                     route.append({"step": "pdfium", "ms": ms(parse_start), "chars": len(doc["content"]), "pages": doc.get("pages")})
                     if not doc["content"].strip():
                         doc["incomplete"] = True
-                        doc["warning"] = "the PDF has no text layer (scanned or image-only); OCR is not supported"
+                        doc["warning"] = "the parsed PDF pages have no text layer (scanned or image-only); OCR is not supported"
                     return self._doc(doc, resp, "pdfium")
                 elif kind in ("markdown", "json", "text"):
                     if kind == "text" and resp.body[:1024].lstrip().startswith((b"<", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):

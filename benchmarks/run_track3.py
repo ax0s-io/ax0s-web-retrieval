@@ -3,11 +3,11 @@
 
 Runs against a live ax0s-web-retrieval gateway (`/v1/search`, `excerpts=true`) with:
   1. Pre-fetch domain exclusion (`exclude_domains=["huggingface.co", "kaggle.com"]`) so dataset
-     mirrors never leak answers or consume excerpt fetch slots, plus a post-fetch leak assertion.
+     matches are excluded before fetching, then checked and filtered again before grading.
   2. Exact upstream reader, grader, and SUPPORT_PROMPT (`--support-check`) prompts with
      `claude-haiku-5-5` (matching `runs/haiku-2026-11/report.md`).
-  3. Resumable JSONL checkpointing (`--resume`) so long full-dataset runs (2,182 Qs) never lose
-     progress.
+  3. Scored JSONL checkpoints. Retry failed cases with --resume on the same output file,
+     not on the .errors.jsonl sidecar or a historical run.
   4. 95% Wilson confidence intervals and exact comparison against all 10 published APIs on the
      same question IDs.
 
@@ -18,21 +18,19 @@ Example (full 2,182 questions against local docker compose stack):
     python3 benchmarks/run_track3.py \
         --dataset-dir benchmarks/repos/web-search-api-benchmark \
         --base http://127.0.0.1:8890 \
-        --out benchmarks/results/track3_full_2182.jsonl \
-        --resume
+        --out benchmarks/results/track3_fresh.jsonl
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import math
 import os
-import re
 import statistics
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -145,7 +143,6 @@ def make_llm_caller(backend: str, model: str):
             body = json.dumps({
                 "model": model,
                 "max_tokens": 256,
-                "temperature": 0,
                 "messages": [{"role": "user", "content": prompt}],
             }).encode()
             req = urllib.request.Request(
@@ -159,6 +156,8 @@ def make_llm_caller(backend: str, model: str):
             )
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = json.loads(r.read())
+            if data.get("stop_reason") != "end_turn":
+                raise RuntimeError(f"LLM stopped: {data.get('stop_reason')}")
             return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
         raise ValueError(f"unknown llm backend: {backend}")
 
@@ -195,33 +194,36 @@ def live_search(base_url: str, query: str, exclude_domains: list[str], excerpt_c
     return data["queries"][0], time.perf_counter() - t0
 
 
+GRADES = {"A": "CORRECT", "B": "INCORRECT", "C": "NOT_ATTEMPTED"}
+SEARCH_OUTCOMES = ("ok", "empty", "degraded")
+
+
 def grade_one(dataset: str, question: str, gold: str, context: str, grader_template: str, llm) -> tuple[str, str, bool]:
     prompt = READER_PROMPT.format(question=question, context=context or "(no results)")
     if dataset == "freshqa":
         prompt = DATED_PREFIX.format(today=AS_OF["freshqa"]) + FALSE_PREMISE_LINE + prompt
     elif dataset == "frames":
         prompt = DATED_PREFIX.format(today=AS_OF["frames"]) + prompt
-    pred = llm(prompt)
+    pred = llm(prompt).strip()
+    if not pred:
+        raise ValueError("empty reader output")
 
     g_prompt = grader_template.format(question=question, target=gold, predicted_answer=pred)
     if dataset == "freshqa":
         g_prompt = FRESHQA_GRADER_RULES + g_prompt
     g_out = llm(g_prompt)
     lines = [ln.strip() for ln in g_out.splitlines() if ln.strip()]
-    letter = "C"
-    for ln in reversed(lines):
-        m = re.search(r"\b([ABC])\b", ln)
-        if m:
-            letter = m.group(1)
-            break
+    if not lines or lines[-1] not in GRADES or any(line in GRADES for line in lines[:-1]):
+        raise ValueError("grader must end with a single unambiguous A, B or C")
+    letter = lines[-1]
 
-    correct = letter == "A"
     supported = False
-    if correct:
-        verdict = llm(SUPPORT_PROMPT.format(question=question, answer=pred, context=context))
-        supported = "NOT_SUPPORTED" not in verdict.upper()
-    grade = "CORRECT" if correct else ("INCORRECT" if letter == "B" else "NOT_ATTEMPTED")
-    return pred, grade, supported
+    if letter == "A":
+        verdict = llm(SUPPORT_PROMPT.format(question=question, answer=pred, context=context)).strip()
+        if verdict not in {"SUPPORTED", "NOT_SUPPORTED"}:
+            raise ValueError("invalid support verdict")
+        supported = verdict == "SUPPORTED"
+    return pred, GRADES[letter], supported
 
 
 def print_report(runs_dir: Path, records: list[dict], datasets: list[str]) -> None:
@@ -261,7 +263,7 @@ def print_report(runs_dir: Path, records: list[dict], datasets: list[str]) -> No
             rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and json.loads(ln)["id"] in ids]
             if not rows:
                 continue
-            csup = sum(1 for r in rows if r.get("grade") == "CORRECT" and r.get("supported") is not False)
+            csup = sum(1 for r in rows if r.get("grade") == "CORRECT" and r.get("supported") is True)
             ccor = sum(1 for r in rows if r.get("grade") == "CORRECT")
             times = [r["search_latency_s"] for r in rows if isinstance(r.get("search_latency_s"), (int, float))]
             cp50 = statistics.median(times) if times else 0.0
@@ -317,19 +319,44 @@ def main() -> None:
     excluded = [d.strip().lower() for d in args.exclude_domains.split(",") if d.strip()]
     llm = make_llm_caller(args.llm, args.model)
 
-    existing: dict[tuple[str, str], dict] = {}
+    all_q = [(ds, r) for ds in datasets for r in load_questions(runs_dir, ds, args.offset, args.limit)]
+    order = {(ds, str(r["id"])): i for i, (ds, r) in enumerate(all_q)}
+    if not all_q or len(order) != len(all_q):
+        ap.error("empty question set or duplicate question IDs")
+    # Bind the checkpoint to the exact cases, runner (including prompts), and request settings.
+    config = {
+        "runner": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "grader": grader_template, "llm": args.llm, "model": args.model, "base": args.base,
+        "exclude": sorted(excluded), "excerpt_chars": args.excerpt_chars,
+        "cases": [(ds, r["id"], r["problem"], r["gold"]) for ds, r in all_q],
+    }
+    run_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    existing = {}
     if args.resume and args.out.exists():
         for ln in args.out.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
-            row = json.loads(ln)
-            existing[(row["dataset"], str(row["id"]))] = row
+            try:
+                row = json.loads(ln)
+            except json.JSONDecodeError as exc:
+                raise SystemExit("incomplete or invalid checkpoint: resume from scored rows only") from exc
+            if (
+                not isinstance(row, dict) or "error" in row or "stage" in row
+                or row.get("outcome") not in SEARCH_OUTCOMES
+                or row.get("grade") not in GRADES.values()
+                or not isinstance(row.get("supported"), bool)
+                or (row["supported"] and row["grade"] != "CORRECT")
+                or isinstance(row.get("search_s"), bool)
+                or not isinstance(row.get("search_s"), (int, float))
+                or not isinstance(row.get("pred"), str) or not row["pred"].strip()
+                or "dataset" not in row or "id" not in row
+            ):
+                raise SystemExit("incomplete or invalid checkpoint: resume from scored rows only")
+            key = (row["dataset"], str(row["id"]))
+            if row.get("run_id") != run_id or key not in order or key in existing:
+                raise SystemExit("checkpoint mismatch: use a new --out for this configuration")
+            existing[key] = row
         print(f"Resuming: loaded {len(existing)} completed questions from {args.out}", flush=True)
-
-    all_q: list[tuple[str, dict]] = []
-    for ds in datasets:
-        for r in load_questions(runs_dir, ds, args.offset, args.limit):
-            all_q.append((ds, r))
 
     pending = [(ds, r) for ds, r in all_q if (ds, str(r["id"])) not in existing]
     print(
@@ -339,7 +366,6 @@ def main() -> None:
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    write_lock = threading.Lock()
     done_records = list(existing.values())
 
     if pending:
@@ -352,46 +378,32 @@ def main() -> None:
 
         def process_one(pair: tuple[str, dict]) -> dict:
             ds, r = pair
-            with search_sem:
-                try:
+            item = {"dataset": ds, "id": r["id"], "problem": r["problem"], "gold": r["gold"], "run_id": run_id}
+            stage = "search"
+            try:
+                with search_sem:
+                    start = time.perf_counter()
                     qres, dt = live_search(args.base, r["problem"], excluded, args.excerpt_chars)
-                    raw_res = qres.get("results") or []
+                    item.update(search_s=dt, outcome=qres["outcome"])
+                    if item["outcome"] not in SEARCH_OUTCOMES:
+                        raise ValueError(f"search outcome: {item['outcome']}")
+                    raw_res = qres["results"]
                     leaks = [x["url"] for x in raw_res if is_excluded_url(x.get("url") or "", excluded)]
                     clean_res = [x for x in raw_res if not is_excluded_url(x.get("url") or "", excluded)]
                     ctx = format_context(clean_res)
-                    item = {
-                        "dataset": ds,
-                        "id": r["id"],
-                        "problem": r["problem"],
-                        "gold": r["gold"],
-                        "search_s": round(dt, 3),
-                        "outcome": qres.get("outcome"),
-                        "n_res": len(clean_res),
-                        "n_ex": sum(1 for x in clean_res if x.get("excerpts")),
-                        "leak_urls": leaks,
-                        "ctx_len": len(ctx),
-                    }
-                except Exception as exc:
-                    ctx = ""
-                    item = {
-                        "dataset": ds,
-                        "id": r["id"],
-                        "problem": r["problem"],
-                        "gold": r["gold"],
-                        "search_s": 0.0,
-                        "outcome": "error",
-                        "error": str(exc)[:160],
-                        "n_res": 0,
-                        "n_ex": 0,
-                        "leak_urls": [],
-                        "ctx_len": 0,
-                    }
+                    item.update(n_res=len(clean_res), n_ex=sum(1 for x in clean_res if x.get("excerpts")),
+                                leak_urls=leaks, ctx_len=len(ctx))
 
-            pred, grade, supported = grade_one(ds, r["problem"], r["gold"], ctx, grader_template, llm)
+                stage = "grade"
+                pred, grade, supported = grade_one(ds, r["problem"], r["gold"], ctx, grader_template, llm)
+            except Exception as exc:
+                item.setdefault("search_s", time.perf_counter() - start)
+                return {**item, "stage": stage, "error": type(exc).__name__, "detail": str(exc)[:160]}
             return {**item, "pred": pred, "grade": grade, "supported": supported}
 
         mode = "a" if args.resume and args.out.exists() else "w"
-        with args.out.open(mode, encoding="utf-8") as fh:
+        error_path = args.out.with_suffix(".errors.jsonl")
+        with args.out.open(mode, encoding="utf-8") as fh, error_path.open(mode, encoding="utf-8") as failed:
             workers = max(args.search_workers, args.grade_workers)
             with cf.ThreadPoolExecutor(max_workers=workers) as ex:
                 it = iter(pending)
@@ -405,32 +417,33 @@ def main() -> None:
                     done_set, in_flight = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
                     for fut in done_set:
                         rec = fut.result()
-                        with write_lock:
-                            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                            fh.flush()
+                        target = failed if "error" in rec else fh
+                        target.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        target.flush()
+                        if "error" in rec:
+                            errors += 1
+                        else:
                             done_records.append(rec)
-                            completed_new += 1
-                            if rec.get("outcome") in ("failed", "error"):
-                                errors += 1
-                            if completed_new % 50 == 0 or completed_new == len(pending):
-                                elapsed = time.perf_counter() - t0
-                                rate = completed_new / max(1.0, elapsed)
-                                eta_m = (len(pending) - completed_new) / max(0.01, rate) / 60.0
-                                sup_so_far = sum(1 for x in done_records if x.get("supported"))
-                                print(
-                                    f"  done {len(done_records)}/{len(all_q)} (+{completed_new}/{len(pending)}, "
-                                    f"{elapsed / 60:.1f}m elapsed, ETA {eta_m:.1f}m, "
-                                    f"supported={sup_so_far}/{len(done_records)}={sup_so_far / len(done_records) * 100:.1f}%, "
-                                    f"search_errors={errors})",
-                                    flush=True,
-                                )
+                        completed_new += 1
+                        if completed_new % 50 == 0 or completed_new == len(pending):
+                            elapsed = time.perf_counter() - t0
+                            rate = completed_new / max(1.0, elapsed)
+                            eta_m = (len(pending) - completed_new) / max(0.01, rate) / 60.0
+                            sup_so_far = sum(1 for x in done_records if x.get("supported"))
+                            print(
+                                f"  scored {len(done_records)}/{len(all_q)} (+{completed_new}/{len(pending)} attempted, "
+                                f"{elapsed / 60:.1f}m elapsed, ETA {eta_m:.1f}m, "
+                                f"supported={sup_so_far}/{len(done_records)}, errors={errors})",
+                                flush=True,
+                            )
                         nxt = next(it, None)
                         if nxt is not None:
                             in_flight.add(ex.submit(process_one, nxt))
 
-    # Order records consistently with dataset order for reporting.
-    order = {(ds, str(r["id"])): i for i, (ds, r) in enumerate(all_q)}
-    done_records.sort(key=lambda r: order.get((r["dataset"], str(r["id"])), 10**9))
+        if errors:
+            raise SystemExit(f"incomplete: {errors} errors in {error_path}; retry with --resume")
+
+    done_records.sort(key=lambda r: order[(r["dataset"], str(r["id"]))])
     print_report(runs_dir, done_records, datasets)
 
 

@@ -55,6 +55,7 @@ services:
     volumes: ["data:/data"]
     environment:
       SEARXNG_URL: http://searxng:8080
+      SEARXNG_TEXT_ENGINES: ${SEARXNG_TEXT_ENGINES:-duckduckgo web,yandex}
       CRAWL4AI_URL: ${CRAWL4AI_URL:-}
       CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:-}
       KEENABLE_ENABLED: ${KEENABLE_ENABLED:-false}

@@ -744,22 +744,33 @@ class SearXNG:
             recovery_tasks.append(asyncio.create_task(
                 self._run_engines(query, ["duckduckgo web"], time_range=time_range, language=language, page=2)
             ))
-        if recovery_tasks:
+        if not recovery_tasks:
+            return
+        try:
+            remaining = 0.75 if deadline is None else min(0.75, max(0, deadline - loop.time()))
+            await asyncio.wait(recovery_tasks, timeout=remaining)
+        finally:
+            for task in recovery_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*recovery_tasks, return_exceptions=True)
+
+        # Keep finished siblings in submission order, with the primary wave's error policy.
+        for task in recovery_tasks:
+            if task.cancelled():
+                continue
             try:
-                remaining = 0.75 if deadline is None else min(0.75, max(0, deadline - loop.time()))
-                rec_runs = await asyncio.wait_for(asyncio.gather(*recovery_tasks, return_exceptions=True), timeout=remaining)
-                for rr in rec_runs:
-                    if isinstance(rr, tuple):
-                        rlist, ulist = rr
-                        rclean = clean_rows(scoped(rlist, scope), query)
-                        rows.extend(rclean)
-                        live_err.extend(ulist)
-                        if on_batch is not None and rclean:
-                            on_batch(rclean)
-            except asyncio.TimeoutError:
-                for rt in recovery_tasks:
-                    rt.cancel()
-                await asyncio.gather(*recovery_tasks, return_exceptions=True)
+                batch, failures = task.result()
+            except SearchError as exc:
+                if exc.kind != "backend_down":
+                    raise
+                live_err.append(f"searxng: {exc}")
+                continue
+            clean = clean_rows(scoped(batch, scope), query)
+            rows.extend(clean)
+            live_err.extend(failures)
+            if on_batch is not None and clean:
+                on_batch(clean)
 
 
     async def _search(self, query: str, *, news: bool, time_range: str | None, language: str | None, page: int = 1, engines: list[str] | None = None, paced: bool = True) -> tuple[list[dict], list[str]]:

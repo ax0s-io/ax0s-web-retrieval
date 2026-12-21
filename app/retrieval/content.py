@@ -41,8 +41,9 @@ from .content_formats import (
 from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
     CHROME_TOKENS, CHROME_TOKEN_RE, parse_tree, extract_meta, _trim_edge_nav, _prose_stats,
-    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree,
-    BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars, page_markdown,
+    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _restore_math,
+    _unwrap_chrome_wrappers, BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars,
+    page_markdown,
 )
 from .content_tables import (
     ENUM, SINGULAR, URL_REQUEST, VINTAGE, YEAR, RELEASE, set_intent, LINK, ROW, SCOPE, SEP, _label,
@@ -162,6 +163,12 @@ def _prose_article(tree: lxml.html.HtmlElement, url: str, strict: bool,
         candidate[0].tail = None
     article = _trafilatura_text(candidate, url, favor_precision=strict, fast=True)
     a = text_len(article)
+    # Without a narrower body, fast mode can pick a sidebar. Restore
+    # Trafilatura's external comparisons before relaxing article precision.
+    if a < minimum and strict and candidate is tree:
+        precise = _trafilatura_text(tree, url, favor_precision=True)
+        if text_len(precise) >= minimum:
+            return precise
     if a < minimum:
         fallback = _trafilatura_text(tree, url)
         if text_len(fallback) > a * 1.5:
@@ -208,6 +215,42 @@ def _metadata(tree, cleaned: str, url: str) -> dict:
 def html_doc(html: bytes | str, url: str) -> dict:
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     return {**_metadata(parse_tree(cleaned), cleaned, url), "content": _trafilatura_text(cleaned, url)}
+
+
+PRODUCT_SCHEMA = re.compile(r'"@type"\s*:\s*"Product(?:Group)?"')
+
+
+def _is_catalog(tree, main, og_type: str) -> bool:
+    # Don't mistake a product gallery or a recommendations carousel for a
+    # pricing grid. Some stores use only cards, without Product metadata.
+    if og_type.startswith("article"):
+        return False
+    if og_type.startswith("product") or any(
+        PRODUCT_SCHEMA.search(s.text or "") for s in tree.iter("script")
+        if s.get("type") == "application/ld+json"
+    ):
+        return True
+    return (main is not None and len(main.xpath(".//a//img")) >= 10
+            and len(MONEY.findall(main.text_content())) >= 10
+            and main.find(".//*[@id='comments']//article") is None)
+
+
+def _prepare_article_tables(tree: lxml.html.HtmlElement) -> None:
+    # Trafilatura emits a delimiter row per header (including captions),
+    # but none at all for td-only grids. Match the page converter's first row.
+    for table in tree.iter("table"):
+        if table.get("role") == "presentation" or table.find(".//table") is not None:
+            continue
+        row = table.find(".//tr")
+        if row is None or len(row) < 2:
+            continue
+        caption = table.find("caption")
+        if caption is not None and table.getparent() is not None:
+            caption.tag = "p"
+            table.addprevious(caption)
+        if row.find("th") is None:
+            for cell in row.iterchildren("td"):
+                cell.tag = "th"
 
 
 def _main_structure(main: lxml.html.HtmlElement, article: bool, hub_link_share: float) -> tuple[bool, int]:
@@ -263,7 +306,7 @@ def extract_html(
     tree = parse_tree(cleaned)
     meta = _metadata(tree, cleaned, url)
     embedded = ""
-    discussion = has_prose = structured = has_main = is_article_meta = False
+    discussion = has_prose = structured = has_main = is_article_meta = retail = False
     p = links = main_chars = 0
     page = None
     if tree is None:
@@ -274,6 +317,8 @@ def extract_html(
         structured = not force_article and sum(1 for _ in tree.iter("pre")) >= 3
         mains = tree.xpath("//main|//*[@role='main']")
         has_main = len(mains) == 1
+        # A missing closing tag can put the entire story inside navigation.
+        _unwrap_chrome_wrappers(tree, mains=mains, has_prose=has_prose)
         if has_main:
             discussion = any(
                 re.search(r"(?:^|[\s_-])(?:thread|discussion|forum)(?:$|[\s_-])", node.get("class", ""), re.I)
@@ -285,8 +330,11 @@ def extract_html(
         og_article = og_type.startswith("article")
         articles = list(tree.iter("article"))
         is_article_meta = og_article or bool(articles)
-        if has_main and has_prose and not force_article and not structured:
-            structured, main_chars = _main_structure(mains[0], is_article_meta, hub_link_share)
+        if not force_article and not structured:
+            gallery = mains[0] if has_main and len(articles) != 1 else None
+            retail = not discussion and _is_catalog(tree, gallery, og_type)
+            if has_main and has_prose and not retail:
+                structured, main_chars = _main_structure(mains[0], is_article_meta, hub_link_share)
 
     # When structure already requires a page comparison, make that view first.
     # Skip the article pass only for substantial, unambiguous page evidence.
@@ -295,13 +343,16 @@ def extract_html(
         p = text_len(page)
         why = None
         links = link_share(page)
-        if not force_article and not discussion and p >= max(thin_chars, prose_chars):
+        if not force_article and not discussion and not retail and p >= max(thin_chars, prose_chars):
             threshold = min(0.70, hub_link_share) if has_main else 0.70
             why = _quick_page_reason(tree, page, p, links, threshold, prose_chars, has_main and not is_article_meta)
         if why and not _has_body_access_wall(tree, cleaned.encode()):
             doc = {**meta, "variants": {"article": None, "page": page}, "content": page, "backend": "page-markdown"}
             step = {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page", "why": why}
             return doc, step
+    if tree is not None:
+        _prepare_article_tables(tree)
+        _restore_math(tree, page=False)
     if tree is not None and not has_prose:
         if p < thin_chars and tree.find(".//script") is not None:
             # Trafilatura itself can read JSON-LD on thin pages. Don't let
@@ -312,6 +363,10 @@ def extract_html(
             elif not force_article:
                 embedded = _extract_embedded_json(tree, thin_chars)
         _normalize_article_tree(tree)
+        article = _trafilatura_text(tree, url)
+    elif retail:
+        # Compare full candidates, but never promote product scripts into prose.
+        lxml.etree.strip_elements(tree, "script", with_tail=False)
         article = _trafilatura_text(tree, url)
     elif tree is not None:
         # Only prune after metadata and page conversion. Shells still need their scripts.
@@ -350,8 +405,12 @@ def extract_html(
     # Login instructions and account links are not a recovery, but ignore header/nav login bars.
     if a < thin_chars <= p and _has_body_access_wall(tree, cleaned.encode()):
         keep_article = True
+    if retail and a >= thin_chars:
+        keep_article = True
     if page and not force_article and not keep_article:
-        if a < thin_chars and (p >= thin_chars or p >= max(40, 1.5 * a)):
+        if not a and len(TABLE_ROW.findall(page)) >= 3:
+            why = "article extraction dropped a table"
+        elif a < thin_chars and (p >= thin_chars or p >= max(40, 1.5 * a)):
             why = f"article extraction kept {a} of {p} text chars"
         elif links >= 0.70 or (has_main and links >= hub_link_share):
             why = f"a list or hub page: {links:.0%} of its text is links"

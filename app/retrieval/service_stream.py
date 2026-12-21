@@ -92,7 +92,9 @@ class StreamingMixin:
                     prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at,
                 )
             res = {**res, "query": query, "results": rows, "route": route, "cached": False}
-            if rows and res.get("outcome") in ("empty", "failed"):
+            if not rows and res["outcome"] == "ok":
+                res["outcome"] = "empty"
+            elif rows and res.get("outcome") in ("empty", "failed"):
                 res["outcome"] = "degraded" if res.pop("error", None) else "ok"
             return res
         finally:
