@@ -10,7 +10,7 @@ import pytest
 
 from retrieval import excerpts, service, service_excerpts, ssrf, wiki
 from retrieval.config import Settings
-from retrieval.net import FetchError, Fetcher, restrict_destinations
+from retrieval.net import Fetcher, FetchError, restrict_destinations
 from retrieval.service_excerpts import ExcerptMixin, Speculation
 
 
@@ -480,8 +480,47 @@ def test_excluded_candidates_redirects_and_cache_cannot_supply_passages():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("search_first", [True, False])
+def test_robots_policy_isolated_from_concurrent_read(search_first):
+    writes = []
+    cache = SimpleNamespace(get=lambda *_: None, set=lambda *args: writes.append(args))
+    fetcher = Fetcher(Settings(egress_proxy="", respect_robots=True), cache)
+    origin = "https://source0.example"
+    rules = "User-agent: *\nDisallow: /private"
+
+    async def once(url, *args, **kwargs):
+        assert url == origin + "/robots.txt"
+        await asyncio.sleep(0)
+        return SimpleNamespace(status=200, body=rules.encode())
+
+    fetcher._once = once
+
+    async def search():
+        with (
+            restrict_destinations(lambda url: url.endswith("/robots.txt")),
+            pytest.raises(FetchError, match="excluded destination") as exc,
+        ):
+            await fetcher.robots_allows(URLS[0])
+        assert exc.value.kind == "blocked"
+        assert origin not in fetcher.robots_mem and not writes
+
+    async def run():
+        read = fetcher.robots_allows(URLS[0])
+        tasks = (search(), read) if search_first else (read, search())
+        results = await asyncio.gather(*tasks)
+        assert results[1 if search_first else 0] is True
+        assert not await fetcher.robots_allows(origin + "/private")
+        assert writes == [("robots", origin, rules, fetcher.s.robots_ttl)]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("direct", [True, False])
-def test_excluded_http_redirect_rejected_before_next_connection(monkeypatch, direct):
+@pytest.mark.parametrize(("location", "error"), [
+    ("//blocked.example/article", "excluded destination"),
+    ("http://[::1", "malformed redirect"),
+])
+def test_unsafe_http_redirect_rejected_before_next_connection(monkeypatch, direct, location, error):
     calls = []
 
     class Session:
@@ -498,7 +537,7 @@ def test_excluded_http_redirect_rejected_before_next_connection(monkeypatch, dir
             calls.append(url)
             if not direct:
                 assert kw["allow_redirects"] is False
-            self.headers = {"location": "//blocked.example/article"}
+            self.headers = {"location": location}
             self.status_code = 302
             self.quit_now = asyncio.Event()
             return self
@@ -515,9 +554,12 @@ def test_excluded_http_redirect_rejected_before_next_connection(monkeypatch, dir
     fetcher = Fetcher(Settings(egress_proxy=""), None)
     if not direct:
         fetcher.session = Session()
-    with restrict_destinations(lambda u: service._domain_excluded(u, ("blocked.example",))):
-        with pytest.raises(FetchError, match="excluded destination"):
-            asyncio.run(fetcher.get(URLS[0]))
+    with (
+        restrict_destinations(lambda u: service._domain_excluded(u, ("blocked.example",))),
+        pytest.raises(FetchError, match=error) as exc,
+    ):
+        asyncio.run(fetcher.get(URLS[0]))
+    assert exc.value.kind == "blocked"
     assert calls == [URLS[0]]
 
 

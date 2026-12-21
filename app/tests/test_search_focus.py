@@ -12,7 +12,6 @@ from retrieval.search import result
 from retrieval.search_focus import SearchFocus
 from retrieval.service import Service
 
-
 BIRTH = 'When was Arden born?'
 CAREER = '\n\n'.join(f'Arden appeared in production {i}. ' * 14 for i in range(12))
 BIO = ('{{Infobox person\n|awards=' + 'a' * 560 + '\n|occupation=' + 'b' * 560

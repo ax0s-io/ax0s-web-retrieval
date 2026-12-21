@@ -224,7 +224,10 @@ class Fetcher:
                             return
                         if hop == 8:
                             raise FetchError("too many redirects", kind="redirects")
-                        url = urljoin(url, location)
+                        try:
+                            url = urljoin(url, location)
+                        except ValueError:
+                            raise URLRejected("malformed redirect") from None
                         kwargs["quote"] = False  # Keep signed redirect queries opaque.
                     finally:
                         if getattr(response, "quit_now", None) is not None:
@@ -396,7 +399,11 @@ class Fetcher:
             return True if rp is None else rp.can_fetch(self.s.robots_token, url)
         text = self.cache.get("robots", origin) if self.cache is not None else None
         if text is None:
-            text, _ = await self.robots_flight.do(origin, lambda: self._fetch_robots(origin, timeout=timeout))
+            # A search-only redirect policy must not affect concurrent reads, or vice versa.
+            if _destination_blocked.get():
+                text = await self._fetch_robots(origin, timeout=timeout)
+            else:
+                text, _ = await self.robots_flight.do(origin, lambda: self._fetch_robots(origin, timeout=timeout))
         if not text.strip():
             rp = None
         else:

@@ -88,7 +88,7 @@ def _can_excerpt(url: str, query: str = "") -> bool:
     host = host_of(url).rstrip(".").removeprefix("www.")
     for domain in SKIP_EXCERPT_HOSTS:
         if host == domain or host.endswith("." + domain):
-            if not re.search(rf"\b{re.escape(domain.split('.')[0])}\b", query, re.I):
+            if not re.search(rf"\b{re.escape(domain.split('.')[0])}\b", query, re.IGNORECASE):
                 return False
             break
     path = urlsplit(url).path.lower()

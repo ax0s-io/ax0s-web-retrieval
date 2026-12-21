@@ -65,8 +65,9 @@ def test_single_fallback_only_after_both_empty_lanes(monkeypatch, question):
 
 
 @pytest.mark.parametrize('status', [429, 503])
-@pytest.mark.parametrize('delay', [None, '0', '30'])
-def test_retry_after_only_suppresses_refusing_edition(status, delay):
+@pytest.mark.parametrize(('delay', 'seconds'), [(None, 0), ('0', 0), ('30', 30), ('86400', 300)])
+def test_retry_after_only_suppresses_refusing_edition(monkeypatch, status, delay, seconds):
+    monkeypatch.setattr(wiki, 'time', SimpleNamespace(monotonic=lambda: 1000.0))
     calls = []
 
     async def get(url, **kwargs):
@@ -78,8 +79,11 @@ def test_retry_after_only_suppresses_refusing_edition(status, delay):
         for edition in ('en', 'en', 'simple'):
             assert await wiki._wiki_query(fetcher, {'titles': 'Orion'}, project=edition) is None
 
+        if seconds:
+            assert fetcher.wiki_retry_at['en'] == 1000.0 + seconds
+
     asyncio.run(exercise())
-    assert len(calls) == (2 if delay == '30' else 3)
+    assert len(calls) == (2 if seconds else 3)
     assert calls[-1].startswith('https://simple.wikipedia.org/')
 
 

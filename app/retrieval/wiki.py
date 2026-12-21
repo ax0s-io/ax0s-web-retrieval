@@ -218,7 +218,7 @@ def _cirrus_text(query: str) -> str:
 
 
 _ANCHOR = re.compile(WORD_TOKEN.pattern + r"|\b\d\b")
-_ORDINALS = frozenset("first second third fourth fifth sixth seventh eighth ninth tenth".split())
+_ORDINALS = frozenset(("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"))
 
 
 def cirrus_query(query: str, limit: int = 7, *, names: frozenset[str] = frozenset()) -> str:
@@ -745,6 +745,7 @@ async def _wiki_query(fetcher: Fetcher, params: dict, timeout: float = 1.6, *, p
         if r.status in (429, 503):
             delay = retry_after_seconds(r.headers.get("retry-after"))
             if delay:
+                delay = min(delay, 300.0)
                 cooldown = getattr(fetcher, "wiki_retry_at", {})
                 cooldown[project] = max(cooldown.get(project, 0), time.monotonic() + delay)
                 fetcher.wiki_retry_at = cooldown
@@ -1015,9 +1016,9 @@ async def search_wikipedia(
     text = re.sub(
         r"^(?:(?:please|(?:can|could|would) you(?: please)?|tell me|help me find|i (?:want|would like) to know|"
         r"according to|(?:in |on )?(?:what|which) (?:year|date)|how many|"
-        r"what (?:is|was) the (?:full |official )?name of)\s+)+", "", eff_q, flags=re.I,
+        r"what (?:is|was) the (?:full |official )?name of)\s+)+", "", eff_q, flags=re.IGNORECASE,
     )
-    text = re.sub(r"[, ]+(?:please|thank you|thanks|if possible)[?!. ]*$", "", text, flags=re.I)
+    text = re.sub(r"[, ]+(?:please|thank you|thanks|if possible)[?!. ]*$", "", text, flags=re.IGNORECASE)
     text = text.replace("“", '"').replace("”", '"')
     entities = extract_entity_queries(text, limit=max_ent, article_search=True)
     names = frozenset(w for name in entities for w in name.split() if w[0].isupper())

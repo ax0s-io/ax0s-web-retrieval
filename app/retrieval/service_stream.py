@@ -5,9 +5,9 @@ import time
 
 from . import multihop, routing, scholar, wiki
 from .search import SITE_URL_RE, SiteScope, is_query_echo_spam, scoped
+from .search_focus import SearchFocus
 from .service_common import _domain_excluded, _excluded_source, ms
 from .service_excerpts import Speculation
-from .search_focus import SearchFocus
 from .service_fusion import cancel_tasks
 
 

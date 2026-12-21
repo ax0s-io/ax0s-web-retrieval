@@ -102,6 +102,12 @@ def test_scholar_preserves_late_title_and_citation():
     assert scholar._clean_query('Read "Coastal Habitats" by López') == "Read Coastal Habitats by López"
 
 
+@pytest.mark.parametrize("term", ["drift", "sea ice"])
+def test_scholar_keeps_lowercase_context_around_short_quotes(term):
+    query = f'how does "{term}" affect coastal habitats in winter? ' + "marine ecology research " * 7
+    assert scholar._clean_query(query) == query.replace('"', "")[:180]
+
+
 def test_domain_excluded_unwraps_proxy_urls():
     from retrieval.service import _domain_excluded
 

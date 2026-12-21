@@ -62,7 +62,7 @@ def _clean_query(query: str) -> str:
         return clean
     # Lead with the longest quoted title: PMC only uses the first seven content words.
     title = max(re.findall(r'"([^"]+)"', q), key=len, default="").strip()
-    if not title:
+    if len(title.split()) < 3:
         return clean[:180]
     context = re.sub(r'"[^"]+"', " ", q)
     years = re.findall(r"\b\d{4}\b", context)

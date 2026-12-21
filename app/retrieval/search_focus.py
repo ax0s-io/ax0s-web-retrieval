@@ -17,7 +17,7 @@ _FORMS = (
 _ALIAS = {word: forms.split()[0] for forms in _FORMS for word in forms.split()}
 _FIELD = re.compile(r'^[-* ]*([a-zA-Z][\w -]{0,48}):\s*\S')
 _CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
-_SCOPE = re.compile(r'^#{1,6}\s|^\[page \d+\]$', re.I)
+_SCOPE = re.compile(r'^#{1,6}\s|^\[page \d+\]$', re.IGNORECASE)
 _LIST = re.compile(r'^(?:[-*+] |\d+[.)] )')
 _BOUNDARY = re.compile(
     r"\b(?:no|not|never|none|neither|without|extinct|extinction|nonexistent|discontinued|ceased|"
@@ -65,7 +65,7 @@ class SearchFocus:
         self.names = _terms(' '.join(re.findall(r'\b[A-Z]\w+', query)))
         self.ids = {w for w in self.terms if any(map(str.isdigit, w)) and not w.isdigit()}
         self.needles = self.terms | {k for k, v in _ALIAS.items() if v in self.terms}
-        self.labels = [re.compile(rf'\b{re.escape(label)}\b', re.I)
+        self.labels = [re.compile(rf'\b{re.escape(label)}\b', re.IGNORECASE)
                        for label in re.findall(r'\b\w{2,} [A-Z0-9]\b', query)]
 
     def _hits(self, text, original):
