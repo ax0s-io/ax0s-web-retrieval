@@ -1,6 +1,6 @@
 # Benchmarks
 
-This folder contains reproducible scripts and raw result files for three public benchmarks run against the self-hosted `ax0s-web-retrieval` stack ($0 API fees, no LLM inside the gateway, no headless browser).
+The gateway ran without a paid search API, an internal LLM or a headless browser. Track 3 uses an external reader and grader, which can incur API charges. The saved results cover different revisions and dates.
 
 ## Upstream benchmark repositories
 
@@ -12,47 +12,59 @@ This folder contains reproducible scripts and raw result files for three public 
 
 ## Track 1: article extraction (Scrapinghub, 181/181 pages)
 
-Saved summary: [`results/track1_scrapinghub_181.json`](results/track1_scrapinghub_181.json) (measured on `v0.2.0`).
+[Saved summary](results/track1_scrapinghub_181.json), Dec 21, 2026, `5b793a5`. Scrapinghub's `articleBody` references are plain text, so the main comparison removes link destinations from Markdown. The second row keeps them. ± gives the bootstrap standard deviation from 200 resamples.
 
-Scrapinghub ground truth stores plain text (`articleBody`). Because `ax0s-web-retrieval` outputs Markdown with inline links, `run_track1.py` reports both scores: with Markdown links unwrapped (`[text](url)` to `text`) for apples-to-apples comparison against plain-text extractors, and raw Markdown with URLs left in.
+| Scoring mode | F1 | Precision | Recall |
+|---|---:|---:|---:|
+| Plain text (links unwrapped) | **0.9715 ± 0.0036** | 0.9611 | 0.9821 |
+| Raw Markdown (links intact) | 0.9178 ± 0.0063 | 0.8745 | 0.9656 |
 
-| Scoring mode | F1 | Precision | Recall | Speed |
-|---|---|---|---|---|
-| Plain text (links unwrapped) | **0.9713** (+/- 0.0039) | 0.9607 | 0.9821 | 12.1 ms/page |
-| Raw Markdown (links intact) | 0.9174 (+/- 0.0061) | 0.8737 | 0.9656 | 12.1 ms/page |
-
-Backends selected on the 181 pages: `trafilatura` (180) and `page-markdown` (1), total elapsed `2.194 s` (82 pages/sec on one CPU core). Ranks **#1 of 36** extractors on F1 and **#2 among extractors with F1 >= 0.90** on Recall (behind `rs_trafilatura` at `0.990`), ahead of AutoExtract (0.9700), `rs_trafilatura` (0.9700), `go_trafilatura` (0.9597), upstream `trafilatura` (0.9575), Diffbot (0.9509), `newspaper4k` (0.9487), and `Readability.js` (0.9467).
+- **Rank:** #1/35 by plain-text F1 (34 upstream outputs plus one gateway entry), #2/14 by recall among entries with F1 ≥ 0.90. Only `rs_trafilatura` had higher recall in that group (0.9897).
+- **Comparisons:** Fresh Trafilatura 2.3.1 scored 0.9525 with defaults and 0.9598 with `include_comments=False`. Paired 95% bootstrap intervals for the gateway's F1 advantage excluded zero in both cases. The gaps to archived AutoExtract (0.9700) and `rs_trafilatura` (0.9700) were inconclusive: intervals [−0.0100, +0.0140] and [−0.0057, +0.0089] respectively (5,000 paired page resamples, seed 20261221).
+- **Timing:** `run_track1.py` took 1.419 s (7.84 ms/page) including file reads, decompression and link processing but excluding scoring. It selected `trafilatura` 180 times and `page-markdown` once. Extraction alone on preloaded HTML reached **156.7 pages/s** (6.38 ms/page, Ryzen 9 9950X, pinned to CPU 8, median of five identical-output passes after one warmup).
 
 Reproduce:
 
 ```sh
 git clone https://github.com/scrapinghub/article-extraction-benchmark.git benchmarks/repos/article-extraction-benchmark
+git -C benchmarks/repos/article-extraction-benchmark checkout 4a3bc979f76c0df73cb95fe272e2fc1b96f9f010
 cd app && uv run --frozen python ../benchmarks/run_track1.py \
   --dataset-dir ../benchmarks/repos/article-extraction-benchmark \
   --out ../benchmarks/results/track1_scrapinghub_181.json
 ```
 
-## Track 2: live scraping to Markdown (WebCrawlerAPI, 867/867 valid URLs)
+### Blind extraction checks (Dec 21, 2026)
+
+The extraction changes were frozen before scoring these public test sets. Rerunning the frozen code at `5b793a5` reproduced both results. Baseline scores below use `1367677`.
+
+- **[WebMainBench](https://github.com/opendatalab/WebMainBench/tree/996a4feed920f557e2c0f6bf93bce96a74b1dcf1)** ([545 calibrated pages](https://huggingface.co/datasets/opendatalab/WebMainBench/tree/5da0972e9b58d0c7891ae75053ced97c268f52e3), Apache-2.0). Overall Markdown score rose from 0.3881 to **0.4513**, versus 0.4089 for whole-page `html-to-markdown` 3.18.1 and 0.3749 for Trafilatura 2.3.1 in Markdown mode. Code stayed at 0.5095 versus Trafilatura's 0.3264. Table edit rose from 0.1522 to **0.2580** and table TEDS from 0.3158 to **0.5181**. The upstream scorer averages five metric means without an LLM. It skips ineligible pairs, so table counts changed from 101 to 111 rather than comparing the same 101 tables.
+- **[WCXB](https://github.com/Murrough-Foley/web-content-extraction-benchmark/tree/c039d5ee9f5a3a984a0e167e63aacd04e76e78a9)** (Murrough Foley, CC BY 4.0). We used the development split for tuning and excluded 139 test pages with identical HTML hashes in development for the test-exclusive score. Mean plain-text word F1 rose from 0.8597 to **0.8711** on the remaining 372 pages and from 0.8416 to **0.8599** on all 511. Trafilatura 2.3.1 with comments disabled scored slightly higher (0.8714 and 0.8632).
+
+## Track 2: live scraping to Markdown (WebCrawlerAPI, 867 valid URLs)
 
 Saved raw JSONLs (measured at commit `61cfccd`, Dec 10, 2026, before `v0.2.0`): [`results/track2_full_robots_off.jsonl`](results/track2_full_robots_off.jsonl) and [`results/track2_full_robots_on.jsonl`](results/track2_full_robots_on.jsonl).
 
-Competitor numbers below come directly from the upstream `results/*/results.json` files filtered to the same 867 valid rows in `dataset-1-0-0.csv`. `ax0s-web-retrieval` runs without a headless browser and respects `robots.txt` by default, so its `ok` count is lower on JS-only and robots-disallowed URLs than cloud scrapers that run headless Chrome and ignore `robots.txt`.
+The default robots-on run ranked **#1/8 on F1 among each scraper's successful reads** (0.6282) but **#6/8 when failures scored zero** (0.4550). The gateway returned fewer pages than any comparator. These are different sets of successes, so the conditional rank does not show who extracts the same pages best.
 
-### Extraction quality and size (OK pages)
+A Dec 21 rerun at `1367677`, before the new extraction changes, returned 625/867 pages with robots on. Its OK-only and all-URL F1 were 0.6263 (#1/8) and 0.4515 (#6/8). On the 614 pages that both it and WebCrawlerAPI returned, its mean F1 was 0.0144 lower (paired 95% bootstrap interval −0.0327 to +0.0040).
 
-| Scraper | OK / 867 | F1 (OK) | Coverage (OK) | Recall (OK) | Precision proxy (OK) | No-lie rate (OK) | Median chars (OK) |
-|---|---|---|---|---|---|---|---|
-| **ax0s-web-retrieval (robots off)** | 651 | **0.6290** | **94.3%** | 71.2% | 70.1% | 99.1% | **3,020** |
-| **ax0s-web-retrieval (robots on)** | 628 | **0.6282** | **94.1%** | 71.3% | 70.0% | 99.0% | **3,060** |
-| WebCrawlerAPI (headless Chrome) | 770 | 0.6218 | 92.6% | 72.6% | 70.1% | 99.1% | 3,959 |
-| Context.dev | 786 | 0.5669 | 92.6% | 78.8% | 60.2% | 98.0% | 5,989 |
-| Crawl4AI | 775 | 0.5605 | 92.3% | 75.7% | 60.5% | 98.2% | 4,954 |
-| Spider | 770 | 0.5202 | 88.7% | 73.0% | 60.6% | 98.8% | 6,229 |
-| Firecrawl | 839 | 0.5150 | 89.0% | 74.9% | 58.4% | 98.5% | 7,821 |
-| Crawlbase | 768 | 0.4646 | 74.9% | 46.6% | 83.1% | 99.7% | 717 |
-| Jina | 835 | 0.1783 | 87.4% | 73.5% | 28.3% | 96.4% | 16,399 |
+**Denominators:** The table uses all 867 valid URLs in `dataset-1-0-0.csv`. The upstream exporter drops 61 URLs with an archived HTTP 404 in any run. On that 806-URL subset, the Dec 21 run returned 621/806 and scored 0.6262 on successes and 0.4825 overall. Competitor rows use archived September/October results, with Context.dev's main-content-only variant and Firecrawl's default. Each gateway setting ranks separately against seven comparators.
 
-Note on `robots on` median chars: with an even OK count (`628`), the exact midpoint median is `(3,045 + 3,074) / 2 = 3,059.5` (rounded to `3,060`).
+### Extraction quality and size (Dec 10 gateway runs)
+
+| Scraper | OK / 867 | F1 (OK) | F1 (all 867) | Coverage (OK) | Recall (OK) | Precision proxy (OK) | No-lie rate (OK) | Median chars (OK) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ax0s-web-retrieval (robots off) | 651 | 0.6290 | 0.4723 | 94.3% | 71.2% | 70.1% | 99.1% | 3,020 |
+| **ax0s-web-retrieval (robots on)** | 628 | **0.6282** | **0.4550** | 94.1% | 71.3% | 70.0% | 99.0% | 3,060 |
+| WebCrawlerAPI (headless Chrome) | 770 | 0.6218 | 0.5522 | 92.6% | 72.6% | 70.1% | 99.1% | 3,956 |
+| Context.dev | 786 | 0.5669 | 0.5140 | 92.6% | 78.8% | 60.2% | 98.0% | 5,983 |
+| Crawl4AI | 775 | 0.5605 | 0.5010 | 92.3% | 75.7% | 60.5% | 98.2% | 4,954 |
+| Spider | 770 | 0.5202 | 0.4620 | 88.7% | 73.0% | 60.6% | 98.8% | 6,203 |
+| Firecrawl | 839 | 0.5150 | 0.4984 | 89.0% | 74.9% | 58.4% | 98.5% | 7,821 |
+| Crawlbase | 768 | 0.4646 | 0.4115 | 74.9% | 46.6% | 83.1% | 99.7% | 713 |
+| Jina | 835 | 0.1783 | 0.1717 | 87.4% | 73.5% | 28.3% | 96.4% | 16,399 |
+
+F1 averages per-page scores. The precision proxy is one minus the fraction of noise tokens found. The `no-lie` rate measures how often the full noise phrase was absent. Neither measures factual accuracy. Character medians use the midpoint for even counts and round to the nearest whole character.
 
 ### Latency breakdown (all 867 URLs vs OK pages only)
 
@@ -73,9 +85,10 @@ Reproduce:
 
 ```sh
 git clone https://github.com/WebCrawlerAPI/scraping-benchmark.git benchmarks/repos/scraping-benchmark
+git -C benchmarks/repos/scraping-benchmark checkout 944293a88f4ce5350a19be3287cd88447a48800f
 cd app && uv run --frozen python ../benchmarks/run_track2.py \
   --dataset-dir ../benchmarks/repos/scraping-benchmark \
-  --out ../benchmarks/results/track2_full_robots_on.jsonl
+  --out ../benchmarks/results/track2_fresh.jsonl
 ```
 
 Add `--no-robots` to reproduce the `robots_off` run.
@@ -88,8 +101,8 @@ Benchmark rules and methodological limits:
 
 1. Exclude `huggingface.co` and `kaggle.com` before excerpt fetching (`exclude_domains: ["huggingface.co", "kaggle.com"]`). Public search engines frequently return dataset mirrors for benchmark questions (especially FRAMES), which inflates scores if left in.
 2. Run the exact upstream `claude-haiku-5-5` reader, grader, and `SUPPORT_PROMPT` (`--support-check`) from `cloro-dev/web-search-api-benchmark` (`runs/haiku-2026-11/report.md`), using the same `--as-of` dates (`2026-11-05` for FreshQA, `2026-11-10` for FRAMES).
-3. **Timing drift caveat:** all 10 published competitor baselines were run in Nov 2026, whereas `ax0s-web-retrieval` ran in Dec 2026. Live web drift over that month can move scores on FreshQA and recent facts.
-4. **Multi-hop recall limit:** this artifact measures the single-hop self-hosted SearXNG-only stack, whose single-query recall caps multi-hop FRAMES scores (`20.8%`).
+3. **Different dates:** The comparison uses November 2026 Haiku rereads and regrades of archived competitor results versus the Dec 10 gateway run. Support scores use the single-request SerpApi run and the `nodata` variants for Keenable and Perplexity. Live content changes, especially for FreshQA. These scores do not measure the current gateway or the stricter runner below.
+4. **Single-hop retrieval:** The archived gateway answered only 20.8% of multi-hop FRAMES questions correctly with support. That result includes the failed search.
 
 ### Full dataset (2,182/2,182 questions: 1,000 SimpleQA Verified, 358 FreshQA, 824 FRAMES)
 
@@ -111,7 +124,7 @@ Correct and supported (`--support-check`) with 95% Wilson confidence intervals, 
 
 \* `huggingface.co` and `kaggle.com` excluded.
 
-Accuracy before the support check on `results/track3_full_2182.jsonl`: SimpleQA `90.9%` (`909/1,000`, `100.0%` grounding, `0` rejected), FreshQA `87.2%` (`312/358`, `93.9%` grounding, `19` rejected), FRAMES `23.7%` (`195/824`, `87.7%` grounding, `24` rejected, `1` failed search row), Combined `64.9%` (`1,416/2,182`, `97.0%` grounding, `43` rejected).
+**Two denominators:** On all questions, 1,373/2,182 answers were correct and supported (**62.9%, #7/11**). Among the 1,416 graded correct, 1,373 had support (**96.96%, #5/11**). Conditional support ranked #1/11 on SimpleQA Verified (909/909, 100.0%) and FreshQA (293/312, 93.9%), but #11/11 on FRAMES (171/195, 87.7%). The support check asks whether the retrieved text backs the answer, not whether every clue has a citation.
 
 ### Calibration, grounding, and FreshQA false-premise breakdown (all 11 APIs)
 
@@ -146,18 +159,20 @@ From `results/track3_full_2182.jsonl`:
 | FRAMES | 824 | 1.62 s | 2.61 s | 3.12 s |
 | Combined | 2,182 | 1.60 s | 2.62 s | 3.17 s |
 
-On the 1,000 SimpleQA queries (compared against `runs/simpleqa-2026-11/results/*.jsonl`), `2.71 s` p95 is tighter than Exa (`2.86 s`), Firecrawl (`3.16 s`), Tavily (`3.47 s`), Parallel (`4.08 s`), SerpApi (`35.5 s`), and Cloro (`76.6 s`), and `3.36 s` p99 ranks **#3 of 11** behind Perplexity (`0.67 s`) and Brave (`1.66 s`), tighter than You.com (`3.84 s`), Exa (`4.35 s`), Parallel (`4.43 s`), Firecrawl (`4.92 s`), and Tavily (`5.01 s`).
+On the 1,000 SimpleQA queries (compared against `runs/simpleqa-2026-11/results/*.jsonl`), `2.71 s` p95 ranks **#4 of 11**, faster than Exa (`2.86 s`), Firecrawl (`3.16 s`), Tavily (`3.47 s`), Parallel (`4.08 s`), SerpApi (`35.5 s`), and Cloro (`76.6 s`), and `3.36 s` p99 ranks **#3 of 11** behind Perplexity (`0.67 s`) and Brave (`1.66 s`), tighter than You.com (`3.84 s`), Exa (`4.35 s`), Parallel (`4.43 s`), Firecrawl (`4.92 s`), and Tavily (`5.01 s`).
 
-Reproduce against a local `docker compose up -d` stack (default `KEENABLE_ENABLED=false`):
+Start a fresh run against a local `docker compose up -d` stack (default `KEENABLE_ENABLED=false`). The historical JSONL is not a compatible checkpoint:
 
 ```sh
 git clone https://github.com/cloro-dev/web-search-api-benchmark.git benchmarks/repos/web-search-api-benchmark
+git -C benchmarks/repos/web-search-api-benchmark checkout 8d4d62a8c45c48c87170882c45f7d87e94b0fc5d
 python3 benchmarks/run_track3.py \
   --dataset-dir benchmarks/repos/web-search-api-benchmark \
   --base http://127.0.0.1:8890 \
   --llm anthropic \
-  --out benchmarks/results/track3_full_2182.jsonl \
-  --resume
+  --out benchmarks/results/track3_fresh.jsonl
 ```
+
+Search failures and invalid grades go to `track3_fresh.errors.jsonl` and stop the final report. To retry them, repeat the same command with `--resume` on the **scored** file, not the error sidecar. The runner checks the configuration, question IDs and completed grades before skipping any rows.
 
 Set `ANTHROPIC_API_KEY` when using `--llm anthropic` (or pass `--llm claude` to call the Claude CLI).

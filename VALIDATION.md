@@ -3,7 +3,8 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **Current (`v0.2.1`):** 1,092 offline unit and fixture tests pass in `app/tests` with no internet access; Track 1 Scrapinghub extraction re-verified at `0.9713` F1 across all 181 pages.
+- **Offline (Dec 21, 2026, `5b793a5`):** 1,176 app tests and 19 Track 3 harness tests passed. All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
+- **Live (Dec 21, 2026):** The running stack passed 42/42 checks in `scripts/validate.py` and 7/7 in `scripts/check-jail.sh`. These checks predate the extraction and search fixes above.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
 Earlier validation runs found six bugs in the initial build. All were fixed; see "Bugs found by validation, and fixed" below.
@@ -15,7 +16,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | SearXNG (pinned digest) | active, default primary | All search cases pass. Default general engines in `SEARXNG_TEXT_ENGINES` are `duckduckgo web,yandex` (`brave` remains enabled in `searxng/settings.yml` and available via `SEARXNG_TEXT_ENGINES`), each relevance-checked by canary and benched with backoff on refusal. |
 | App: FastAPI + FastMCP | active | One gateway, one shared cache (`page_ttl = 900`, `search_ttl = 900`, `search_concurrency = 24`, `fetch_concurrency = 24`, `max_pending = 128`), three tools. |
 | Smokescreen v0.1.0 | active | Every SSRF case below is refused at the proxy, including after redirects and DNS rebinding. |
-| Trafilatura 2.3.1 | active | Wins on prose pages (Scrapinghub F1 `0.9713` on `v0.2.0`, Wikipedia, sqlite.org). |
+| Trafilatura 2.3.1 | active | The gateway selected it on 180 of 181 Scrapinghub articles. Trafilatura alone scored 0.9598 F1 with comments disabled. |
 | html-to-markdown 3.18.1 | active | Fills the gaps article extraction drops on hub pages, code blocks, and pricing cards (see "Article vs page"). |
 | pdfium | active | arXiv 1706.03762 yields 39,739 chars with `[page N]` markers. Scanned PDFs are flagged `incomplete`. |
 | Scrapling (base parser) | active | Fields and tables come from cached HTML with no refetch. A miss stays empty, with a warning. |
@@ -26,7 +27,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | Crawl4AI 0.9.5 | **installed, disabled by default** | On a 30-URL comparison of rendering off vs on, rendering changed the outcome of one page (StackOverflow), which the StackExchange API now covers. It is an 8.2 GB image that would run idle. Pages that need a browser are flagged `incomplete` or `needs_browser` for a browser tool instead. One command turns it on (see `README.md`). |
 | mcp-searxng 2.6.0 | **evaluated, not adopted** | See "Comparison with mcp-searxng" below. |
 
-## Offline unit and fixture tests: 1,092 tests
+## Offline unit and fixture tests: 1,176 app tests
 
 These run in `app/tests` against a local mock server plus 10 frozen real pages (`tests/fixtures/html`), requiring no internet access:
 
@@ -38,7 +39,7 @@ They cover:
 
 **Content and extraction**
 - Content-type sniffing: a PDF labelled HTML is read; a non-PDF labelled PDF gives `malformed_content`.
-- Scanned PDF gives `incomplete`.
+- Image-only PDFs give `incomplete` even when the page cap truncates the scan.
 - A short FAQ is complete, while an empty JavaScript-app shell is `incomplete`.
 - Article vs list/hub pages, plus CSV/TSV, Markdown table, footnote, and release-year/vintage preservation.
 - `offset`, `section`, and `objective` passage focusing.
@@ -125,7 +126,9 @@ Totals:
 
 For each task, the key facts in the answer were checked against the text the tools returned. Every task except the PNG was supported by its source.
 
-## Article vs page: measured on the frozen pages
+## Article vs page: original frozen-page measurements
+
+The counts below describe the original comparison. The Dec 21 tests check the selected view and retained evidence, not exact character counts.
 
 | Page | Article chars | Page chars | Link share | Chosen | Why |
 |---|---:|---:|---:|---|---|

@@ -88,22 +88,12 @@ For any deployment reachable beyond localhost, copy `.env.example` to `.env`, ge
 
 ## Benchmarks
 
-Every benchmark script and raw result file lives in [`benchmarks/`](benchmarks/README.md) and `benchmarks/results/`. All numbers below come from the artifact-backed **100% self-hosted** stack ($0 API fees, no LLM inside the gateway, no headless browser).
+[Methods, results and reproduction commands](benchmarks/README.md). The gateway ran without a paid search API, LLM or browser. Track 3 used an external Haiku reader and grader.
 
-- **Track 1 (Scrapinghub article extraction, `track1_scrapinghub_181.json`, 181/181 pages, measured on `v0.2.0`):**
-  - **#1 of 36 extractors on F1 (`0.9713`)** at **12.1 ms/page** (82 pages/sec on one CPU core, Markdown links unwrapped to match plain-text ground truth; `0.9174` F1 on raw Markdown with links intact). Beats paid ML AutoExtract (`0.9700`), Rust `rs_trafilatura` (`0.9700`), Go `go_trafilatura` (`0.9597`), upstream Python `trafilatura` (`0.9575`), paid Diffbot (`0.9509`), `newspaper4k` (`0.9487`), and Mozilla `Readability.js` (`0.9467`).
-  - **`0.9821` Recall** (`#2` among extractors with F1 ≥ `0.90`, behind `rs_trafilatura` at `0.990`) and **`0.9607` Precision** (`180` `trafilatura`, `1` `page-markdown`).
-- **Track 2 (WebCrawlerAPI live scraping, `track2_full_robots_off.jsonl` and `track2_full_robots_on.jsonl`, 867/867 valid URLs, measured at `61cfccd`, Dec 10, 2026, before `v0.2.0`):**
-  - **#1 of 8 on overall Markdown F1 (`0.6290` robots off / `0.6282` robots on)** and **#1 of 8 on content coverage on OK pages (`94.3%` / `94.1%`)**, with a **99.1% / 99.0% no-lie rate**.
-  - **Smallest full-content Markdown (`3,020` median chars/page robots off, `3,060` robots on):** smaller than WebCrawlerAPI (`3,959`), Crawl4AI (`4,954`), Firecrawl (`7,821`), and Jina (`16,399`) while scoring higher F1 and coverage.
-  - **Latency:** all-867 p50 is `467 ms` (robots off) / `727 ms` (robots on) and all-867 p99 is `9.58 s` (robots off) / `6.39 s` (robots on). On OK pages only, mean / p95 / p99 is `816 ms` / `2.40 s` / `5.07 s` (robots off) and `1.15 s` / `3.11 s` / `6.89 s` (robots on).
-  - **Limit:** without a headless browser, OK rate on JS-only and robots-disallowed pages is lower (`651/867` robots off, `628/867` robots on vs `770/867` for headless Chrome).
-- **Track 3 (cloro-dev Search QA, `track3_full_2182.jsonl`, 2,182/2,182 questions, self-hosted SearXNG-only, `huggingface.co` and `kaggle.com` excluded pre-fetch, measured at `61cfccd`, Dec 10, 2026, before `v0.2.0`):**
-  - **SimpleQA Verified:** `90.9%` Supported (`909/1,000`, `100.0%` citation grounding with 0 rejected).
-  - **FreshQA:** `81.8%` Supported (`293/358`, tied #1 of 11; `93.9%` citation grounding, #1 of 11; `74.6%` / `88/118` false-premise detection, sole #1 of 11).
-  - **FRAMES:** `20.8%` Supported (`171/824`, including 1 failed search row).
-  - **Combined:** `62.9%` Supported (`1,373/2,182`), `93.0%` precision when attempted (#1 of 11), `4.9%` wrong-answer rate, at `1.60 s` p50 search latency.
-  - **Limits:** competitor baselines in `cloro-dev/web-search-api-benchmark` ran in Nov 2026 while ax0s ran in Dec 2026 (live web drift affects FreshQA and recent facts), and single-hop SearXNG recall caps multi-hop FRAMES scores. Full tables live in [`benchmarks/README.md`](benchmarks/README.md).
+- **Article extraction (Scrapinghub, 181 pages, Dec 21, 2026):** Plain-text F1 was **0.9715 (#1/35)** with Markdown links unwrapped, or 0.9178 with links intact. Recall was 0.9821 (#2/14 among extractors with F1 ≥ 0.90). A fresh Trafilatura 2.3.1 run scored 0.9598 with comments disabled. The gaps to archived AutoExtract and `rs_trafilatura` (both 0.9700) were too small to distinguish statistically. Extraction alone ran at 156.7 pages/s on one pinned CPU.
+- **Two blind extraction checks:** WebMainBench (545 pages) scored **0.4513** overall, up from 0.3881, with the largest gains on tables. On WCXB, plain-text F1 was **0.8711** on the 372 test pages absent from development and 0.8599 on all 511, slightly below Trafilatura with comments disabled (0.8714 and 0.8632).
+- **Live scraping (WebCrawlerAPI):** With robots rules on, the Dec 21 run at `1367677` returned 625/867 pages (621/806 on the upstream filtered subset). F1 ranked **#1/8 on each scraper's own successes** (0.6263) but **#6/8 across all 867 URLs** (0.4515, failures scored zero). The checked-in Dec 10 run at `61cfccd` returned 628/867 and scored 0.6282 and 0.4550 respectively.
+- **Search QA (2,182 questions):** The Dec 10 run at `61cfccd` had supported answers on **62.9% of all questions (#7/11)**: 90.9% on SimpleQA Verified, 81.8% on FreshQA and 20.8% on FRAMES. Among answers graded correct, source support ranked #1/11 on SimpleQA (100.0%) and FreshQA (93.9%), but #5/11 pooled (96.96%). The comparison uses November Haiku rereads and regrades, not simultaneous searches.
 
 ## API and MCP tools
 
@@ -128,10 +118,11 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-Unit and offline fixture tests (1,092 tests, no internet required):
+On Dec 21, 2026, 1,176 offline app tests and 19 Track 3 harness tests passed. The deployed stack also passed 42/42 live checks and 7/7 network-jail checks before these changes. See [validation details](VALIDATION.md).
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
+uv run --frozen --with pytest==9.0.3 pytest -q ../benchmarks/test_track3.py
 ```
 
 Live end-to-end validation against a running stack (42 cases covering search, reading, extraction, SSRF/redirect/DNS-rebinding defenses, failure handling, concurrency, and MCP):
