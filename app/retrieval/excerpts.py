@@ -127,15 +127,21 @@ def cap_service(
         max(550, min(900, int(excerpt_chars * 0.58))),
         max(450, int(excerpt_chars * 0.45)),
     ]
+    # Already-focused passages can contain a distinct witness near the end
+    # (especially an infobox following the lead). Share six page allowances,
+    # bounded independently of large per-page requests. Keep the head intact.
+    focused = objective and total_budget is None
+    if focused:
+        limits = [excerpt_chars] * 2 + [min(2200, excerpt_chars)] * 4
     snippets = [r.get("snippet") or "" for r in enriched]
     default = total_budget is None
     if default:
         total_budget = sum(limits[: len(enriched)]) + sum(
-            map(len, snippets if additive else snippets[5:])
+            map(len, snippets if additive else snippets[len(limits):])
         )
         # Each nonempty additive snippet may need one newline before its body.
         if additive:
-            total_budget += sum(bool(s) for s in snippets[:5])
+            total_budget += sum(bool(s) for s in snippets[:len(limits)])
         total_budget = max(total_budget, sum(map(len, snippets)))
     free = total_budget - sum(map(len, snippets))
     if free < 0:
@@ -152,7 +158,7 @@ def cap_service(
         passages = r.pop("excerpts", []) or []
         ex = "\n".join(passages)
         matched = r.pop("excerpt_matched", False)
-        if not ex or (i >= 4 and not matched):
+        if not ex or (i >= (6 if focused else 4) and not matched):
             continue
         qualified = _protected(ex)
         # Under default limits, later results may spend leftover space only.
@@ -164,7 +170,7 @@ def cap_service(
         available = free + len(snippet)
         cap = min(excerpt_chars, available)
         if default and not qualified:
-            cap = min(cap, limits[min(i, 4)])
+            cap = min(cap, limits[min(i, len(limits) - 1)])
         if additive and snippet and snippet not in "\n".join(passages):
             cap = min(cap, free - 1)
         candidate = _atomic(passages, cap, qualified, objective)

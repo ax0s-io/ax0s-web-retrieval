@@ -23,7 +23,7 @@ TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
 # Per-engine pacing (scaled proportionally by search_interval; 0 in tests stays 0)
 # and per-engine concurrency caps so parallel agent tool calls never queue behind one lock.
-ENGINE_PACE_SCALE = {"yahoo": 10.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 1.5}
+ENGINE_PACE_SCALE = {"yahoo": 100.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 1.5}
 ENGINE_CONCURRENCY = {"yandex": 8, "duckduckgo web": 8, "yahoo": 1, "brave": 1, "duckduckgo": 1}
 QUOTED_PHRASE_RE = re.compile(r'"([^"]{2,80})"')
 SITE_EXTRACT_RE = re.compile(r"(?<![-\w])site:([^\s]+)", re.I)
@@ -576,6 +576,10 @@ class SearXNG:
             # Refusals (CAPTCHA, 429, access denied) bench an engine immediately so queued work
             # skips it. One-off soft errors (parsing error, timeout) require two consecutive hits.
             for engine in active:
+                # Concurrent failures from the same outage are one bench, not
+                # repeated failed rechecks. Still report each request's errors.
+                if not self.verdicts[engine]["ok"]:
+                    continue
                 failures = [u for u in unresponsive if u.split(":", 1)[0].strip() == engine]
                 if failures:
                     if any(REFUSAL_ERR.search(f) for f in failures):
@@ -638,6 +642,12 @@ class SearXNG:
             healthy = [e for e in healthy if e not in QUERY_LIMITS or len(primary_query) <= QUERY_LIMITS[e]]
             if not healthy:
                 return [], errors + ["search: query too long for configured engines"]
+        # Yahoo fills a vacancy in parallel, never a spare distilled or serial
+        # recovery lane when two distinct non-Yahoo upstream families can serve.
+        primary_pool = [e for e in healthy if e != "yahoo"]
+        if not SITE_OP.search(query) and len({ENGINE_FAMILY.get(e, e) for e in primary_pool}) >= 2:
+            healthy = primary_pool
+            errors = [err for err in errors if not err.startswith("yahoo:")]
         chosen = self._pick_engines(healthy, query)
         tried = set(chosen)
         primary_queries = [primary_query] * len(chosen)

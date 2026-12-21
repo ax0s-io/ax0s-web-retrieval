@@ -4,10 +4,185 @@ import asyncio
 
 import pytest
 
-from retrieval import search, wiki
+from retrieval import excerpts, search, wiki
 from retrieval.config import Settings
 from retrieval.net import Fetcher, FetchError, Response
-from retrieval.service_excerpts import ExcerptMixin
+from retrieval.service_excerpts import ExcerptMixin, _rerank
+
+
+def test_standby_only_fills_parallel_vacancy_and_original_gets_first_lane():
+    async def exercise():
+        client = search.SearXNG(Settings(search_interval=0), None)
+        for engine in client.engines:
+            client._judge(engine, {"ok": True})
+        calls = []
+
+        async def empty(query, *, engines, **kwargs):
+            calls.append((engines[0], query))
+            if len(calls) == 1:
+                await asyncio.sleep(0)
+                assert len(calls) == 2  # both dispatched before the empty reply
+            return [], []
+
+        client._search = empty
+        opts = {"news": False, "time_range": None, "language": None}
+        query = 'Which engineer designed the "Lake Bridge" in 1978 before the opening of River Valley Station in 1981?'
+        boundary = (query + " river" * 50)[:400]
+        for q in (query, boundary, "short question", "Traceback " + query):
+            calls.clear()
+            await client.search(q, **opts)
+            assert set(calls[:2]) == {
+                ("duckduckgo web", search.sanitize_query_for_engine(q, "duckduckgo web")),
+                ("yandex", q),
+            }
+            assert "yahoo" not in {e for e, _ in calls}
+
+        calls.clear()
+        scoped = "site:example.org " + query
+        await client.search(scoped, **opts)
+        assert set(calls[:2]) == {("yandex", scoped), ("yahoo", scoped)}
+
+        calls.clear()
+        client._judge("yandex", {"ok": False, "errors": ["timeout"]})
+        _, errors = await client.search("forest trails", **opts)
+        assert set(calls[:2]) == {("duckduckgo web", "forest trails"), ("yahoo", "forest trails")}
+        assert any("yandex: quarantined" in err for err in errors)
+
+        # Benched standby Yahoo must not degrade healthy ordinary searches,
+        # while still surfacing on site: queries that need Yahoo.
+        client._judge("yandex", {"ok": True})
+        client._judge("yahoo", {"ok": False, "errors": ["captcha"]})
+        calls.clear()
+        _, errors = await client.search("forest trails", **opts)
+        assert set(calls[:2]) == {("duckduckgo web", "forest trails"), ("yandex", "forest trails")}
+        assert errors == []
+        calls.clear()
+        _, errors = await client.search("site:example.org forest trails", **opts)
+        assert any("yahoo: quarantined" in err for err in errors)
+
+        # Two engines from the same family do not displace Yahoo.
+        same_family = search.SearXNG(
+            Settings(search_interval=0, searxng_text_engines="duckduckgo,duckduckgo web,yahoo"),
+            None,
+        )
+        for engine in same_family.engines:
+            same_family._judge(engine, {"ok": True})
+        same_family._search = empty
+        calls.clear()
+        await same_family.search("forest trails", **opts)
+        assert "yahoo" in {e for e, _ in calls[:2]}
+
+    asyncio.run(exercise())
+
+
+def test_incremental_ranking_and_focused_budget_keep_late_fields():
+    rows = [
+        {"excerpt_matched": True, "excerpts": [s]}
+        for s in ["Dale hall", "Dale hall", "Dale hall never opened in 1990", "Hill bridge"]
+    ]
+    _rerank(rows, "Dale hall and Hill bridge")
+    assert [r["excerpts"][0] for r in rows] == [
+        "Dale hall", "Dale hall never opened in 1990", "Hill bridge", "Dale hall",
+    ]
+    rows = [
+        {"excerpt_matched": True, "excerpts": ["x" * 2100 + f"\n\n## Infobox\nopening: April {i}"]}
+        for i in range(1, 8)
+    ]
+    excerpts.cap_service(rows, 2200, objective="opening date")
+    assert all(f"opening: April {i}" in excerpts.body(row) for i, row in enumerate(rows[:6], 1))
+    assert sum(len(excerpts.body(row)) for row in rows) <= 6 * 2200
+
+
+@pytest.mark.parametrize(("query", "passage", "accept"), [
+    ("Can visitors enter Arden?", "Visitors can enter Arden.", False),
+    ("Who founded Arden?", "Arden was founded in 1980.", False),
+    ("Who founded Arden?", "Arden was founded by Mary Jones.", True),
+    ("How many countries border Arden?", "The border of Arden changed in 1950.", False),
+    ("How many countries border Arden?", "Four countries border Arden.", True),
+    ("When did Arden debut?", "Arden premiered. Avalon made its debut in 1981.", False),
+    ("When did Arden debut?", "debut: 1981", True),
+    ("When did Arden debut?", "In 1991, Maya performed with Arden, celebrating her debut album.", False),
+    ("When did Arden debut?", "In 1991, Arden made its debut.", True),
+    ("When did Arden debut?", "In 1981: Avalon made its debut.", False),
+    ("Who founded Arden and when?", "Arden was founded by Mary Jones.", False),
+    ("Who founded Arden and when?", "Arden was founded by Mary Jones in 1980.", True),
+])
+def test_short_relation_evidence(query, passage, accept):
+    row = {"wiki_title": "Arden", "wiki_pred_count": 1, "wiki_pred_coverage": 1.0,
+           "wiki_coverage": 1.0, "excerpt_matched": True, "excerpts": [passage]}
+    assert ExcerptMixin._wiki_can_early_commit(query, query, [row]) is accept
+
+
+def test_light_verb_is_not_a_dated_event():
+    q = "When did Arden make its debut?"
+    local = ExcerptMixin._local_answer
+    assert not local({"excerpts": ["Arden helped make a record in 1991."]}, ["Arden"], q, q.lower())
+    assert local({"excerpts": ["In 1991, Arden made its debut."]}, ["Arden"], q, q.lower())
+
+
+def test_speculative_matches_fill_quorum_but_wiki_alone_does_not_throttle():
+    class Reader(ExcerptMixin):
+        s = Settings()
+
+        class cache:
+            @staticmethod
+            def present(*args):
+                return set()
+
+        async def _read_excerpt(self, url, *args):
+            if "slow" in url:
+                await asyncio.Event().wait()
+            return {"outcome": "ok", "content": "Archive page", "focused": True}
+
+    async def exercise():
+        reader = Reader()
+        urls = [f"https://host{i}.example/" for i in range(5)] + ["https://slow.example/"]
+        rows = [{"url": url} for url in urls]
+        tasks = {url: asyncio.create_task(reader._read_excerpt(url)) for url in urls[:3]}
+        await asyncio.gather(*tasks.values())
+        route = []
+        async with asyncio.timeout(0.2):
+            await reader._attach_excerpts("Archive", rows, 900, route, True, prefetched_tasks=tasks)
+        assert route[0]["speculative_ok"] == 3
+        assert route[0]["ok"] == 5 and route[0]["attempted"] == 3
+        wiki_rows = [{"url": f"https://en.wikipedia.org/wiki/Page{i}", "excerpts": ["Archive"]} for i in range(3)]
+        route.clear()
+        await reader._attach_excerpts("Archive", wiki_rows + rows[:2], 900, route, True)
+        assert route[0]["attempted"] == 2 and route[0]["ok"] == 5
+
+        # 5 speculative reads with only 1 matched must still fetch an unfetched top-5 pick.
+        fetched = []
+
+        class UnmatchedReader(Reader):
+            async def _read_excerpt(self, url, *args):
+                fetched.append(url)
+                return {"outcome": "ok", "content": "Archive match", "focused": True}
+
+        unmatched_reader = UnmatchedReader()
+        unmatched_rows = [{"url": url} for url in (urls[0], urls[5], urls[1], urls[2], urls[3], urls[4])]
+        unmatched_tasks = {
+            urls[0]: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Archive match", "focused": True})),
+            **{
+                u: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Other text", "focused": False}))
+                for u in urls[1:5]
+            },
+        }
+        await asyncio.gather(*unmatched_tasks.values())
+        route.clear()
+        out = await unmatched_reader._attach_excerpts("Archive", unmatched_rows, 900, route, True, prefetched_tasks=unmatched_tasks)
+        assert fetched == [urls[5]]
+        assert any(r["url"] == urls[5] and r.get("excerpts") for r in out)
+
+        # 5 matched speculative reads satisfy quorum without spawning extra live tasks.
+        fetched.clear()
+        full_tasks = {u: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Archive match", "focused": True})) for u in urls[:5]}
+        await asyncio.gather(*full_tasks.values())
+        route.clear()
+        await unmatched_reader._attach_excerpts("Archive", unmatched_rows, 900, route, True, prefetched_tasks=full_tasks)
+        assert fetched == []
+        assert route[0]["attempted"] == 0 and route[0]["speculative_ok"] == 5
+
+    asyncio.run(exercise())
 
 
 def test_keyword_lanes_preserve_distinct_budgets_and_year_ranges():
