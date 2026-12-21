@@ -48,6 +48,30 @@ def test_standby_only_fills_parallel_vacancy_and_original_gets_first_lane():
         assert set(calls[:2]) == {("duckduckgo web", "forest trails"), ("yahoo", "forest trails")}
         assert any("yandex: quarantined" in err for err in errors)
 
+        # Benched standby Yahoo must not degrade healthy ordinary searches,
+        # while still surfacing on site: queries that need Yahoo.
+        client._judge("yandex", {"ok": True})
+        client._judge("yahoo", {"ok": False, "errors": ["captcha"]})
+        calls.clear()
+        _, errors = await client.search("forest trails", **opts)
+        assert set(calls[:2]) == {("duckduckgo web", "forest trails"), ("yandex", "forest trails")}
+        assert errors == []
+        calls.clear()
+        _, errors = await client.search("site:example.org forest trails", **opts)
+        assert any("yahoo: quarantined" in err for err in errors)
+
+        # Two engines from the same family do not displace Yahoo.
+        same_family = search.SearXNG(
+            Settings(search_interval=0, searxng_text_engines="duckduckgo,duckduckgo web,yahoo"),
+            None,
+        )
+        for engine in same_family.engines:
+            same_family._judge(engine, {"ok": True})
+        same_family._search = empty
+        calls.clear()
+        await same_family.search("forest trails", **opts)
+        assert "yahoo" in {e for e, _ in calls[:2]}
+
     asyncio.run(exercise())
 
 
@@ -79,6 +103,9 @@ def test_incremental_ranking_and_focused_budget_keep_late_fields():
     ("When did Arden debut?", "debut: 1981", True),
     ("When did Arden debut?", "In 1991, Maya performed with Arden, celebrating her debut album.", False),
     ("When did Arden debut?", "In 1991, Arden made its debut.", True),
+    ("When did Arden debut?", "In 1981: Avalon made its debut.", False),
+    ("Who founded Arden and when?", "Arden was founded by Mary Jones.", False),
+    ("Who founded Arden and when?", "Arden was founded by Mary Jones in 1980.", True),
 ])
 def test_short_relation_evidence(query, passage, accept):
     row = {"wiki_title": "Arden", "wiki_pred_count": 1, "wiki_pred_coverage": 1.0,
@@ -122,6 +149,38 @@ def test_speculative_matches_fill_quorum_but_wiki_alone_does_not_throttle():
         route.clear()
         await reader._attach_excerpts("Archive", wiki_rows + rows[:2], 900, route, True)
         assert route[0]["attempted"] == 2 and route[0]["ok"] == 5
+
+        # 5 speculative reads with only 1 matched must still fetch an unfetched top-5 pick.
+        fetched = []
+
+        class UnmatchedReader(Reader):
+            async def _read_excerpt(self, url, *args):
+                fetched.append(url)
+                return {"outcome": "ok", "content": "Archive match", "focused": True}
+
+        unmatched_reader = UnmatchedReader()
+        unmatched_rows = [{"url": url} for url in (urls[0], urls[5], urls[1], urls[2], urls[3], urls[4])]
+        unmatched_tasks = {
+            urls[0]: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Archive match", "focused": True})),
+            **{
+                u: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Other text", "focused": False}))
+                for u in urls[1:5]
+            },
+        }
+        await asyncio.gather(*unmatched_tasks.values())
+        route.clear()
+        out = await unmatched_reader._attach_excerpts("Archive", unmatched_rows, 900, route, True, prefetched_tasks=unmatched_tasks)
+        assert fetched == [urls[5]]
+        assert any(r["url"] == urls[5] and r.get("excerpts") for r in out)
+
+        # 5 matched speculative reads satisfy quorum without spawning extra live tasks.
+        fetched.clear()
+        full_tasks = {u: asyncio.create_task(asyncio.sleep(0, result={"outcome": "ok", "content": "Archive match", "focused": True})) for u in urls[:5]}
+        await asyncio.gather(*full_tasks.values())
+        route.clear()
+        await unmatched_reader._attach_excerpts("Archive", unmatched_rows, 900, route, True, prefetched_tasks=full_tasks)
+        assert fetched == []
+        assert route[0]["attempted"] == 0 and route[0]["speculative_ok"] == 5
 
     asyncio.run(exercise())
 

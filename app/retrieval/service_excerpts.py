@@ -258,21 +258,21 @@ class ExcerptMixin:
             if founder or count or dated:
                 # A labelled field belongs to its article. In prose require
                 # the entity here, not just somewhere else on the page.
-                field = re.match(r"^[\w -]{1,40}:\s*\S", seg)
+                field = re.match(r"^[a-z][a-z _-]{0,39}:\s*\S", seg)
                 if not field and (not subject or not subject.issubset(words)):
                     continue
                 if founder:
-                    if re.search(r"\b(?:founders?\s*:|founded\s+by)\s*[a-z]", seg):
-                        return True
-                    continue
-                if pred_toks and not any(pt in words for pt in pred_toks):
-                    continue
-                if dated and not field and pred_toks:
-                    # In a sentence naming several actors, a relation in
-                    # another clause may describe someone else's event.
-                    clauses = (set(content.tokens(c)) for c in re.split(r"[,;:]", seg))
-                    if not any(subject.issubset(c) and c.intersection(pred_toks) for c in clauses):
+                    if not re.search(r"\b(?:founders?\s*:|founded\s+by)\s*[a-z]", seg):
                         continue
+                else:
+                    if pred_toks and not any(pt in words for pt in pred_toks):
+                        continue
+                    if dated and not field and pred_toks:
+                        # In a sentence naming several actors, a relation in
+                        # another clause may describe someone else's event.
+                        clauses = (set(content.tokens(c)) for c in re.split(r"[,;:]", seg))
+                        if not any(subject.issubset(c) and c.intersection(pred_toks) for c in clauses):
+                            continue
                 # An unrelated year is not evidence of a quantity.
                 if count and not re.search(r"\b(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b", seg):
                     continue
@@ -407,8 +407,21 @@ class ExcerptMixin:
 
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
         pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {})
+        web_ready = {
+            r.get("canonical_url") or r.get("url") for r in enriched
+            if r.get("excerpts") and r.get("url") and not wiki.wikipedia_title_from_url(r["url"])
+        }
+        # Credit successful speculative reads once toward the page quorum,
+        # without changing how live Wiki matches count toward early exit.
+        successes = set() if is_neural_pre else web_ready.intersection(completed)
+        credit = len(successes)
+        spec_matched = sum(completed[url] for url in successes)
+        quorum_met = not is_neural_pre and credit >= EXCERPT_QUORUM_OK and spec_matched >= 3
+
         wiki_batch_task = None
-        if wiki_batch and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
+        if quorum_met:
+            wiki_batch = []
+        elif wiki_batch and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
             wiki_batch_task = asyncio.create_task(
                 wiki.fetch_wikipedia_titles(
                     self.fetcher, [wt for _, wt in wiki_batch], focus_obj, excerpt_chars, include_links=False,
@@ -420,12 +433,8 @@ class ExcerptMixin:
         eff_timeout = 0.65 if rich_pre else EXCERPT_FETCH_TIMEOUT
         # A rich Wiki batch can shorten the wait, but must not reduce the
         # independent web pool to one pick. Keep neural upgrades unchanged.
-        web_ready = {
-            r.get("canonical_url") or r.get("url") for r in enriched
-            if r.get("excerpts") and r.get("url") and not wiki.wikipedia_title_from_url(r["url"])
-        }
         throttle = rich_pre if is_neural_pre else len(web_ready) >= EXCERPT_QUORUM_OK
-        picked = self._pick_live(query, enriched, cached_indices, is_neural_pre, throttle, pre_matched)
+        picked = [] if quorum_met else self._pick_live(query, enriched, cached_indices, is_neural_pre, throttle, pre_matched)
 
         async def fetch_one(idx: int):
             url = enriched[idx]["url"]
@@ -444,14 +453,10 @@ class ExcerptMixin:
             early_at = max(t + 0.22, min(early_at, first_batch_at + 1.05))
         # Include batch candidates in the budget even when batching is disabled.
         attempted = len(picked) + len(wiki_batch)
-        # Credit successful speculative reads once toward the page quorum,
-        # without changing how live Wiki matches count toward early exit.
-        successes = set() if is_neural_pre else web_ready.intersection(completed)
-        credit = len(successes)
         web_quorum = min(attempted + credit, EXCERPT_QUORUM_OK)
-        web_early_need = min(attempted, 3)
+        web_early_need = min(attempted + credit, 3)
         web_ok = credit
-        web_matched = sum(completed[url] for url in successes)
+        web_matched = spec_matched
         try:
             while tasks:
                 now = time.monotonic()

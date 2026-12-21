@@ -642,11 +642,12 @@ class SearXNG:
             healthy = [e for e in healthy if e not in QUERY_LIMITS or len(primary_query) <= QUERY_LIMITS[e]]
             if not healthy:
                 return [], errors + ["search: query too long for configured engines"]
-        # Yahoo fills a vacancy in parallel, never a spare distilled or
-        # serial recovery lane when both ordinary primaries are available.
+        # Yahoo fills a vacancy in parallel, never a spare distilled or serial
+        # recovery lane when two distinct non-Yahoo upstream families can serve.
         primary_pool = [e for e in healthy if e != "yahoo"]
-        if len(primary_pool) >= 2 and not SITE_OP.search(query):
+        if not SITE_OP.search(query) and len({ENGINE_FAMILY.get(e, e) for e in primary_pool}) >= 2:
             healthy = primary_pool
+            errors = [err for err in errors if not err.startswith("yahoo:")]
         chosen = self._pick_engines(healthy, query)
         tried = set(chosen)
         primary_queries = [primary_query] * len(chosen)
