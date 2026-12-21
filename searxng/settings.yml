@@ -40,7 +40,7 @@ engines:
   - name: yandex
     disabled: false
   - name: yahoo
-    disabled: true
+    disabled: false
   - name: mojeek
     disabled: true
   - name: google cse

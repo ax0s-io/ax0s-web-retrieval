@@ -29,6 +29,29 @@ def _rerank(rows, query):
         return tier, -hits, -round(float(row.get("_cov") or 0.0), 2)
 
     rows.sort(key=score)
+    # Keep the best answer and the existing match/quote tiers. Within a
+    # tier prefer a new clue to another copy of evidence already displayed.
+    terms = set(content.tokens(query))
+
+    def evidence(row):
+        text = " ".join(row.get("excerpts") or []).lower()
+        words = set(content.tokens(text))
+        covered = words & terms
+        if covered and words.intersection({"never", "not", "without", "neither", "no"}):
+            covered.add("<negative>")
+        if covered and re.search(r"\b(?:1\d{3}|20\d\d)\b", text):
+            covered.add("<dated>")
+        return covered
+
+    ranked = [(score(row)[:2], evidence(row), row) for row in rows if row.get("excerpt_matched")]
+    seen = set()
+    for i in range(len(ranked)):
+        # Stable on ties, including when there are no new clues.
+        best = 0
+        if i:
+            best = min(range(len(ranked)), key=lambda j: (ranked[j][0], -len(ranked[j][1] - seen)))
+        _, clues, rows[i] = ranked.pop(best)
+        seen.update(clues)
 
 
 def _excerpt_counts(rows):
@@ -137,6 +160,8 @@ class ExcerptMixin:
         q_words = len(query.split())
         if '"' in query or q_words >= 7:
             return False
+        if re.search(r"^(?:can|may)\b|\b(?:allowed|legal|illegal|barred|permitted|banned|eligible)\b", query, re.IGNORECASE):
+            return False
         entities = wiki.extract_entity_queries(query, limit=3)
         non_dab = [
             r for r in wiki_rows
@@ -220,22 +245,47 @@ class ExcerptMixin:
             for seg in re.split(r"(?<=[.!?])\s+", line)
             if seg.strip()
         ]
-        if lines and (pred_toks or re.search(r"\b(?:when|what year|what date|which year|how many|how much|how old)\b", ql)):
-            needs_year = bool(re.search(r"\b(?:when|what year|what date|which year|born|died|founded|released)\b", ql))
-            needs_num = bool(re.search(r"\b(?:how many|how much|how old|how long|how tall|population|age)\b", ql))
-            for seg in lines:
-                seg_toks = set(content.tokens(seg))
-                if pred_toks and not any(pt in seg_toks or pt in seg for pt in pred_toks):
+        founder = bool(re.search(r"\bwho founded\b|\bfounders?\b", ql))
+        dated = bool(re.search(r"\b(?:when|what year|what date|which year)\b", ql))
+        if dated:
+            pred_toks = [pt for pt in pred_toks if pt not in {"make", "made", "take", "took"}] or pred_toks
+        count = "how many" in ql
+        needs_year = dated or (not founder and bool(re.search(r"\b(?:born|died|founded|released)\b", ql)))
+        needs_num = bool(re.search(r"\b(?:how much|how old|how long|how tall|population|age)\b", ql))
+        subject = title_toks.intersection(content.tokens(focus_obj))
+        for seg in lines:
+            words = set(content.tokens(seg.replace("_", " ")))
+            if founder or count or dated:
+                # A labelled field belongs to its article. In prose require
+                # the entity here, not just somewhere else on the page.
+                field = re.match(r"^[\w -]{1,40}:\s*\S", seg)
+                if not field and (not subject or not subject.issubset(words)):
                     continue
-                if needs_year and not re.search(r"\b(?:1[0-9]{3}|20\d{2})\b", seg):
+                if founder:
+                    if re.search(r"\b(?:founders?\s*:|founded\s+by)\s*[a-z]", seg):
+                        return True
                     continue
-                if needs_num and not re.search(r"\b\d[\d,.]*\b", seg):
+                if pred_toks and not any(pt in words for pt in pred_toks):
                     continue
-                return True
-            return False
-        return True
+                if dated and not field and pred_toks:
+                    # In a sentence naming several actors, a relation in
+                    # another clause may describe someone else's event.
+                    clauses = (set(content.tokens(c)) for c in re.split(r"[,;:]", seg))
+                    if not any(subject.issubset(c) and c.intersection(pred_toks) for c in clauses):
+                        continue
+                # An unrelated year is not evidence of a quantity.
+                if count and not re.search(r"\b(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b", seg):
+                    continue
+            elif pred_toks and not any(pt in words or pt in seg for pt in pred_toks):
+                continue
+            if needs_year and not re.search(r"\b(?:1\d{3}|20\d\d)\b", seg):
+                continue
+            if needs_num and not re.search(r"\b\d[\d,.]*\b", seg):
+                continue
+            return True
+        return False
 
-    async def _reuse_excerpts(self, rows, prefetched, fresh, focus, chars, attach):
+    async def _reuse_excerpts(self, rows, prefetched, fresh, focus, chars, attach, completed):
         hits = set()
         candidates = {}
         for i, row in enumerate(rows):
@@ -244,7 +294,8 @@ class ExcerptMixin:
             if task and task.done() and not task.cancelled() and not task.exception():
                 doc = task.result()
                 if doc and doc.get("outcome") == "ok" and doc.get("content"):
-                    attach(row, doc["content"], bool(doc.get("focused")), doc.get("_focus_cov"), doc.get("published_at"))
+                    if attach(row, doc["content"], bool(doc.get("focused")), doc.get("_focus_cov"), doc.get("published_at")):
+                        completed[row.get("canonical_url") or url] = row["excerpt_matched"]
                     hits.add(i)
                     continue
             if not fresh and url and _can_excerpt(url):
@@ -351,7 +402,8 @@ class ExcerptMixin:
                 row["published_at"] = published_at
             return True
 
-        cached_indices = await self._reuse_excerpts(enriched, prefetched, fresh, focus_obj, excerpt_chars, attach)
+        completed = {}
+        cached_indices = await self._reuse_excerpts(enriched, prefetched, fresh, focus_obj, excerpt_chars, attach, completed)
 
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
         pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {})
@@ -366,7 +418,14 @@ class ExcerptMixin:
 
         rich_pre = pre_ok >= (2 if is_neural_pre else 3)
         eff_timeout = 0.65 if rich_pre else EXCERPT_FETCH_TIMEOUT
-        picked = self._pick_live(query, enriched, cached_indices, is_neural_pre, rich_pre, pre_matched)
+        # A rich Wiki batch can shorten the wait, but must not reduce the
+        # independent web pool to one pick. Keep neural upgrades unchanged.
+        web_ready = {
+            r.get("canonical_url") or r.get("url") for r in enriched
+            if r.get("excerpts") and r.get("url") and not wiki.wikipedia_title_from_url(r["url"])
+        }
+        throttle = rich_pre if is_neural_pre else len(web_ready) >= EXCERPT_QUORUM_OK
+        picked = self._pick_live(query, enriched, cached_indices, is_neural_pre, throttle, pre_matched)
 
         async def fetch_one(idx: int):
             url = enriched[idx]["url"]
@@ -385,9 +444,14 @@ class ExcerptMixin:
             early_at = max(t + 0.22, min(early_at, first_batch_at + 1.05))
         # Include batch candidates in the budget even when batching is disabled.
         attempted = len(picked) + len(wiki_batch)
-        web_quorum = min(attempted, EXCERPT_QUORUM_OK)
+        # Credit successful speculative reads once toward the page quorum,
+        # without changing how live Wiki matches count toward early exit.
+        successes = set() if is_neural_pre else web_ready.intersection(completed)
+        credit = len(successes)
+        web_quorum = min(attempted + credit, EXCERPT_QUORUM_OK)
         web_early_need = min(attempted, 3)
-        web_ok = web_matched = 0
+        web_ok = credit
+        web_matched = sum(completed[url] for url in successes)
         try:
             while tasks:
                 now = time.monotonic()
@@ -437,6 +501,7 @@ class ExcerptMixin:
         route.append({
             "step": "excerpts",
             "attempted": attempted,
+            "speculative_ok": credit,
             "ok": ok,
             "matched": matched,
             "ms": ms(t),

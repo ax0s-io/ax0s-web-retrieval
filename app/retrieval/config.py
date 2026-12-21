@@ -10,7 +10,7 @@ class Settings:
     # Explicit allowlist, each engine checked by a relevance canary before serving general
     # searches. Several independent upstreams, so one engine's CAPTCHA or rate limit can't fail a
     # query, and queries fan out across distinct families with per-engine pacing.
-    searxng_text_engines: str = "duckduckgo web,yandex"
+    searxng_text_engines: str = "duckduckgo web,yandex,yahoo"
     # Optional browser rendering (the compose `render` profile). Empty = off: pages that need
     # JavaScript or a browser session come back as `needs_browser` for the agent's own browser.
     crawl4ai_url: str = ""
