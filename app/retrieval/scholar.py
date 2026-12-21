@@ -56,8 +56,19 @@ def _decode_inverted_abstract(inv: dict | None, max_chars: int = 1200) -> str:
 
 def _clean_query(query: str) -> str:
     q = re.sub(r"\bsite:[^\s]+", " ", query, flags=re.I)
-    q = q.replace('"', " ")
-    return " ".join(q.split())[:180]
+    q = " ".join(q.split()).replace("“", '"').replace("”", '"')
+    clean = " ".join(q.replace('"', " ").split())
+    if len(clean) <= 180:
+        return clean
+    # Lead with the longest quoted title: PMC only uses the first seven content words.
+    title = max(re.findall(r'"([^"]+)"', q), key=len, default="").strip()
+    if not title:
+        return clean[:180]
+    context = re.sub(r'"[^"]+"', " ", q)
+    years = re.findall(r"\b\d{4}\b", context)
+    names = [w for w in re.findall(r"\b[^\W\d_]+(?:[-'’][^\W\d_]+)*", context)
+             if w[0].isupper() and w.lower() not in content.STOP]
+    return " ".join(dict.fromkeys([title, *years, *names]))[:180].rstrip()
 
 
 async def _get_json(fetcher: Fetcher, url: str, timeout: float):

@@ -246,6 +246,81 @@ def test_grace_only_on_fast_sparse_requests(elapsed, matched):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("elapsed,initial", [(0, 5), (.8, 3)])
+def test_sparse_stream_harvests_distinct_pages_then_cancels_tail(monkeypatch, elapsed, initial):
+    async def run():
+        reader = Reader()
+        cancelled = []
+
+        async def read(url, *_):
+            if url in URLS[6:]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.append(url)
+            if url not in URLS[:initial]:
+                await asyncio.sleep(.05)
+            return doc(url)
+
+        reader._read_excerpt = read
+        route = []
+        async with asyncio.timeout(.25):
+            await reader._attach_excerpts("Archive", rows(URLS[:8]), 900, route, True,
+                                          request_start=time.monotonic() - elapsed)
+        assert route[0]["matched"] == 6 and set(cancelled) == set(URLS[6:8])
+
+    monkeypatch.setattr(service_excerpts, "EXCERPT_EARLY_TIMEOUT", .02)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ready,matches,deadline", [(0, 2, 1.10), (3, 2, .65), (0, 5, .10)])
+def test_harvest_cannot_extend_attach_deadline(monkeypatch, ready, matches, deadline):
+    if matches == 5:  # Force fast grace to overlap the deadline.
+        monkeypatch.setattr(service_excerpts, "EXCERPT_FETCH_TIMEOUT", deadline)
+
+    async def run():
+        reader = Reader()
+        data = rows(URLS[:7])
+        for row in data[:ready]:
+            row.update(excerpts=[row["url"]], excerpt_matched=True)
+        now = 0.0
+        monkeypatch.setattr(service_excerpts, "time", SimpleNamespace(monotonic=lambda: now))
+
+        async def wait(tasks, *, timeout, return_when):
+            nonlocal now
+            await asyncio.sleep(0)
+            done = {task for task in tasks if task.done()}
+            now += deadline - .01 if done else timeout
+            assert now <= deadline
+            return done, tasks - done
+
+        async def read(url, *_):
+            if url not in URLS[ready:ready + matches]:
+                await asyncio.Event().wait()
+            return doc(url)
+
+        monkeypatch.setattr(asyncio, "wait", wait)
+        reader._read_excerpt = read
+        await reader._attach_excerpts("Archive", data, 900, [], True, request_start=0.)
+        assert now == pytest.approx(deadline)
+
+    asyncio.run(run())
+
+
+def test_weak_speculation_tops_up_two_distinct_hosts_through_rank_six():
+    async def run():
+        reader = Reader()
+        tasks = {url: asyncio.create_task(asyncio.sleep(0, result={**doc(url), "focused": False}))
+                 for url in URLS[:5]}
+        await asyncio.gather(*tasks.values())
+        links = [*URLS[:3], URLS[5], URLS[5] + "/other", URLS[6], URLS[7], *URLS[3:5]]
+        tasks[URLS[7]] = asyncio.create_task(asyncio.sleep(0, result=doc(URLS[7])))
+        await reader._attach_excerpts("Archive", rows(links), 900, [], True, prefetched_tasks=tasks)
+        assert [url for url, _ in reader.calls] == URLS[5:7]
+
+    asyncio.run(run())
+
+
 def test_template_pages_and_explicit_social_sites_get_ordinary_reads():
     links = ["https://en.wikipedia.org/wiki/Template:Results", "https://www.facebook.com/report"]
     reader = Reader()

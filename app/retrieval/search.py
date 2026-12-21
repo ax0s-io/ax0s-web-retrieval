@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import posixpath
 import re
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 import httpx
 from ddgs import DDGS
@@ -33,8 +33,8 @@ SPAM_HOSTS = frozenset((
     "design-encyclopedia.com", "gemtracks.com", "casemine.com",
 ))
 SPAM_PATH_RE = re.compile(
-    r"(?:/crossword-solver/|/photos-images/|/search(?:/|\?|$)|/listing/[^/]+/results\b|"
-    r"/discover/[^/]*%2b|[?&](?:q|s|tag|query|T)=)",
+    r"(?:/crossword-solver/|/photos-images/|/search(?:[-_]?results)?(?:/|\?|$)|/listing/[^/]+/results\b|"
+    r"/discover/[^/]*%2b|[?&](?:tag|query|T)=)",
     re.I,
 )
 JOB_QUERY_RE = re.compile(r"\b(?:job|jobs|career|hiring|salary|vacancy|recruiter|linkedin)\b", re.I)
@@ -123,14 +123,23 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
         if (h := m.group(1).split("/", 1)[0].strip(")\"'.,;").lower().removeprefix("www."))
     ]
     site_ok = any(host == sh or host.endswith("." + sh) for sh in site_hosts)
-    if SPAM_PATH_RE.search(low):
-        # Allow legitimate site: queries targeting that host directly
-        if not (query and ((host and host in query.lower()) or site_ok)):
-            return True
     try:
         qs = urlsplit(low).query
     except ValueError:
         qs = ""
+    if not (site_ok or (host and host in (query or "").lower())):
+        if SPAM_PATH_RE.search(low):
+            return True
+        # Catalogs also use s/q for item IDs. Match decoded words, not just a key.
+        if qs and re.search(r"(?:^|&)(?:q|s|search)=", qs):
+            words = set(content.WORD.findall((query or "").lower()))
+            for key, value in parse_qsl(qs):
+                if key not in {"q", "s", "search"}:
+                    continue
+                if "search results" in (title or "").lower():
+                    return True
+                if len(value.split()) >= 2 and len(words.intersection(content.WORD.findall(value))) >= 2:
+                    return True
     if (ECHO_ENC_RE.search(low) or ECHO_QUERY_SPACE_RE.search(qs)) and not site_ok:
         # Encoded quotes/pluses inside a URL path almost always indicate an echoed search page.
         q_wo_site = SITE_EXTRACT_RE.sub(" ", query or "")

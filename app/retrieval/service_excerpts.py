@@ -516,8 +516,11 @@ class ExcerptMixin:
         eff_timeout = 0.65 if rich_pre else EXCERPT_FETCH_TIMEOUT
         deadline = t + eff_timeout
         early_at = t + (0.25 if rich_pre else EXCERPT_EARLY_TIMEOUT)
+        extended_at = min(deadline, early_at + (.07 if rich_pre else .08))
         if first_batch_at is not None:
-            early_at = max(t + 0.22, min(early_at, first_batch_at + 1.05))
+            batch_cap = max(t + 0.22, first_batch_at + 1.05)
+            early_at = min(early_at, batch_cap)
+            extended_at = min(extended_at, batch_cap)
 
         # One request per edition. Never send a Simple English title to English Wikipedia.
         batches = {}
@@ -546,15 +549,24 @@ class ExcerptMixin:
         )
         # Harvest every in-flight pick, even if faster peers already met quorum.
         running, new = [], []
+        top_up = throttle and not is_neural_pre and not quorum_met
+        seen = {host_of(url).removeprefix("www.") for url in web_ready.union(prefetched)} if top_up else set()
         for idx in picks:
             row = enriched[idx]
             if (row.get("canonical_url") or row["url"]) in prefetched:
                 running.append(idx)
-            elif not quorum_met and (not throttle or idx < 5):
+            elif top_up:
+                # Five available pages need not be five matches. Don't let lower
+                # ranked speculation crowd out distinct gaps in the visible six.
+                host = host_of(row["url"]).removeprefix("www.")
+                if idx < 6 and len(new) < 2 and host not in seen:
+                    new.append(idx)
+                    seen.add(host)
+            elif not quorum_met:
                 new.append(idx)
         wide = not is_neural_pre and len(enriched) >= 8
         limit = 1 if throttle else (WIDE_PAGES if wide else EXCERPT_MAX_PAGES)
-        capacity = max(0, limit - len(running))
+        capacity = len(new) if top_up else max(0, limit - len(running))
         reserve = deque(new[capacity:] if not is_neural_pre else ())
         started_hosts = Counter(host_of(url).removeprefix("www.") for url in prefetched)
         # Preserve the existing route count (planned titles + live picks);
@@ -615,13 +627,19 @@ class ExcerptMixin:
                         break
                     wake = min(deadline, early_at) if web_matched >= web_early_need else deadline
                     if enough(now):
-                        # Only a fast, still sparse search may spend one short
-                        # grace interval on a distinct host already in flight.
-                        if (is_neural_pre or request_start is None or now - request_start >= .6
-                                or pre_ok + web_ok - credit >= 6 or not distinct_in_flight()):
+                        if is_neural_pre or request_start is None or not distinct_in_flight():
                             break
-                        grace_until = grace_until or min(deadline, request_start + .6, now + .025)
-                        if now >= grace_until:
+                        attached = pre_ok + web_ok - credit
+                        if grace_until is None:
+                            # Spend one interval, never reset it after a completion.
+                            # Only very fast searches wait beyond five solid matches.
+                            if attached < 6 and now + .085 <= request_start + .75:
+                                grace_until = min(deadline, now + .085)
+                            elif web_matched < EXCERPT_QUORUM_OK:
+                                grace_until = min(extended_at, now + .08, request_start + 1.30)
+                            else:
+                                break
+                        if now >= grace_until or (web_matched >= 4 and attached >= 6):
                             break
                         wake = grace_until
                     done, tasks = await asyncio.wait(tasks, timeout=wake - now, return_when=asyncio.FIRST_COMPLETED)

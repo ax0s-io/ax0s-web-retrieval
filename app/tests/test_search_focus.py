@@ -75,12 +75,22 @@ def test_group_label_and_ordered_list_do_not_lose_the_previous_or_next_row():
     'Merin was replaced by East County after it merged into another district.',
     'The Merin record was broken by a rival in 2019.',
     'Merin was the student and Park was the adviser.',
+    'Merin was absent from the competition.',
+    'Merin entered after 1984.',
+    'Merin was incorrectly listed as the champion.',
 ])
 def test_negation_boundary_role_and_dates_survive_repeated_entity(fact):
     text = '\n\n'.join(f'Merin participated in the festival of {1900+i}. ' * 7 for i in range(35))
     text += '\n\n' + 'It was a sunny day. ' * 100 + fact + ' The story was widely reported.' * 80
     out = SearchFocus.for_query('When did Merin win the festival?').page(text, 2200)[0]
     assert fact in out and len(out) <= 2200
+
+
+def test_correction_prefix_is_not_an_unrelated_field():
+    correction = 'Correction: Merin placed second in the race.'
+    text = 'Merin entered the race. ' * 20 + '\n\n' + 'Sunny weather. ' * 90 + '\n' + correction
+    out = SearchFocus.for_query('When did Merin win the race?').page(text, 600)[0]
+    assert correction in out and len(out) <= 600
 
 
 @pytest.mark.parametrize('wrap', [' ', '\n'])

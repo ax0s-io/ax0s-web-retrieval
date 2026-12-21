@@ -23,7 +23,8 @@ _BOUNDARY = re.compile(
     r"\b(?:no|not|never|none|neither|without|extinct|extinction|nonexistent|discontinued|ceased|"
     r"final|last remaining|merged into|superseded|replaced by|broken by|only \w+|died|death|"
     r"student|advis[eo]r|supervisor|mentor|predecessor|successor|formerly|until|since|as of|"
-    r"ended|resigned|retired)\b|n['’]t\b|\b0 [a-z]"
+    r"ended|resigned|retired|absent|absence|lacks?|correction|incorrect(?:ly)?|mistaken(?:ly)?|"
+    r"(?:before|after) \d{4})\b|n['’]t\b|\b0 [a-z]"
 )
 
 
@@ -87,7 +88,9 @@ class SearchFocus:
                 key = _terms(_CAMEL.sub(' ', field[1].rstrip('0123456789'))) & self.terms
                 if key and line not in original:
                     yield 10 + len(key), line
-                continue
+                # A prefix such as "Correction:" can introduce relevant prose.
+                if key or not _BOUNDARY.search(line.lower()):
+                    continue
             low = line.lower()
             if not any(w in low for w in self.needles) and not (i == start < end and label):
                 continue
