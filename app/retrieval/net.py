@@ -5,13 +5,14 @@ retry, Retry-After handling, a size cap, no cookie jar, and robots.txt checks.""
 import asyncio
 import email.utils
 import random
-import socket
-from contextlib import asynccontextmanager, nullcontext
 import re
+import socket
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests import exceptions as cx
@@ -19,7 +20,7 @@ from curl_cffi.requests import exceptions as cx
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .ssrf import direct_get
-from .urls import URLRejected, host_of, origin_of
+from .urls import URLRejected, host_of, normalize, origin_of
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
 # Ask for native Markdown first (publishers that support it, such as Cloudflare's Markdown for
@@ -160,6 +161,20 @@ def describe(err: Exception) -> FetchError:
     return FetchError(text[:200], kind="network")
 
 
+# Search-only policy inherited by child tasks (including robots and rewritten
+# source URLs). Ordinary reads keep the original session redirect behavior.
+_destination_blocked = ContextVar("destination_blocked", default=None)
+
+
+@contextmanager
+def restrict_destinations(blocked):
+    token = _destination_blocked.set(blocked)
+    try:
+        yield
+    finally:
+        _destination_blocked.reset(token)
+
+
 class Fetcher:
     def __init__(self, s: Settings, cache: Cache):
         self.s = s
@@ -188,9 +203,33 @@ class Fetcher:
 
     @asynccontextmanager
     async def _stream(self, url, **kwargs):
+        blocked = _destination_blocked.get()
         if self.session is None:
-            async with direct_get(url, **kwargs) as response:
+            async with direct_get(url, blocked=blocked, **kwargs) as response:
                 yield response
+            return
+        if blocked:
+            # Keep Smokescreen, but inspect Location before curl follows it.
+            async with asyncio.timeout(kwargs["timeout"]):
+                for hop in range(9):
+                    url = normalize(url, redirect=True)
+                    if blocked(url):
+                        raise URLRejected("excluded destination")
+                    response = await self.session.get(url, allow_redirects=False, **kwargs)
+                    try:
+                        location = response.headers.get("location")
+                        if (response.status_code not in (301, 302, 303, 307, 308) or not location
+                                or response.headers.get("x-smokescreen-error")):
+                            yield response
+                            return
+                        if hop == 8:
+                            raise FetchError("too many redirects", kind="redirects")
+                        url = urljoin(url, location)
+                        kwargs["quote"] = False  # Keep signed redirect queries opaque.
+                    finally:
+                        if getattr(response, "quit_now", None) is not None:
+                            response.quit_now.set()
+                        await response.aclose()
             return
         response = await self.session.get(url, **kwargs)
         try:
@@ -227,6 +266,8 @@ class Fetcher:
         headers: dict | None = None,
         exclusive_host: bool = True,
     ) -> Response:
+        if (blocked := _destination_blocked.get()) and blocked(url):
+            raise FetchError("excluded destination", kind="blocked")
         retries = self.s.retries if retries is None else retries
         host = host_of(url)
         kwargs = {"headers": headers} if headers is not None else {}

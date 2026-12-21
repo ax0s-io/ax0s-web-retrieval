@@ -5,8 +5,9 @@ import time
 
 from . import multihop, routing, scholar, wiki
 from .search import SITE_URL_RE, SiteScope, is_query_echo_spam, scoped
-from .service_common import _domain_excluded, ms
+from .service_common import _domain_excluded, _excluded_source, ms
 from .service_excerpts import Speculation
+from .search_focus import SearchFocus
 from .service_fusion import cancel_tasks
 
 
@@ -28,34 +29,42 @@ class StreamingMixin:
                                     fresh, excerpt_chars, excluded, *, is_site_wiki=False):
         t0 = time.monotonic()
 
-        def wiki_only(articles, path):
+        def allowed(articles):
+            return [r for r in articles if not _excluded_source(r, excluded)]
+
+        evidence = None
+        if query == focus_obj and not self._can_keenable(False, backend):
+            evidence = SearchFocus.for_query(query)
+
+        async def wiki_only(articles, path):
             rows = [{**self._clean_wiki_row(r), "rank": i} for i, r in enumerate(articles[:max_results], 1)]
+            if evidence:
+                sources = {}
+                wiki.index_articles(sources, articles)
+                await asyncio.to_thread(evidence.wiki, rows, sources, excerpt_chars)
             step = {"backend": "wikipedia", "ms": ms(t0), "results": len(rows), "fast_path": path}
             return {"query": query, "outcome": "ok", "results": rows, "route": [step], "cached": False}
 
         if is_site_wiki:
-            articles = await wiki.search_wikipedia(self.fetcher, query, focus_obj, excerpt_chars, timeout=2.0)
+            articles = allowed(await wiki.search_wikipedia(self.fetcher, query, focus_obj, excerpt_chars, timeout=2.0))
             if articles:
-                return wiki_only(articles, "site_wikipedia")
+                return await wiki_only(articles, "site_wikipedia")
 
-        reads = Speculation(self, query, focus_obj, excerpt_chars, fresh, excluded, max_results)
+        reads = Speculation(self, query, evidence or focus_obj, excerpt_chars, fresh, excluded, max_results)
         ready = {}
 
+        def publish(articles):
+            wiki.index_articles(ready, [r for r in allowed(articles) if r.get("excerpts")])
+
         def early_accept(articles):
-            for row in articles:
-                if row.get("excerpts"):
-                    if key := row.get("canonical_url"):
-                        ready[key] = row
-                    if title := row.get("wiki_title"):
-                        ready[title.lower().replace(" ", "_")] = row
-            return self._wiki_can_early_commit(query, focus_obj, articles)
+            return self._wiki_can_early_commit(query, focus_obj, allowed(articles))
 
         follow = (max_results >= 6 and not time_range and self._can_keenable(False, backend)
                   and not any("/" in m[1].rstrip("/") for m in SITE_URL_RE.finditer(query))
                   and multihop.is_multihop_query(query))
         graph = follow and "_read_one" not in self.__dict__ and routing.is_forced_multihop_pro(query)
-        wiki_task = asyncio.create_task(wiki.search_wikipedia(
-            self.fetcher, query, focus_obj, excerpt_chars, early_accept=early_accept, include_links=graph,
+        wiki_task = None if is_site_wiki else asyncio.create_task(wiki.search_wikipedia(
+            self.fetcher, query, focus_obj, excerpt_chars, early_accept=early_accept, on_ready=publish, include_links=graph,
         ))
         scholar_task = None
         if not is_site_wiki and scholar.is_scholarly_query(query):
@@ -65,16 +74,19 @@ class StreamingMixin:
             excerpts=True, excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
         ))
         try:
-            done, _ = await asyncio.wait({wiki_task, search_task}, return_when=asyncio.FIRST_COMPLETED)
+            done = set()
+            if wiki_task:
+                done, _ = await asyncio.wait({wiki_task, search_task}, return_when=asyncio.FIRST_COMPLETED)
             if wiki_task in done:
-                articles = await _optional(wiki_task, 0)
+                articles = allowed(await _optional(wiki_task, 0))
                 if articles and self._wiki_can_early_commit(query, focus_obj, articles):
-                    return wiki_only(articles, "early_commit")
+                    return await wiki_only(articles, "early_commit")
             res = await search_task
             neural = any(r.get("backend") == "keenable" for r in res["results"])
             if wiki_task not in done:
                 # Don't wait for slower Wiki lanes after a neural answer. Retain finished pages.
-                articles = await _optional(wiki_task, 0 if neural else .14) or _unique(ready.values())
+                articles = allowed(await _optional(wiki_task, 0 if neural else .14)) or _unique(ready.values())
+            publish(articles)  # Include the optional second hop, even if it missed the pool cut.
             route = list(res.get("route") or [])
             if articles:
                 route.insert(0, {"backend": "wikipedia", "ms": ms(t0), "results": len(articles)})
@@ -85,12 +97,14 @@ class StreamingMixin:
             if neural and follow:
                 planner = _Followup(self, query, focus_obj, max_results, excerpt_chars, excluded, route, graph)
                 pool = await planner.run(pool, _unique([*ready.values(), *articles]))
-            rows = [{**self._clean_wiki_row(r), "rank": i} for i, r in enumerate(pool[:max_results], 1)]
+            rows = [{**r, "rank": i} for i, r in enumerate(pool[:max_results], 1)]
             if rows:
                 rows = await self._attach_excerpts(
                     query, rows, excerpt_chars, route, fresh, objective=focus_obj, ready_wiki=ready,
-                    prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at,
+                    prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at, excluded=excluded,
+                    evidence=evidence, request_start=t0,
                 )
+                rows = [self._clean_wiki_row(r) for r in rows]
             res = {**res, "query": query, "results": rows, "route": route, "cached": False}
             if not rows and res["outcome"] == "ok":
                 res["outcome"] = "empty"

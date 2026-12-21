@@ -109,6 +109,7 @@ def cap_service(
     total_budget: int | None = None,
     is_neural: bool = False,
     additive: bool = True,
+    focused_pages: int = 6,
 ) -> None:
     """In place. total_budget counts displayed bodies, *not* URL/title wrappers.
     Default protects top two; explicit tight budgets prioritize qualifications.
@@ -128,11 +129,11 @@ def cap_service(
         max(450, int(excerpt_chars * 0.45)),
     ]
     # Already-focused passages can contain a distinct witness near the end
-    # (especially an infobox following the lead). Share six page allowances,
+    # (especially an infobox following the lead). Share six allowances by default,
     # bounded independently of large per-page requests. Keep the head intact.
     focused = objective and total_budget is None
     if focused:
-        limits = [excerpt_chars] * 2 + [min(2200, excerpt_chars)] * 4
+        limits = [excerpt_chars] * 2 + [min(2200, excerpt_chars)] * (min(9, max(6, focused_pages)) - 2)
     snippets = [r.get("snippet") or "" for r in enriched]
     default = total_budget is None
     if default:
@@ -158,7 +159,7 @@ def cap_service(
         passages = r.pop("excerpts", []) or []
         ex = "\n".join(passages)
         matched = r.pop("excerpt_matched", False)
-        if not ex or (i >= (6 if focused else 4) and not matched):
+        if not ex or (i >= (6 if focused else 4) and not matched) or (focused and i >= 9 and focused_pages > 6):
             continue
         qualified = _protected(ex)
         # Under default limits, later results may spend leftover space only.

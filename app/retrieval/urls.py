@@ -56,6 +56,13 @@ def normalize(url: str, *, redirect: bool = False) -> str:
     return urlunsplit((scheme, netloc, parts.path or "/", query, ""))
 
 
+def search_key(canonical: str) -> str:
+    """Fold the mobile Wikipedia host on a normalized search key, never on fetches or redirects."""
+    if ".m.wikipedia.org" not in canonical:
+        return canonical
+    return re.sub(r"^(https?://[a-z0-9-]+)\.m\.wikipedia\.org(?=[:/])", r"\1.wikipedia.org", canonical)
+
+
 def check_host(host: str) -> None:
     try:
         ip = ipaddress.ip_address(host)
