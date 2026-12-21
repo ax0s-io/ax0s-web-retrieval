@@ -196,3 +196,32 @@ def test_focus_cache_separates_inputs_and_rebuilds_response(monkeypatch):
     assert len(calls) == 313  # Large results fit individually.
     shape("界" * 100_000, objective="0", max_chars=100_000)
     assert len(calls) == 314  # The byte limit evicts before the count limit.
+
+
+def test_page_markdown_unwraps_unclosed_chrome_around_main():
+    html = (
+        "<html><body><nav><a href='/'>Home</a>"
+        "<main><h1>Recovered Story</h1><p>Body text trapped inside an unclosed nav wrapper.</p></main>"
+        "</body></html>"
+    )
+    page = content.page_markdown(html, "https://example.com/story")
+    assert "Recovered Story" in page
+    assert "trapped inside an unclosed nav wrapper" in page
+
+
+def test_restore_math_clears_hidden_attrs_and_whitespace_annotations():
+    html = (
+        "<html><body><main>"
+        "<p>Inline <script type='math/tex' style='display:none'>E=mc^2</script> "
+        "and <math aria-hidden='true'><semantics>"
+        "<annotation encoding='application/x-tex'>a^2+b^2=c^2</annotation>"
+        "</semantics></math> "
+        "plus <math alttext='x+1'><semantics>"
+        "<annotation encoding='application/x-tex'>   </annotation>"
+        "</semantics></math> end.</p>"
+        "</main></body></html>"
+    )
+    page = content.page_markdown(html, "https://example.com/math")
+    assert "$E=mc^2$" in page
+    assert "$a^2+b^2=c^2$" in page
+    assert "$x+1$" in page

@@ -93,6 +93,7 @@ def test_failures_do_not_score_or_block_resume(checkpoint, monkeypatch):
 @pytest.mark.parametrize(("field", "invalid"), [
     ("grade", None), ("grade", "unknown"), ("supported", None),
     ("supported", "False"), ("supported", True), ("error", "TimeoutError"),
+    ("search_s", True),
 ])
 def test_resume_rejects_incomplete_or_invalid_grade(checkpoint, monkeypatch, field, invalid):
     out, _, report = checkpoint
@@ -106,6 +107,19 @@ def test_resume_rejects_incomplete_or_invalid_grade(checkpoint, monkeypatch, fie
     else:
         row[field] = invalid
     out.write_text(json.dumps(row) + "\n")
+    with pytest.raises(SystemExit, match="invalid checkpoint"):
+        track.main()
+    assert search.call_count == 4
+    report.assert_called_once()
+
+
+def test_resume_rejects_truncated_json(checkpoint, monkeypatch):
+    out, _, report = checkpoint
+    search = Mock(return_value=({"outcome": "empty", "results": []}, .25))
+    monkeypatch.setattr(track, "live_search", search)
+    monkeypatch.setattr(track, "make_llm_caller", lambda *a: Mock(side_effect=["NOT FOUND", "C"] * 4))
+    track.main()
+    out.write_text(out.read_text() + '{"dataset": "freshqa"\n')
     with pytest.raises(SystemExit, match="invalid checkpoint"):
         track.main()
     assert search.call_count == 4

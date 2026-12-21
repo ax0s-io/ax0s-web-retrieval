@@ -3,7 +3,7 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **Offline (Dec 21, 2026, `5b793a5`):** 1,176 app tests and 19 Track 3 harness tests passed. All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
+- **Offline (Dec 21, 2026):** 1,178 app tests and 21 Track 3 harness tests passed. All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
 - **Live (Dec 21, 2026):** The running stack passed 42/42 checks in `scripts/validate.py` and 7/7 in `scripts/check-jail.sh`. These checks predate the extraction and search fixes above.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
@@ -27,7 +27,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | Crawl4AI 0.9.5 | **installed, disabled by default** | On a 30-URL comparison of rendering off vs on, rendering changed the outcome of one page (StackOverflow), which the StackExchange API now covers. It is an 8.2 GB image that would run idle. Pages that need a browser are flagged `incomplete` or `needs_browser` for a browser tool instead. One command turns it on (see `README.md`). |
 | mcp-searxng 2.6.0 | **evaluated, not adopted** | See "Comparison with mcp-searxng" below. |
 
-## Offline unit and fixture tests: 1,176 app tests
+## Offline unit and fixture tests: 1,178 app tests
 
 These run in `app/tests` against a local mock server plus 10 frozen real pages (`tests/fixtures/html`), requiring no internet access:
 

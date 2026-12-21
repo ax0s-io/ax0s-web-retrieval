@@ -118,7 +118,7 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-On Dec 21, 2026, 1,176 offline app tests and 19 Track 3 harness tests passed. The deployed stack also passed 42/42 live checks and 7/7 network-jail checks before these changes. See [validation details](VALIDATION.md).
+On Dec 21, 2026, 1,178 offline app tests and 21 Track 3 harness tests passed. The deployed stack also passed 42/42 live checks and 7/7 network-jail checks before these changes. See [validation details](VALIDATION.md).
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests

@@ -336,13 +336,17 @@ def main() -> None:
         for ln in args.out.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
-            row = json.loads(ln)
+            try:
+                row = json.loads(ln)
+            except json.JSONDecodeError as exc:
+                raise SystemExit("incomplete or invalid checkpoint: resume from scored rows only") from exc
             if (
                 not isinstance(row, dict) or "error" in row or "stage" in row
                 or row.get("outcome") not in SEARCH_OUTCOMES
                 or row.get("grade") not in GRADES.values()
                 or not isinstance(row.get("supported"), bool)
                 or (row["supported"] and row["grade"] != "CORRECT")
+                or isinstance(row.get("search_s"), bool)
                 or not isinstance(row.get("search_s"), (int, float))
                 or not isinstance(row.get("pred"), str) or not row["pred"].strip()
                 or "dataset" not in row or "id" not in row

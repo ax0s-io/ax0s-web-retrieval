@@ -276,7 +276,7 @@ def _restore_math(tree: lxml.html.HtmlElement, *, page: bool) -> None:
             if tex.strip() and prev is not None and "MathJax_Preview" in prev.get("class", "").split():
                 prev.drop_tree()
         else:
-            tex = next((a.text for a in node.iter("annotation") if a.text and
+            tex = next((a.text for a in node.iter("annotation") if a.text and a.text.strip() and
                         a.get("encoding", "").lower() in ("application/x-tex", "application/x-latex")),
                        node.get("alttext", ""))
             block = node.get("display") == "block"
@@ -295,8 +295,30 @@ def _restore_math(tree: lxml.html.HtmlElement, *, page: bool) -> None:
         if page:
             left = right = "$$" if block else "$"
         del node[:]
+        node.attrib.clear()
         node.tag = "span"
         node.text = left + tex.strip() + right
+
+
+def _unwrap_chrome_wrappers(
+    tree: lxml.html.HtmlElement, *, mains: list | None = None, has_prose: bool | None = None
+) -> None:
+    """Rewrite unclosed nav/aside/footer tags that swallowed <main> or prose-bearing <h1>."""
+    if mains is None:
+        mains = tree.xpath("//main|//*[@role='main']")
+    has_main = len(mains) == 1
+    anchor = mains[0] if has_main else tree.find(".//h1")
+    if anchor is None:
+        return
+    if not has_main:
+        if has_prose is None:
+            prose_ps, prose_chars = _prose_stats(tree)
+            has_prose = prose_ps >= 2 and prose_chars >= 400
+        if not has_prose:
+            return
+    for wrapper in anchor.iterancestors("nav", "aside", "footer"):
+        if has_main or _prose_stats(wrapper)[1] >= 400:
+            wrapper.tag = "div"
 
 
 def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
@@ -317,6 +339,7 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
             form.drop_tree()
         else:
             form.drop_tag()
+    _unwrap_chrome_wrappers(tree)
     _strip_chrome(tree)
     # Broken markup can put the entire main region inside a site header. Strip
     # headers inside the sole visible main, not its ancestors: we emit only main.

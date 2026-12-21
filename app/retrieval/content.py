@@ -42,7 +42,8 @@ from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
     CHROME_TOKENS, CHROME_TOKEN_RE, parse_tree, extract_meta, _trim_edge_nav, _prose_stats,
     HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _restore_math,
-    BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars, page_markdown,
+    _unwrap_chrome_wrappers, BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars,
+    page_markdown,
 )
 from .content_tables import (
     ENUM, SINGULAR, URL_REQUEST, VINTAGE, YEAR, RELEASE, set_intent, LINK, ROW, SCOPE, SEP, _label,
@@ -317,11 +318,7 @@ def extract_html(
         mains = tree.xpath("//main|//*[@role='main']")
         has_main = len(mains) == 1
         # A missing closing tag can put the entire story inside navigation.
-        anchor = mains[0] if has_main else tree.find(".//h1")
-        if anchor is not None and (has_main or has_prose):
-            for wrapper in anchor.iterancestors("nav", "aside", "footer"):
-                if has_main or _prose_stats(wrapper)[1] >= 400:
-                    wrapper.tag = "div"
+        _unwrap_chrome_wrappers(tree, mains=mains, has_prose=has_prose)
         if has_main:
             discussion = any(
                 re.search(r"(?:^|[\s_-])(?:thread|discussion|forum)(?:$|[\s_-])", node.get("class", ""), re.I)

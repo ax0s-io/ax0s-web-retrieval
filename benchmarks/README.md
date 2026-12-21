@@ -12,7 +12,7 @@ The gateway ran without a paid search API, an internal LLM or a headless browser
 
 ## Track 1: article extraction (Scrapinghub, 181/181 pages)
 
-[Saved summary](results/track1_scrapinghub_181.json), Dec 21, 2026, `5b793a5`. Scrapinghub's `articleBody` references are plain text, so the main comparison removes link destinations from Markdown. The second row keeps them. ± gives the bootstrap standard deviation from 200 resamples.
+[Saved summary](results/track1_scrapinghub_181.json), Dec 21, 2026. Scrapinghub's `articleBody` references are plain text, so the main comparison removes link destinations from Markdown. The second row keeps them. ± gives the bootstrap standard deviation from 200 resamples.
 
 | Scoring mode | F1 | Precision | Recall |
 |---|---:|---:|---:|
@@ -35,7 +35,7 @@ cd app && uv run --frozen python ../benchmarks/run_track1.py \
 
 ### Blind extraction checks (Dec 21, 2026)
 
-The extraction changes were frozen before scoring these public test sets. Rerunning the frozen code at `5b793a5` reproduced both results. Baseline scores below use `1367677`.
+The extraction changes were frozen before scoring these public test sets; rerunning after review fixes reproduced identical scores. Baseline scores below use `1367677`.
 
 - **[WebMainBench](https://github.com/opendatalab/WebMainBench/tree/996a4feed920f557e2c0f6bf93bce96a74b1dcf1)** ([545 calibrated pages](https://huggingface.co/datasets/opendatalab/WebMainBench/tree/5da0972e9b58d0c7891ae75053ced97c268f52e3), Apache-2.0). Overall Markdown score rose from 0.3881 to **0.4513**, versus 0.4089 for whole-page `html-to-markdown` 3.18.1 and 0.3749 for Trafilatura 2.3.1 in Markdown mode. Code stayed at 0.5095 versus Trafilatura's 0.3264. Table edit rose from 0.1522 to **0.2580** and table TEDS from 0.3158 to **0.5181**. The upstream scorer averages five metric means without an LLM. It skips ineligible pairs, so table counts changed from 101 to 111 rather than comparing the same 101 tables.
 - **[WCXB](https://github.com/Murrough-Foley/web-content-extraction-benchmark/tree/c039d5ee9f5a3a984a0e167e63aacd04e76e78a9)** (Murrough Foley, CC BY 4.0). We used the development split for tuning and excluded 139 test pages with identical HTML hashes in development for the test-exclusive score. Mean plain-text word F1 rose from 0.8597 to **0.8711** on the remaining 372 pages and from 0.8416 to **0.8599** on all 511. Trafilatura 2.3.1 with comments disabled scored slightly higher (0.8714 and 0.8632).
