@@ -64,6 +64,75 @@ def test_site_query_skips_ddg_web_and_hedges_on_empty_primary():
     asyncio.run(run())
 
 
+def test_long_questions_split_across_engines_without_poisoning_health():
+    from retrieval.search import distill_queries
+
+    question = (
+        "Which inventor first demonstrated a working electric telegraph? "
+        + "The experiment used copper wire and a battery. " * 10
+        + "Where did the Royal Society publish the results?"
+    )
+
+    async def run():
+        requests = []
+
+        def respond(request):
+            engine = request.url.params["engines"]
+            q = request.url.params["q"]
+            requests.append((engine, q))
+            assert len(q) <= 400
+            return httpx.Response(200, json={"results": _rows(engine, [f"https://example.org/{len(requests)}"])})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            s = SearXNG(Settings(searxng_text_engines="yandex,duckduckgo web", search_interval=0), client)
+            for e in s.engines:
+                s._judge(e, {"ok": True})
+            for _ in range(2):
+                rows, errors = await s.search(question, news=False, time_range=None, language="en-US")
+                assert len(rows) == 2 and not errors and not s.quality_status["benched"]
+            assert len(requests) == 4
+            queries = dict(requests)
+            assert queries["yandex"] == distill_queries(question)[0]
+            assert "Royal Society" in queries["duckduckgo web"]
+
+    asyncio.run(run())
+
+
+def test_general_query_bounds_and_literal_syntax():
+    from retrieval.search import _general_queries
+
+    for q in ["a" * 400, "site:example.org " + "long term " * 55, "std::vector " * 50]:
+        assert _general_queries(q)[0] == q
+    for q in ["文章" * 300, "and " * 125, " ".join(f'"quoted passage {i}"' for i in range(40))]:
+        assert all(0 < len(v) <= 400 for v in _general_queries(q))
+    assert _general_queries("文章" * 300) == ["文章" * 200]
+
+
+def test_overlong_structured_query_skips_incompatible_engines_without_benching():
+    async def run():
+        calls = []
+
+        def respond(request):
+            engine = request.url.params["engines"]
+            calls.append((engine, request.url.params["q"]))
+            return httpx.Response(200, json={"results": _rows(engine, ["https://example.org/hit", "https://bad.org/"])})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            s = SearXNG(Settings(searxng_text_engines="yahoo,yandex,duckduckgo web", search_interval=0), client)
+            for e in s.engines:
+                s._judge(e, {"ok": True})
+            scoped = "site:example.org " + "ancient civilization " * 30
+            rows, errors = await s.search(scoped, news=False, time_range=None, language=None)
+            assert calls == [("yahoo", scoped)]
+            assert not errors and [r["url"] for r in rows] == ["https://example.org/hit"]
+            s._judge("yahoo", {"ok": False, "errors": ["timeout"]})
+            rows, errors = await s.search(scoped, news=False, time_range=None, language=None)
+            assert not rows and any("query too long" in err for err in errors)
+            assert s.quality_status["benched"] == ["yahoo"]
+
+    asyncio.run(run())
+
+
 def test_soft_error_tolerates_single_glitch_before_benching():
     async def run():
         n = 0

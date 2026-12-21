@@ -44,6 +44,9 @@ ECHO_QUERY_SPACE_RE = re.compile(r"%20[^&]*%20[^&]*%20", re.I)
 
 SITE_URL_RE = re.compile(r'(?<!\S)site:([\w.-]+\.[\w-]{2,}\.?(?:/[^\s"]*)?)(?=\s|$)', re.I)
 STRAGGLER_SECONDS = 0.60
+# Longer inputs can yield an unparseable Yandex response or be skipped by DDG d.js.
+QUERY_LIMITS = {"yandex": 400, "duckduckgo web": 499}
+GENERAL_QUERY_LIMIT = min(QUERY_LIMITS.values())
 
 
 def site_query(query: str) -> tuple[str | None, str]:
@@ -278,6 +281,20 @@ def distill_queries(query: str) -> list[str]:
         if len(kw.split()) >= 3 and kw.lower() not in seen:
             extras.append(kw)
     return extras[:2]
+
+
+def _general_queries(query: str) -> list[str]:
+    """Keep the original for ranking. Never truncate operators or code to fit an engine."""
+    subs = [q for q in distill_queries(query) if len(q) <= GENERAL_QUERY_LIMIT]
+    if len(query) <= GENERAL_QUERY_LIMIT or SITE_OP.search(query) or CODE_QUERY.search(query):
+        return [query, *subs]
+
+    # Use complementary views in the same parallel wave, even with just two engines.
+    # Quoted phrases and unbroken scripts can exceed the limit even after distillation.
+    compact = _keywords(query, limit=12)
+    if compact and len(compact) <= GENERAL_QUERY_LIMIT and compact not in subs:
+        subs.insert(1, compact)
+    return subs or [query[:GENERAL_QUERY_LIMIT].strip()]
 
 
 def backfill_publication(old: dict, row: dict) -> None:
@@ -612,16 +629,27 @@ class SearXNG:
         if not healthy:
             return [], errors or ["search: no general engines configured"]
 
+        variants = _general_queries(query)
+        primary_query = variants[0]
+        # Structured queries must retain their syntax. Skip incompatible engines without
+        # treating an input limitation as a failed health check.
+        if len(primary_query) > GENERAL_QUERY_LIMIT:
+            healthy = [e for e in healthy if e not in QUERY_LIMITS or len(primary_query) <= QUERY_LIMITS[e]]
+            if not healthy:
+                return [], errors + ["search: query too long for configured engines"]
         chosen = self._pick_engines(healthy, query)
         tried = set(chosen)
-        sub_queries = distill_queries(query)
+        primary_queries = [primary_query] * len(chosen)
+        sub_queries = variants[1:]
+        if primary_query != query and len(chosen) == 2 and sub_queries:
+            primary_queries[1] = sub_queries.pop(0)
 
         # Request engines independently: one slow engine must not hold the entire
         # SearXNG response, and only DDG should receive a sanitized query.
         scope = SiteScope.parse(query)
         tasks = [
-            asyncio.create_task(self._run_engines(query, [e], time_range=time_range, language=language, page=page))
-            for e in chosen
+            asyncio.create_task(self._run_engines(q, [e], time_range=time_range, language=language, page=page))
+            for e, q in zip(chosen, primary_queries, strict=True)
         ]
         # On `site:` queries where only 1 non-DDG engine was picked (e.g. yandex), fire a companion
         # sanitized domain query on `duckduckgo web` when healthy so English/US recall stays high.
@@ -690,7 +718,7 @@ class SearXNG:
             # Intentional cutoff, not an engine failure. Don't re-launch the straggler.
             return merge_rrf(rows, query=query, objective=objective), errors + live_err
 
-        await self._recover_sparse(query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch)
+        await self._recover_sparse(primary_query, chosen, rows, live_err, scope, time_range, language, page, deadline, on_batch)
 
         # Hedge/fallback: if the primary pair returned nothing, was sparse after an error, or
         # collapsed to a single engine (e.g. one engine silently returned 0 rows) and another
@@ -701,7 +729,7 @@ class SearXNG:
             still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
             backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
             if backup:
-                fallback_q = sub_queries[0] if (not rows and sub_queries) else query
+                fallback_q = sub_queries[0] if (not rows and sub_queries) else primary_query
                 try:
                     async with asyncio.timeout_at(deadline):
                         more_rows, more_err = await self._run_engines(
