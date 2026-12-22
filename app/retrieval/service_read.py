@@ -10,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextvars import ContextVar
+from urllib.parse import urlsplit
 
 from . import content, extract, feeds, public_apis, sources
 from .net import FetchError, Response, retry_after_seconds
@@ -118,6 +119,10 @@ def one_large_body(fn):
         token = _large_slot.set(slot)
         try:
             return await fn(self, *args, **kwargs)
+        except (Failure, asyncio.CancelledError) as e:
+            # Its traceback would keep the response's body in memory until the next garbage collection.
+            e.__context__ = None
+            raise e.with_traceback(None)
         finally:
             _large_slot.reset(token)
             slot.release()
@@ -153,11 +158,11 @@ def _waf_challenge(resp: Response) -> bool:
     return resp.status == 202 and ("x-amzn-waf-action" in resp.headers or len(resp.body) < 4096)
 
 
-def _same_site(url: str, final: str) -> str:
-    """`final`, but on `url`'s origin when only http/https or www. differs, so one robots.txt covers both."""
-    if host_of(url).removeprefix("www.") == host_of(final).removeprefix("www."):
-        return origin_of(url) + final[len(origin_of(final)):]
-    return final
+def _same_site(url: str, target: str) -> str:
+    """`target`, but on `url`'s origin when only http/https or www. differs, so one robots.txt covers both."""
+    if urlsplit(url).netloc.removeprefix("www.") == urlsplit(target).netloc.removeprefix("www."):
+        return origin_of(url) + target[len(origin_of(target)):]
+    return target
 
 
 class ReadMixin:
@@ -175,7 +180,7 @@ class ReadMixin:
         except URLRejected as e:
             raise Failure("invalid_url", str(e)) from None
 
-    async def _robots(self, url: str, route: list, *, timeout: float | None = None):
+    async def _robots(self, url: str, route: list, *, timeout: float | None = None, **step):
         _release_large()
         t = time.monotonic()
         try:
@@ -184,21 +189,29 @@ class ReadMixin:
             else:
                 ok = await self.fetcher.robots_allows(url)
         except FetchError as e:
-            route.append({"step": "robots", "ms": ms(t), "error": e.kind})
+            route.append({"step": "robots", **step, "ms": ms(t), "error": e.kind})
             raise Failure.of(e) from None
-        route.append({"step": "robots", "ms": ms(t), "allowed": ok})
+        route.append({"step": "robots", **step, "ms": ms(t), "allowed": ok})
         if not ok:
             raise Failure("robots_disallowed", "the site's robots.txt disallows this URL")
+
+    def _redirect_check(self, url: str, route: list, timeout: float | None = None):
+        """For Fetcher.get: robots.txt has to allow each redirect before it is followed."""
+        site = url
+
+        async def check(target: str):
+            nonlocal site
+            site = _same_site(site, target)
+            await self._robots(site, route, timeout=min(1.5, timeout) if timeout else None, redirect=target)
+        return check
 
     async def _http(self, url: str, route: list, *, timeout: float | None = None, retries: int | None = None,
                     max_bytes: int | None = None) -> Response:
         _release_large()
         t = time.monotonic()
         try:
-            if max_bytes is not None and "get" not in self.fetcher.__dict__:
-                resp = await self.fetcher.get(url, timeout=timeout, retries=retries, max_bytes=max_bytes)
-            else:
-                resp = await self.fetcher.get(url, timeout=timeout, retries=retries)
+            resp = await self.fetcher.get(url, timeout=timeout, retries=retries, max_bytes=max_bytes,
+                                          check=self._redirect_check(url, route, timeout))
         except FetchError as e:
             self.note("http", ms(t), False)
             route.append({"step": "http", "ms": ms(t), "error": e.kind, "detail": str(e)})
@@ -209,8 +222,6 @@ class ReadMixin:
             "content_type": resp.content_type or None,
             **({"final_url": resp.final_url} if resp.final_url != url else {}),
         })
-        if resp.final_url != url:
-            await self._robots(_same_site(url, resp.final_url), route, timeout=min(1.5, timeout) if timeout else None)
         return resp
 
     async def _render(self, canon: str, route: list, reason: str) -> dict:
@@ -293,6 +304,11 @@ class ReadMixin:
         })
         return {"notice": NOTICE, "duration_ms": took, "results": docs}
 
+    def _forget(self, canon: str) -> None:
+        """Drop every copy of a page that is gone, or that the site now says not to keep."""
+        self.cache.delete("doc", canon, canon + ARTICLE_KEY)
+        self.cache.delete("raw", f"{canon}|0", f"{canon}|1")
+
     def _cached_doc(self, canon: str, pdf_max_pages: int | None) -> dict | None:
         doc = self.cache.get("doc", canon)
         if (doc and doc.get("partial_pdf")
@@ -319,6 +335,9 @@ class ReadMixin:
 
             def cached(key):
                 doc = None if fresh else self._cached_doc(key, pdf_max_pages)
+                tried = doc and doc.pop("tried", None)
+                if tried and http_timeout is None and tried != render:
+                    return None  # it failed or fell short, and this request may try more, such as OCR or the browser
                 usable = doc and (doc.get("error") or render != "always" or "browser" in doc["backend"])
                 return doc if usable else None
 
@@ -352,9 +371,8 @@ class ReadMixin:
                     self.counts["singleflight.shared"] += 1
                 doc = dict(doc)
                 doc["cached"] = shared
-                if fresh:  # the other view's entry is now the older one
-                    other = canon if want == "article" else canon + ARTICLE_KEY
-                    await asyncio.to_thread(self.cache.set, "doc", other, None, 1)
+                if fresh and not doc.get("incomplete"):  # the other view's entry is now the older one
+                    await asyncio.to_thread(self.cache.delete, "doc", canon if want == "article" else canon + ARTICLE_KEY)
             # Auto and page requests share one flight. A page follower can use
             # the leader's transient HTML even when raw caching is forbidden.
             source = doc.pop("_page_source", None)
@@ -378,6 +396,9 @@ class ReadMixin:
     def _shape(self, doc: dict, view: dict, start: float, *, cache_focus: bool = True) -> dict:
         """Cut the cached document down to what was asked for: a format, a section, an objective's
         passages, or a window starting at `offset`."""
+        def warn(message: str):
+            doc["warning"] = f"{doc['warning']}; {message}" if doc.get("warning") else message
+
         variants = doc.pop("variants", None)
         text = doc.pop("content", None) or ""
         if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
@@ -385,16 +406,19 @@ class ReadMixin:
             prefix = next((p for p in ("browser+", "archive+") if doc["backend"].startswith(p)), "")
             doc["backend"] = prefix + {"article": "trafilatura", "page": "page-markdown"}[view["format"]]
         elif view["format"] == "article" and variants and "article" not in variants:
-            doc["warning"] = "this page is too large for article extraction; this is the whole page"
+            warn("this page is too large for article extraction; this is the whole page")
         doc.pop("raw_sha", None)
         doc["content_sha256"] = hashlib.sha256(text.encode()).hexdigest()
         doc["outcome"] = "incomplete" if doc.pop("incomplete", False) else "ok"
+        if (cut := doc.pop("cut", None)) and not view.get("_track_cov"):  # a search excerpt only needs a passage
+            doc["outcome"] = "incomplete"
+            warn(cut)
         if view["section"]:
             part = content.section(text, view["section"])
             if part is None:
                 doc.update(outcome="incomplete", selection_miss="section", content="",
-                           chars_total=len(text), truncated=False, headings=content.headings(text),
-                           warning=f"no heading contains {view['section']!r}; pick one from `headings` or use offset")
+                           chars_total=len(text), truncated=False, headings=content.headings(text))
+                warn(f"no heading contains {view['section']!r}; pick one from `headings` or use offset")
                 doc["duration_ms"] = ms(start)
                 return doc
             text, doc["section"] = part, view["section"]
@@ -405,14 +429,16 @@ class ReadMixin:
             piece, matched, cov = _focused_view(text, doc["content_sha256"] if cache_focus else None, view)
             if not piece and text:
                 matched = False
-                doc["warning"] = ("No complete focused passage fit. Showing a document window; "
-                                  "qualifying notes may be outside it.")
+                warn("No complete focused passage fit. Showing a document window; qualifying notes may be outside it.")
             doc["focused"] = matched
-            if matched and view.get("_track_cov"):
-                doc["_focus_cov"] = round(cov, 4)
-            doc["truncated"] = not matched and len(text) > budget
-            if matched and view.get("offset"):
-                doc["warning"] = "offset does not apply to an objective's passages; leave the objective out to page through the document"
+            if matched:
+                doc["truncated"] = False
+                if view.get("_track_cov"):
+                    doc["_focus_cov"] = round(cov, 4)
+                if view.get("offset"):
+                    warn("offset does not apply to an objective's passages; leave the objective out to page through the document")
+            else:
+                piece = ""  # nothing matched, so page through the document as usual
         if not piece:
             off = min(view.get("offset", 0), len(text))
             piece = text[off:off + budget]
@@ -433,6 +459,7 @@ class ReadMixin:
                              http_timeout: float | None = None, http_retries: int | None = None,
                              http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         route: list[dict] = []
+        tried = render if http_timeout is None else "excerpt"
         try:
             doc = await self._read_route(
                 canon, render, route, want=want,
@@ -442,6 +469,8 @@ class ReadMixin:
         except Failure as f:
             f.route = route
             _release_large()
+            if f.kind == "not_found":  # 404 or 410
+                await asyncio.to_thread(self._forget, canon)
             # Excerpt reads are on a tight clock; only a direct read tries a stand-in.
             doc = None
             if http_timeout is None and render != "always":
@@ -451,11 +480,11 @@ class ReadMixin:
                 except TimeoutError:
                     route.append({"step": "stand_in", "error": "timeout"})
             if doc:
-                return await self._remember(canon, doc, route, want, pdf_max_pages)
+                return await self._remember(canon, doc, route, want, pdf_max_pages, tried, stand_in=f.kind != "not_found")
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
-                await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route}, self.s.error_ttl)
+                await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
-        return await self._remember(canon, doc, route, want, pdf_max_pages)
+        return await self._remember(canon, doc, route, want, pdf_max_pages, tried)
 
     async def _stand_in(self, canon: str, failure: Failure, route: list, want: str) -> dict | None:
         """Something true to offer when the page itself can't be had: the DOI registry's record when a
@@ -499,7 +528,8 @@ class ReadMixin:
             route.append({"step": name, "ms": ms(t), "error": getattr(e, "kind", type(e).__name__)})
             return None
 
-    async def _remember(self, canon: str, doc: dict, route: list, want: str, pdf_max_pages: int | None) -> dict:
+    async def _remember(self, canon: str, doc: dict, route: list, want: str, pdf_max_pages: int | None,
+                        tried: str, *, stand_in: bool = False) -> dict:
         page_limit = pdf_max_pages or PDF_MAX_PAGES
         if (doc.get("pages") or 0) > page_limit:
             doc.update(partial_pdf=True, parsed_pages=page_limit)
@@ -509,14 +539,25 @@ class ReadMixin:
         if "no-store" in policy:
             doc["_no_store"] = True
             route.append({"step": "cache", "stored": False, "why": "the site sent Cache-Control: no-store"})
-        else:
-            # `private` pages are cached briefly: we never send credentials, so every caller gets the
-            # same anonymous representation, but it may still be per-visitor.
-            short = doc.get("incomplete") or "private" in policy
-            stored = doc.copy()
-            stored.pop("_page_source", None)
-            key = canon + ARTICLE_KEY if want == "article" else canon
-            await asyncio.to_thread(self.cache.set, "doc", key, stored, self.s.error_ttl if short else self.s.page_ttl)
+            await asyncio.to_thread(self._forget, canon)
+            return doc
+        key = canon + ARTICLE_KEY if want == "article" else canon
+        # `private` pages are cached briefly: we never send credentials, so every caller gets the
+        # same anonymous representation, but it may still be per-visitor.
+        short = doc.get("incomplete") or "private" in policy
+        stored = {k: v for k, v in doc.items() if k != "_page_source"}
+        if doc.get("incomplete"):
+            stored["tried"] = tried
+
+        def store():
+            if doc.get("incomplete") or stand_in:  # may be a passing failure, so keep a complete copy we already have
+                old = self.cache.get("doc", key)
+                if old and not old.get("error") and not old.get("incomplete"):
+                    return
+            elif "raw_sha" not in doc:  # the page's HTML from an earlier fetch isn't this document
+                self.cache.delete("raw", f"{canon}|0", f"{canon}|1")
+            self.cache.set("doc", key, stored, self.s.error_ttl if short else self.s.page_ttl)
+        await asyncio.to_thread(store)
         return doc
 
     async def _native(self, canon: str, route: list, want: str, http_timeout: float | None) -> dict | None:
@@ -543,7 +584,8 @@ class ReadMixin:
             t = time.monotonic()
             try:
                 if await self.fetcher.robots_allows(ax_html):
-                    ax_resp = await self.fetcher.get(ax_html, timeout=min(http_timeout or 12.0, 12.0), retries=0)
+                    ax_resp = await self.fetcher.get(ax_html, timeout=min(http_timeout or 12.0, 12.0), retries=0,
+                                                     check=self._redirect_check(ax_html, route))
                     await _claim_large(len(ax_resp.body))
                     if ax_resp.status == 200 and content.kind_of(ax_resp.content_type, ax_resp.body, ax_resp.final_url) == "html" and b"HTML is not available" not in ax_resp.body[:4096]:
                         html_txt = await _in_thread(content.decode_html, ax_resp.body, ax_resp.headers.get("content-type", ""))
@@ -552,7 +594,7 @@ class ReadMixin:
                             route.append({**step, "step": "arxiv_html", "to": ax_html, "ms": ms(t)})
                             return self._doc(doc, ax_resp, "arxiv-html")
                     route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "status": ax_resp.status, "fallback": True})
-            except FetchError as e:
+            except (FetchError, Failure) as e:
                 route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "error": e.kind, "fallback": True})
         return None
 
@@ -636,7 +678,7 @@ class ReadMixin:
                     except DocumentFailure as e:
                         if kind == "notebook" and e.kind == "malformed_content":  # JSON that only mentions notebook fields
                             await _claim_large(len(resp.body))
-                            doc = await asyncio.to_thread(content.json_doc, resp.body, resp.headers.get("content-type", ""))
+                            doc = await _in_thread(content.json_doc, resp.body, resp.headers.get("content-type", ""))
                             route.append({"step": "native json", "ms": ms(parse_start), "chars": len(doc["content"])})
                             return self._doc(doc, resp, "native-json")
                         raise Failure(e.kind, f"the {kind} file could not be read: {e}") from None
@@ -716,7 +758,7 @@ class ReadMixin:
         """A PDF over the ordinary size cap: downloaded and parsed one at a time."""
         try:
             async with self.documents.lane(slow=True):
-                resp = await self._http(url, route, max_bytes=self.s.pdf_max_bytes)
+                resp = await self._http(url, route, timeout=self.s.pdf_fetch_timeout, max_bytes=self.s.pdf_max_bytes)
                 if resp.status >= 400:
                     raise self._status_failure(resp)
                 doc = await self._pdf(resp.body, pages, route, LARGE_PDF_SECONDS)
@@ -736,13 +778,15 @@ class ReadMixin:
                       **({"stopped_after": read} if stopped else {})})
         if stopped:
             doc.update(incomplete=True, warning=f"only the first {read} of {total} pages were read: {stopped}")
+        elif total > limit >= PDF_MAX_PAGES:  # a search excerpt asks for fewer on purpose
+            doc["cut"] = f"only the first {read} of {total} pages were read, the most this service reads"
         if doc["content"] and (stopped or total > limit):
             doc["content"] += f"\n\n[stopped after {read} of {total} pages]"
         return doc
 
     async def _ocr(self, doc: dict, body: bytes, route: list) -> dict:
         """Fill in a scanned PDF's text, and always say that OCR read it."""
-        doc = {**doc, "incomplete": True}
+        doc = {**doc, "incomplete": True, "cut": None}
         scanned = "the parsed PDF pages have no text layer (scanned or image-only)"
         if not has_ocr():
             return {**doc, "warning": f"{scanned}; OCR is not available here"}
@@ -758,7 +802,8 @@ class ReadMixin:
         if content.text_len(read["content"]) < self.s.thin_chars:
             return {**doc, "warning": f"{scanned}; OCR found no readable text"}
         return {**doc, "content": read["content"], "incomplete": good < read["pages"],
-                "warning": f"scanned document read by OCR ({good} of {read['pages']} pages); "
+                "warning": f"scanned document read by OCR ({good} of {read['pages']} pages"
+                           f"{f', the first {OCR_PAGES} at most' if read['pages'] > OCR_PAGES else ''}); "
                            "expect errors in numbers, formulas and names"}
 
     def _html(self, body: bytes | str, url: str, *, want: str = "auto") -> tuple[dict, dict]:
@@ -791,7 +836,11 @@ class ReadMixin:
         """Keep the HTML for later views and extracts. Returns its hash, which ties a document to it."""
         sha = hashlib.sha256(body).hexdigest()[:16]
         is_blocked = content.looks_blocked(body, self.s.thin_chars) if blocked is None else blocked
-        if "no-store" not in cache_control.lower() and len(body) <= RAW_CACHE_MAX and not is_blocked:
+        if "no-store" in cache_control.lower():
+            self._forget(canon)
+        elif len(body) > RAW_CACHE_MAX:
+            self.cache.delete("raw", f"{canon}|{int(rendered)}")
+        elif not is_blocked:
             self.cache.set("raw", f"{canon}|{int(rendered)}",
                            {"final_url": final_url, "html": content.decode(body), "sha": sha, "retrieved_at": now_iso()},
                            self.s.page_ttl)
@@ -889,6 +938,8 @@ class ReadMixin:
         if challenge or resp.status >= 400:
             if challenge or resp.status in (401, 403):
                 raise self._refused(resp, challenge)
+            if resp.status in (404, 410):
+                await asyncio.to_thread(self._forget, canon)
             raise self._status_failure(resp)
         if kind != "html":
             raise Failure("unsupported_content", f"web_extract needs HTML; got {resp.content_type or kind}")

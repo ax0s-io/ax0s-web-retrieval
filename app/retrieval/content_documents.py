@@ -182,7 +182,7 @@ DATE_FORMATS = {*range(14, 23), 45, 46, 47}
 QUOTED = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]')
 
 
-def _xlsx(z: Archive) -> str:
+def _xlsx(z: Archive) -> tuple[str, str | None]:
     strings = []
     if (tree := z.xml("xl/sharedStrings.xml")) is not None:
         for si in tree:
@@ -232,6 +232,9 @@ def _xlsx(z: Archive) -> str:
             continue
         rows, cut = [], False
         for row in _all(tree, "row"):
+            if cells > MAX_CELLS:
+                cut = True
+                break
             values: list[str] = []
             for c in _all(row, "c"):
                 col = 0
@@ -241,13 +244,10 @@ def _xlsx(z: Archive) -> str:
                 values.append(value(c))
                 cells += 1
             rows.append(values)
-            if cells > MAX_CELLS:
-                cut = True
-                break
         parts.append(f"## {_attr(sheet, 'name')}\n\n{_table(rows)}" + ("\n\n[more rows not shown]" if cut else ""))
         if cut:
-            break
-    return "\n\n".join(parts)
+            return "\n\n".join(parts), f"{MAX_CELLS:,} cells"
+    return "\n\n".join(parts), None
 
 
 def _pptx(z: Archive) -> str:
@@ -300,8 +300,7 @@ def _epub(z: Archive) -> tuple[str, dict]:
             parts.append(text)
             size += len(text)
         if size > MAX_CHARS:
-            parts.append("[the rest of the book is not shown]")
-            break
+            break  # _office_doc cuts it and says so
     return "\n\n".join(parts), meta
 
 
@@ -315,15 +314,22 @@ def office_doc(body: bytes, kind: str) -> dict:
 def _office_doc(body: bytes, kind: str) -> dict:
     z = Archive(body)
     meta: dict = {}
+    limit = None
     if kind == "epub":
         text, meta = _epub(z)
     else:
-        text = {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}[kind](z)
+        if kind == "xlsx":
+            text, limit = _xlsx(z)
+        else:
+            text = {"docx": _docx, "pptx": _pptx}[kind](z)
         if (core := z.xml("docProps/core.xml")) is not None:
             meta = {_name(e): (e.text or "").strip() for e in core}
+    if len(text) > MAX_CHARS:
+        limit = f"{MAX_CHARS:,} characters"
     return {"title": meta.get("title") or None, "author": meta.get("creator") or None,
             "published_at": meta.get("date") or None, "updated_at": meta.get("modified") or None,
-            "content": text[:MAX_CHARS]}
+            "content": text[:MAX_CHARS],
+            "cut": f"only the first {limit} of this file were read" if limit else None}
 
 
 def notebook_doc(body: bytes) -> dict:
@@ -332,7 +338,7 @@ def notebook_doc(body: bytes) -> dict:
         nb = json.loads(body)
         cells = nb["cells"]
         meta = nb.get("metadata") or {}
-        language = ((meta.get("language_info") or {}).get("name") or (meta.get("kernelspec") or {}).get("language") or "python")
+        language = str((meta.get("language_info") or {}).get("name") or (meta.get("kernelspec") or {}).get("language") or "python")[:40]
         join = lambda v: "".join(v) if isinstance(v, list) else str(v or "")  # noqa: E731
         parts = []
         for cell in cells:

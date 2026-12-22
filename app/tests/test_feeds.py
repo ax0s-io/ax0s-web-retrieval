@@ -115,7 +115,7 @@ def test_limits_and_truncation():
     assert feeds.parse(RSS + b" " * feeds.MAX_BYTES, URL) is None
     body = b"<rss><channel>" + b"<item><title>Item</title></item>" * (feeds.MAX_ITEMS + 1) + b"</channel></rss>"
     doc = feeds.parse(body, URL)
-    assert doc["content"].count("## Item") == feeds.MAX_ITEMS and "warning" in doc
+    assert doc["content"].count("## Item") == feeds.MAX_ITEMS and str(feeds.MAX_ITEMS) in doc["cut"]
     deep = RSS.replace(b"Daily news", b"<p>" * 1000 + b"</p>" * 1000)
     assert feeds.parse(deep, URL) is None
     assert feeds.parse(RSS.replace(b"Daily news", b"<p/>" * 50_000), URL) is None

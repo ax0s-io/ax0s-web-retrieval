@@ -59,11 +59,15 @@ class Settings:
 
     # Timeouts, seconds.
     search_timeout: float = 8.0
-    fetch_timeout: float = 20.0
+    fetch_timeout: float = 20.0  # for the whole download, redirects included
+    pdf_fetch_timeout: float = 60.0  # the same for a PDF over max_bytes
     render_timeout: float = 30.0
 
     max_bytes: int = 15 * 1024 * 1024
     pdf_max_bytes: int = 64 * 1024 * 1024
+    # All downloaded bodies in memory together, including those waiting for a parser; past it reads
+    # fail fast with `busy`. Room for one full batch of the largest pages plus one large PDF.
+    max_held_bytes: int = 384 * 1024 * 1024
     max_urls: int = 20
     max_queries: int = 8
     max_chars: int = 40_000

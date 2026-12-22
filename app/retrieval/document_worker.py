@@ -37,7 +37,7 @@ def pdf_text(body: bytes, max_pages: int, _seconds: float):
         emit(page=i + 1, text=text)
         chars += len(text)
         if chars > MAX_CHARS:
-            raise MemoryError
+            raise MemoryError(f"it has more than {MAX_CHARS:,} characters")
 
 
 def pdf_ocr(body: bytes, max_pages: int, seconds: float):
@@ -102,8 +102,8 @@ if __name__ == "__main__":
         pass
     try:
         main(kind, pages, seconds)
-    except MemoryError:
-        emit(error="too_large", message="it needs too much memory")
+    except MemoryError as e:
+        emit(error="too_large", message=str(e) or "it needs too much memory")
     except Exception as e:  # a parser error is one failed URL
         emit(error="malformed_content", message=f"{type(e).__name__}: {str(e)[:160]}")
     else:

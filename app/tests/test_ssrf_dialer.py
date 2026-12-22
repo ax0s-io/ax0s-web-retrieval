@@ -3,12 +3,13 @@
 import asyncio
 from ipaddress import ip_address
 from types import SimpleNamespace
+from urllib.parse import urljoin
 
 from curl_cffi import CurlOpt
 from curl_cffi.requests.exceptions import CertificateVerifyError
 import pytest
 
-from retrieval import ssrf
+from retrieval import net, ssrf
 from retrieval.config import Settings
 from retrieval.net import FetchError, Fetcher
 
@@ -26,7 +27,7 @@ def dial(monkeypatch):
 
     class Session:
         def __init__(self, **options):
-            self.options = options
+            self.options, self.cookies = options, None
 
         async def __aenter__(self):
             return self
@@ -40,19 +41,14 @@ def dial(monkeypatch):
             result = state.responses.pop(0) if state.responses else (200, {})
             if isinstance(result, Exception):
                 raise result
-            self.url = url
-            self.status_code, self.headers = result
-            self.quit_now = asyncio.Event()
-            return self
-
-        async def aiter_content(self):
-            yield b"User-agent: *\nDisallow: /secret"
-
-        async def aclose(self):
-            assert self.quit_now.is_set()
+            status, headers = result
+            kwargs["content_callback"](b"User-agent: *\nDisallow: /secret")
+            location = headers.get("location")
+            return SimpleNamespace(url=url, status_code=status, headers=headers,
+                                   redirect_url=urljoin(url, location) if location else "")
 
     monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", lookup)
-    monkeypatch.setattr(ssrf, "AsyncSession", Session)
+    monkeypatch.setattr(net, "AsyncSession", Session)
     state.fetcher = Fetcher(Settings(egress_proxy="", domain_interval=0, retries=0), None)
     return state
 
