@@ -1,6 +1,10 @@
 """Optional hard cap on a tool's compact JSON value (not JSON-RPC framing)."""
 
 import json
+import re
+
+from .content import focus
+from .excerpts import _QUALIFIER
 
 
 _JSON = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
@@ -15,20 +19,53 @@ def _fits(data, budget):
     return True
 
 
-def _search(data, limit, chars):
-    def trim(row):
+def cap_passages(row, chars, objective):
+    """Limit the joined passages, reserving whole explicit notes ahead of prose."""
+    text = "\n".join(row.get("excerpts") or ())
+    if len(text) <= chars:
+        return
+    row["excerpt_truncated"] = True
+    notes = []
+    if _QUALIFIER.search(text):
+        # Keep the entire paragraph for multi-line qualifications. Asterisks
+        # starting an ordinary list are handled by the normal passage packer.
+        for part in re.split(r"\n\s*\n(?=\S)", text):
+            if (m := _QUALIFIER.search(part)) and not m[0].strip().startswith("* "):
+                notes.append(part[m.start():].strip())
+    piece, matched = focus(text, objective, chars)
+    missing = [note for note in notes if note not in piece]
+    if missing:
+        tail = "\n\n" + "\n\n".join(notes)
+        available = chars - len(tail)
+        if available >= 80:
+            for note in notes:
+                text = text.replace(note, "")
+            piece, matched = focus(text, objective, available)
+            piece = piece.rstrip() + tail if piece else ""
+        else:
+            piece = ""  # Don't show a claim stripped of its qualifications.
+    if not piece or len(piece) > chars:
+        row.pop("excerpts", None)
+        row.pop("excerpt_matched", None)
+    else:
+        row.update(excerpts=[piece], excerpt_matched=matched)
+
+
+def _search(data, limit, chars, *, refocus=False):
+    def trim(row, objective):
         row = dict(row)
-        for field in ("snippet", "excerpts"):
-            if field not in row:
-                continue
-            value = row[field]
-            if isinstance(value, list):
-                row[field] = [s[:chars] for s in value]
-            elif value:
-                row[field] = value[:chars]
+        if row.get("snippet"):
+            row["snippet"] = row["snippet"][:chars]
+        if refocus:
+            cap_passages(row, chars, objective)
+        elif row.get("excerpts"):
+            # Cheap sizing probe. Only refocus once the allocation is known.
+            text = "\n".join(row["excerpts"])
+            if len(text) > chars:
+                row.update(excerpts=[text[:chars]], excerpt_truncated=True)
         return row
 
-    return [dict(q, results=[trim(r) for r in q["results"][:limit]]) for q in data["queries"]]
+    return [dict(q, results=[trim(r, q["query"]) for r in q["results"][:limit]]) for q in data["queries"]]
 
 
 def _page(doc, chars):
@@ -75,7 +112,14 @@ def bounded(data, budget):
             best, lo = candidate, mid + 1
         else:
             hi = mid - 1
-    if best is not None:
+    if best is not None and "queries" in data:
+        # Refocused text can have more JSON escapes than the sizing prefix.
+        while hi > 0:
+            candidate = dict(base, queries=_search(data, limit, hi, refocus=True))
+            if _fits(candidate, budget):
+                return candidate
+            hi //= 2
+    elif best is not None:
         return best
     # The metadata alone is too big. Don't turn an omitted item into an empty search/read.
     return {"notice": data["notice"], "budget_truncated": True, "outcome": "failed",

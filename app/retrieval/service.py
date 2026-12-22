@@ -24,6 +24,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .render import Crawl4AI, RenderError
+from .response_budget import cap_passages
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
     backfill_publication, merge_rrf, result, scoped, site_query as _site_query,
@@ -217,7 +218,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
     async def search(self, queries: list[str], *, mode: str = "general", max_results: int = 8,
                      time_range: str | None = None, region: str = "us-en", backend: str = "auto",
                      objective: str | None = None,
-                     excerpts: bool = False, excerpt_chars: int = 2200,
+                     excerpts: bool = False, excerpt_chars: int | None = None,
                      exclude_domains: list[str] | None = None, include_domains: list[str] | None = None,
                      start_date: str | None = None, end_date: str | None = None,
                      fuse: bool = False, compact: bool = False,
@@ -233,7 +234,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         if not queries:
             raise BadRequest("at least one non-empty query is required")
         max_results = max(1, min(int(max_results), 20))
-        excerpt_chars = max(500, min(int(excerpt_chars), 12000))
+        explicit_cap = excerpts and excerpt_chars is not None
+        excerpt_chars = 2200 if excerpt_chars is None else max(500, min(int(excerpt_chars), 12000))
         obj = (objective or "").strip() or None
         policy = SourcePolicy.parse(include_domains, exclude_domains, start_date, end_date, time_range)
         excluded = policy.domains
@@ -258,6 +260,16 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                                  "message": "some engines failed and no dated results remain; see route"})
                 query["route"].append({"step": "published_at", "start_date": start_date, "end_date": end_date,
                                        "undated": "omitted", "results": len(rows)})
+        # Presentation only: retain the provider evidence pool for ranking and
+        # the cache, including when an explicit 2200 shares an adaptive entry.
+        if explicit_cap:
+            def cap():
+                for query in out:
+                    focus = obj or _site_query(query["query"])[1]
+                    for row in query["results"]:
+                        cap_passages(row, excerpt_chars, focus)
+
+            await asyncio.to_thread(cap)
         if compact:
             for query in out:
                 for row in query["results"]:

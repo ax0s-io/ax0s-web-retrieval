@@ -60,7 +60,10 @@ async def web_search(
     backend: Annotated[Backend, Field(description="auto: SearXNG, Keenable first if enabled; DDGS news only")] = "auto",
     objective: Annotated[str | None, Field(description="goal for ranking and excerpt selection")] = None,
     excerpts: Annotated[bool, Field(description="attach focused passages; may recover missing page dates")] = False,
-    excerpt_chars: Annotated[int, Field(ge=500, le=12000, description="per page")] = 2200,
+    excerpt_chars: Annotated[int | None, Field(ge=500, le=12000, description=(
+        "hard per-result excerpt cap; omit for adaptive evidence (provider passages can exceed 2200). "
+        "Read the URL for more when excerpt_truncated."
+    ))] = None,
     include_domains: Annotated[list[str] | None, Field(description="up to 50 hostnames including subdomains; intersects single site:")] = None,
     start_date: Annotated[str | None, Field(description="inclusive UTC publication date YYYY-MM-DD; omits unknown dates; incompatible with time_range")] = None,
     end_date: Annotated[str | None, Field(description="inclusive; same rules as start_date")] = None,
@@ -190,7 +193,9 @@ class SearchIn(ToolIn):
     backend: Backend = "auto"
     objective: str | None = None
     excerpts: bool = False
-    excerpt_chars: int = Field(2200, ge=500, le=12000)
+    excerpt_chars: int | None = Field(None, ge=500, le=12000, description=(
+        "Explicit cap per result; omitted uses adaptive provider passage lengths."
+    ))
     exclude_domains: list[str] | None = None
     include_domains: list[str] | None = None
     start_date: str | None = None
