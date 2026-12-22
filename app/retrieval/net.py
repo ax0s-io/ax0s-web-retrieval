@@ -151,9 +151,12 @@ class Body:
     def __init__(self, cap: int, budget: Budget):
         self.cap, self.budget, self.size, self.refused = cap, budget, 0, None
         self.buffer = io.BytesIO()
+        self.extend = None  # moves the deadline while data keeps arriving
 
     def write(self, chunk: bytes) -> int:
         """curl's write callback. Anything but the chunk's length ends the transfer."""
+        if self.extend:
+            self.extend()
         if self.size + len(chunk) > self.cap:
             self.refused = "too_large"
         elif not self.budget.add(len(chunk)):
@@ -165,7 +168,7 @@ class Body:
 
     def close(self) -> None:
         self.budget.drop(self.size)
-        self.size, self.buffer, self.refused = 0, None, "closed"
+        self.size, self.buffer, self.refused, self.extend = 0, None, "closed", None
 
     __del__ = close
 
@@ -316,8 +319,10 @@ class Fetcher:
         """GET with redirects. `timeout` covers every transfer it takes, not the waits for a turn.
         `await check(url)` runs before each redirect is followed and raises to refuse it."""
         retries = self.s.retries if retries is None else retries
-        timeout, max_bytes = timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes
         kwargs = {"headers": headers} if headers is not None else {}
+        if timeout is None:  # an ordinary read: a slow download may finish, a silent site may not
+            kwargs["arriving"] = self.s.slow_fetch_timeout
+        timeout, max_bytes = timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes
         if self.pending >= self.s.max_pending:
             raise FetchError(f"{self.pending} fetches already queued; try again shortly", kind="busy", retry_after=5)
         for attempt in range(retries + 1):
@@ -344,7 +349,7 @@ class Fetcher:
                 self.retries += 1
                 try:
                     retry_resp = await self._follow(url, timeout, max_bytes, check=check, exclusive=True, paced=paced,
-                                                    headers=HTML_HEADERS, impersonate="chrome136")
+                                                    **{**kwargs, "headers": HTML_HEADERS}, impersonate="chrome136")
                     if retry_resp.status < 400 or resp.status == 406:
                         return retry_resp
                 except FetchError:
@@ -408,9 +413,11 @@ class Fetcher:
         return bool(self.bundles.get(host))
 
     async def _once(self, url: str, timeout: float, max_bytes: int, *, headers: dict | None = None,
-                    impersonate: str | None = None, cookies: Cookies | None = None, quote: str | bool = "") -> Response:
+                    impersonate: str | None = None, cookies: Cookies | None = None, quote: str | bool = "",
+                    arriving: float = 0) -> Response:
         """One request, without following a redirect. Cancelling this call, or its deadline, removes the
-        transfer from curl at once, whatever state it is in."""
+        transfer from curl at once, whatever state it is in. A download still arriving at the deadline may
+        run for `arriving` seconds in all, as long as it never pauses for 5."""
         async with self.sem:
             self.requests += 1
             start, body = time.monotonic(), Body(max_bytes, self.held)
@@ -418,9 +425,14 @@ class Fetcher:
             if bundle := self.bundles.get(host_of(url)):
                 kwargs["verify"] = bundle
             try:
-                async with asyncio.timeout(timeout), self._connect(url, max_bytes, cookies) as session:
+                async with asyncio.timeout(timeout) as limit, self._connect(url, max_bytes, cookies) as session:
+                    if arriving > timeout:
+                        loop = asyncio.get_running_loop()
+                        first, last = limit.when(), loop.time() + arriving
+                        body.extend = lambda: limit.expired() or limit.reschedule(min(last, max(first, loop.time() + 5)))
                     r = await session.get(url, headers=headers or HEADERS, content_callback=body.write, quote=quote, **kwargs)
                     cookies = session.cookies
+                    body.extend = None
             except URLRejected as e:
                 raise FetchError(str(e), kind="blocked") from None
             except socket.gaierror:

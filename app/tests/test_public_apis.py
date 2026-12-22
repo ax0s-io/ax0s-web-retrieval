@@ -49,7 +49,7 @@ def test_api_calls_use_our_name_and_pace_and_take_no_for_an_answer(status):
         f = Fetcher(Settings(egress_proxy="", domain_interval=0), None)
         seen = []
 
-        async def once(url, timeout, max_bytes, headers=None, impersonate=None):
+        async def once(url, timeout, max_bytes, headers=None, impersonate=None, **_):
             seen.append((headers["User-Agent"], impersonate))
             return Response(url, url, status, "application/json", b"{}")
 

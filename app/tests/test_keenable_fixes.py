@@ -24,7 +24,8 @@ def _search(query, primary, rescue=(), *, api_key="test-key", tokens=4.0, excerp
     requests = []
 
     async def post(url, payload, headers, **options):
-        requests.append({**payload, "timeout": options["timeout"]})
+        assert payload["disable_cards"]
+        requests.append({**{k: v for k, v in payload.items() if k != "disable_cards"}, "timeout": options["timeout"]})
         items = primary if len(requests) == 1 else rescue
         return httpx.Response(200, json={"results": items}), []
 

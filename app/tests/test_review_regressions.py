@@ -18,7 +18,7 @@ def test_retry_after_cap_applies_to_all_retryable_statuses(monkeypatch, status):
         response = Response("https://example.com", "https://example.com", status, "text/plain", b"busy",
                             {"retry-after": "3600"})
 
-        async def once(*args):
+        async def once(*args, **_):
             calls.append(args)
             return response
 

@@ -28,6 +28,7 @@ def test_a_transfer_ends_at_its_deadline_and_a_cancelled_one_disconnects_at_once
             for _ in range(60):
                 h.wfile.write(b"x")
                 time.sleep(0.05)
+            h.close_connection = True
         except OSError:
             gone["/drip"] = time.monotonic()
 
@@ -37,10 +38,13 @@ def test_a_transfer_ends_at_its_deadline_and_a_cancelled_one_disconnects_at_once
         h.close_connection = True
 
     web.routes.update({"/drip": drip, "/silent": silent})
-    s = svc(fetch_timeout=0.4)
+    assert len(svc(fetch_timeout=0.4).get(SITE + "/drip")["content"]) == 60  # slow, but still arriving
+    s = svc(fetch_timeout=0.4, slow_fetch_timeout=0.8)
     start = time.monotonic()
-    assert s.get(SITE + "/drip")["error"]["kind"] == "timeout"
-    assert time.monotonic() - start < 1
+    assert s.get(SITE + "/drip", fresh=True)["error"]["kind"] == "timeout"
+    assert s.get(SITE + "/silent")["error"]["kind"] == "timeout"
+    assert time.monotonic() - start < 1.6
+    web.hits.clear()
 
     async def cancel():
         task = asyncio.create_task(s.fetcher.get(SITE + "/silent", timeout=30))

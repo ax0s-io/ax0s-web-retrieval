@@ -80,7 +80,7 @@ services:
     command:
       - --listen-ip=0.0.0.0
       - --listen-port=4750
-      - --timeout=15s
+      - --timeout=8s
       - --deny-range=100.64.0.0/10        # CGNAT / Tailscale
       - --deny-range=198.18.0.0/15        # benchmarking range
       - --deny-range=192.0.0.0/24

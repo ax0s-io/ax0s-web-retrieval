@@ -61,6 +61,7 @@ class Settings:
     # Timeouts, seconds.
     search_timeout: float = 8.0
     fetch_timeout: float = 20.0  # for the whole download, redirects included
+    slow_fetch_timeout: float = 60.0  # the same for a download that is still arriving
     pdf_fetch_timeout: float = 60.0  # the same for a PDF over max_bytes
     render_timeout: float = 30.0
 
