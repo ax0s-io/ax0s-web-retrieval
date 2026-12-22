@@ -1,12 +1,13 @@
 """Recover public article text from embedded JSON and page state."""
 
+import copy
 import json
 import re
 
 import lxml.html
 
 from .content_formats import text_len
-from .content_page import HTML_SPACE, _script_json, _strip_chrome, parse_tree
+from .content_page import HTML_SPACE, _page_markdown_tree, _script_json, _strip_chrome, parse_tree
 
 STATE_ASSIGNMENT = re.compile(r"^(?:window\.)?__(?:INITIAL_STATE|NUXT)__\s*=\s*")
 ARTICLE_ARRAY_FIELDS = ("articleBody", "paragraphs", "body", "content")
@@ -87,6 +88,19 @@ def _state_article(tree: lxml.html.HtmlElement, thin_chars: int) -> str:
                 if text_len(body) >= thin_chars and not body.startswith(("{", "[", "http:", "https:")):
                     return body
     return ""
+
+
+def _noscript_body(tree: lxml.html.HtmlElement, url: str, thin_chars: int) -> str:
+    """The page an app such as Discourse ships whole inside <noscript> for readers without JavaScript."""
+    best = max(tree.xpath("//body//noscript"), key=lambda n: len(n.text_content()), default=None)
+    if best is None or len(best.text_content()) < thin_chars:
+        return ""
+    root = lxml.html.Element("div")
+    for child in best:
+        root.append(copy.deepcopy(child))
+    text = _page_markdown_tree(root, url)
+    plea = len(text) < 800 and re.search(r"java\s?script", text, re.I)
+    return "" if plea or text_len(text) < thin_chars else text
 
 
 def _extract_embedded_json(tree: lxml.html.HtmlElement, thin_chars: int = 200) -> str:

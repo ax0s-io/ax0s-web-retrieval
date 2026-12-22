@@ -29,19 +29,21 @@ Container images and sidecars
   Role: Unmodified upstream container bridging the host port to the internal
   jail network.
 
-- Crawl4AI (`unclecode/crawl4ai`) [optional `render` profile, disabled by default]
-  License: Apache License 2.0
-  Source: https://github.com/unclecode/crawl4ai
+- headless-shell (`chromedp/headless-shell`) [optional `render` profile, disabled by default]
+  License: BSD-3-Clause (Chromium) and MIT (image)
+  Source: https://github.com/chromedp/docker-headless-shell
 
-- CoreDNS (`coredns/coredns`) [optional `render` profile, disabled by default]
+- Tesseract OCR and its English model (Debian packages in the app image)
   License: Apache License 2.0
-  Source: https://github.com/coredns/coredns
+  Source: https://github.com/tesseract-ocr/tesseract
 
 Direct Python dependencies (`app/pyproject.toml`)
 -------------------------------------------------
 
-All direct Python dependencies of `app/` use permissive licenses:
+All direct Python dependencies of `app/` use permissive licenses, or MPL-2.0 for certifi:
 
+- certifi (MPL-2.0)
+- cryptography (Apache-2.0 / BSD-3-Clause)
 - curl-cffi (MIT)
 - ddgs (MIT)
 - fastapi (MIT)
@@ -52,3 +54,4 @@ All direct Python dependencies of `app/` use permissive licenses:
 - scrapling (BSD-3-Clause)
 - trafilatura (Apache-2.0)
 - uvicorn (BSD-3-Clause)
+- websockets (BSD-3-Clause)

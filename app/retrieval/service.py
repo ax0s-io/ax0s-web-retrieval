@@ -23,7 +23,8 @@ from .config import Settings
 from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
-from .render import Crawl4AI, RenderError
+from .documents import Documents
+from .render import Chrome, RenderError
 from .response_budget import cap_passages, focus_of
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
@@ -137,7 +138,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         self.searxng = SearXNG(s, self.internal)
         self.keenable = KeenableSearch(s)
         self.ddgs = DDGSearch(s)
-        self.renderer = Crawl4AI(s, self.internal) if s.crawl4ai_url else None
+        self.documents = Documents()
+        self.renderer = Chrome(s, self.internal) if s.browser_url else None
         self.recent: deque[dict] = deque(maxlen=500)
         self.counts: Counter = Counter()
         self.backend_ms: Counter = Counter()
@@ -190,12 +192,20 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
 
         probes = [probe("searxng", f"{self.s.searxng_url}/healthz"), self._probe_egress(), search_quality()]
         if self.renderer:
-            probes.append(probe("crawl4ai", f"{self.s.crawl4ai_url}/health"))
+            probes.append(self._probe_browser())
         backends = dict(await asyncio.gather(*probes))
         if not self.renderer:
-            backends["crawl4ai"] = {"ok": True, "enabled": False, "note": "optional render profile is off"}
+            backends["browser"] = {"ok": True, "enabled": False, "note": "optional render profile is off"}
         backends["ddgs"] = {"ok": True, "role": "news dates and news fallback; not probed", "news": self.ddgs.news_backends}
         return {"ok": all(v["ok"] for v in backends.values()), "backends": backends}
+
+    async def _probe_browser(self):
+        start = time.monotonic()
+        try:
+            await self.renderer.endpoint()
+            return "browser", {"ok": True, "ms": ms(start)}
+        except Exception as e:
+            return "browser", {"ok": False, "error": type(e).__name__, "ms": ms(start)}
 
     async def _probe_egress(self):
         """The egress proxy should refuse a private address. Its refusal is the healthy answer."""

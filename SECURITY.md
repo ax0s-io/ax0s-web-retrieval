@@ -31,4 +31,4 @@ Security reports in scope for `ax0s-web-retrieval` include:
 Out of scope:
 - Prompt injection originating inside third-party web pages (the gateway labels web content as untrusted data and does not run an LLM).
 - Exposure caused by binding `gate` to a public interface without a reverse proxy, firewall, or restricted `ALLOWED_HOSTS`.
-- Vulnerabilities in upstream third-party containers (`searxng/searxng`, `stripe/smokescreen`, `alpine/socat`, `unclecode/crawl4ai`); report those upstream unless the issue is in how this repository configures them.
+- Vulnerabilities in upstream third-party containers (`searxng/searxng`, `stripe/smokescreen`, `alpine/socat`, `chromedp/headless-shell`); report those upstream unless the issue is in how this repository configures them.

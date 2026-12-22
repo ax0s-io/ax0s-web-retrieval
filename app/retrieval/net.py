@@ -4,9 +4,11 @@ retry, Retry-After handling, a size cap, no cookie jar, and robots.txt checks.""
 
 import asyncio
 import email.utils
+import os
 import random
 import re
 import socket
+import tempfile
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -17,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests import exceptions as cx
 
+from . import tls_chain
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .ssrf import direct_get
@@ -50,7 +53,7 @@ class RobotsRules:
         agents: list[str] = []
         rules: list[tuple[bool, int, re.Pattern]] = []
         saw_rule = False
-        for raw in text.splitlines():
+        for raw in text.removeprefix("\ufeff").splitlines():
             line = raw.split("#", 1)[0].strip()
             if not line or ":" not in line:
                 continue
@@ -96,9 +99,10 @@ class RobotsRules:
 
 
 class FetchError(Exception):
-    def __init__(self, message: str, *, kind: str = "fetch", status: int | None = None, retry_after: float | None = None):
+    def __init__(self, message: str, *, kind: str = "fetch", status: int | None = None, retry_after: float | None = None, pdf: bool = False):
         super().__init__(message)
         self.kind = kind
+        self.pdf = pdf
         self.status = status
         self.retry_after = retry_after
 
@@ -193,6 +197,8 @@ class Fetcher:
         self.host_slots: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(s.host_concurrency))
         self.host_next: dict[str, float] = {}
         self.robots_flight = SingleFlight()
+        self.bundles: dict[str, str | None] = {}  # hosts whose certificate chain we completed
+        self.bundle_dir = tempfile.TemporaryDirectory(prefix="ca-")
         self.robots_mem: dict[str, tuple[float, RobotsRules | None]] = {}
         self.requests = 0
         self.retries = 0
@@ -200,6 +206,7 @@ class Fetcher:
     async def close(self):
         if self.session is not None:
             await self.session.close()
+        self.bundle_dir.cleanup()
 
     @asynccontextmanager
     async def _stream(self, url, **kwargs):
@@ -238,6 +245,9 @@ class Fetcher:
         try:
             yield response
         finally:
+            # aclose() waits for the transfer, so a refused oversized body would keep filling memory.
+            if getattr(response, "quit_now", None) is not None:
+                response.quit_now.set()
             try:
                 await response.aclose()
             except Exception:
@@ -286,6 +296,8 @@ class Fetcher:
                         await self.pace(host)
                     resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, **kwargs)
             except FetchError as e:
+                if e.kind == "tls" and tls_chain.MISSING_ISSUER in str(e) and await self._complete_chain(url, host):
+                    return await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, **kwargs)
                 # A timeout already spent the whole budget; retrying it would multiply the wait.
                 if e.kind in ("network", "proxy") and attempt < retries:
                     await asyncio.sleep(0.5 * 2**attempt + random.random() * 0.3)
@@ -296,6 +308,8 @@ class Fetcher:
             if resp.status in (403, 406) and attempt == 0 and retries > 0:
                 # Some WAFs reject non-browser `Accept: text/markdown` or newest Chrome fingerprints;
                 # retry once inside the host slot with standard HTML Accept and Chrome 136 TLS.
+                # doi.org answers 406 to Markdown for every Crossref DOI, so there the retry's
+                # answer is the real one even when the publisher then refuses us.
                 self.retries += 1
                 try:
                     async with self.host_slots[host]:
@@ -305,7 +319,7 @@ class Fetcher:
                             url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes,
                             headers=HTML_HEADERS, impersonate="chrome136",
                         )
-                    if retry_resp.status < 400:
+                    if retry_resp.status < 400 or resp.status == 406:
                         return retry_resp
                 except FetchError:
                     pass
@@ -318,6 +332,18 @@ class Fetcher:
             return resp
         raise FetchError("fetch failed")
 
+    async def _complete_chain(self, url: str, host: str) -> bool:
+        if host not in self.bundles and self.session is not None and not _destination_blocked.get():
+            async def download(issuer: str) -> bytes:
+                return (await self._once(issuer, 5, 64 * 1024, headers={"Accept": "*/*"})).body
+
+            if len(self.bundles) >= 32:  # each bundle is about 250 KB on a memory-backed /tmp
+                for path in filter(None, self.bundles.values()):
+                    os.unlink(path)
+                self.bundles.clear()
+            self.bundles[host] = await tls_chain.complete(url, self.s.egress_proxy, download, self.bundle_dir.name)
+        return bool(self.bundles.get(host))
+
     async def _once(
         self, url: str, timeout: float, max_bytes: int, headers: dict | None = None, impersonate: str | None = None,
     ) -> Response:
@@ -328,17 +354,20 @@ class Fetcher:
                 kw = {"stream": True, "timeout": timeout, "headers": headers or HEADERS, "discard_cookies": True}
                 if impersonate:
                     kw["impersonate"] = impersonate
+                if bundle := self.bundles.get(host_of(url)):
+                    kw["verify"] = bundle
                 async with self._stream(url, **kw) as r:
                     if proxy_error := r.headers.get("x-smokescreen-error"):  # plain-http hop refused or failed
                         raise proxy_failure(r.status_code, proxy_error)
+                    pdf = "application/pdf" in (r.headers.get("content-type") or "").lower()
                     declared = int(r.headers.get("content-length") or 0)
                     if declared > max_bytes:
-                        raise FetchError(f"response is {declared} bytes, over the {max_bytes} byte cap", kind="too_large")
+                        raise FetchError(f"response is {declared} bytes, over the {max_bytes} byte cap", kind="too_large", pdf=pdf)
                     chunks, size = [], 0
                     async for chunk in r.aiter_content():
                         size += len(chunk)
                         if size > max_bytes:
-                            raise FetchError(f"response exceeded the {max_bytes} byte cap", kind="too_large")
+                            raise FetchError(f"response exceeded the {max_bytes} byte cap", kind="too_large", pdf=pdf)
                         chunks.append(chunk)
                     headers = {k.lower(): v for k, v in r.headers.items()}
                     return Response(
@@ -361,7 +390,7 @@ class Fetcher:
             except Exception as e:  # curl_cffi raises its own hierarchy plus CurlError
                 raise describe(e) from None
 
-    async def _fetch_robots(self, origin: str, timeout: float = 4.0) -> str:
+    async def _fetch_robots(self, origin: str, timeout: float = 8.0) -> str:
         try:
             # Unpaced: a tiny file, cached for a day, that shouldn't delay the page behind it.
             r = await self.get(
@@ -383,7 +412,7 @@ class Fetcher:
             self.cache.set("robots", origin, text, self.s.robots_ttl)
         return text
 
-    async def robots_allows(self, url: str, *, timeout: float = 4.0) -> bool:
+    async def robots_allows(self, url: str, *, timeout: float = 8.0) -> bool:
         """robots.txt check for our token (falls back to the * group).
 
         Missing or unreadable robots.txt allows the fetch: this service reads pages an agent asked

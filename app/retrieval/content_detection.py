@@ -22,7 +22,7 @@ CHALLENGE_HEADING = re.compile(
     re.I,
 )
 CHALLENGE_TITLE = re.compile(
-    r"^(?:just a moment\.{0,3}|access denied|attention required!(?:\s*\|\s*cloudflare)?)[.!\s]*$",
+    r"^(?:just a moment\.{0,3}|access denied|client challenge|attention required!(?:\s*\|\s*cloudflare)?)[.!\s]*$",
     re.I,
 )
 # Fast C-speed pre-filter tokens for looks_blocked (all ASCII lowercase):
@@ -32,7 +32,7 @@ CHALLENGE_STRONG_B = tuple(hint.encode("ascii") for hint in CHALLENGE_STRONG_S)
 CHALLENGE_PAIRS_S = (
     ("enable", "javascript"), ("require", "javascript"), ("require", "js"),
     ("checking", "browser"), ("verify", "human"),
-    ("just", "moment"), ("access", "denied"), ("attention", "required"),
+    ("just", "moment"), ("client", "challenge"), ("access", "denied"), ("attention", "required"),
     ("continue", "shopping"),
 )
 CHALLENGE_PAIRS_B = tuple((a.encode("ascii"), b.encode("ascii")) for a, b in CHALLENGE_PAIRS_S)
@@ -166,6 +166,21 @@ def looks_blocked(html: bytes | str, thin: int = 200) -> bool:
     return not truncated and weak and parser.length < thin
 
 
+JS_PLEA = re.compile(r"(?:enable javascript|requires? (?:javascript|js))(?!(?: enabled)? and cookies)", re.I)
+BOT_CHECK = re.compile(r"captcha|not a robot|security check|unusual traffic|incapsula|\bbots?\b", re.I)
+BOT_SCRIPT = re.compile(r"_incapsula_|awswaf", re.I)
+
+
+def is_challenge(html: bytes | str, thin: int = 200) -> bool:
+    """looks_blocked, minus app pages that only say they need JavaScript: those are not refusals."""
+    if not looks_blocked(html, thin):
+        return False
+    text = decode(html) if isinstance(html, bytes) else html
+    if BOT_SCRIPT.search(text) or looks_blocked(JS_PLEA.sub(" ", text), thin) or (tree := parse_tree(text)) is None:
+        return True
+    return bool(BOT_CHECK.search(" ".join(tree.xpath("//text()[not(parent::script or parent::style)]"))))
+
+
 META_REFRESH = re.compile(r"<meta\b[^>]*\bhttp-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", re.I)
 META_CONTENT = re.compile(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
 
@@ -193,6 +208,24 @@ def meta_refresh_target(html: str, base_url: str) -> str | None:
         return None
     target = urljoin(base_url, um.group(1).strip())
     return None if target == base_url else target
+
+
+JS_REDIRECT = re.compile(
+    r"""(?<![\w.$])(?:(?:window|document|self|top)\s*\.\s*)?location(?:\.href)?\s*"""
+    r"""(?:=|\.(?:replace|assign)\s*\()\s*(["'])([^"'\\\s<>]{1,2000})\1\s*(?=[;)}<]|$)""", re.M)
+
+
+def js_redirect_target(html: str, base_url: str) -> str | None:
+    """Target of a stub page whose only job is one literal `location = "..."`.
+
+    Scripts that also set a cookie or compute the address are gates or apps, not redirects."""
+    if len(html) > 4096 or "cookie" in html.lower():
+        return None
+    targets = {m[2] for m in JS_REDIRECT.finditer(html)}
+    if len(targets) != 1 or len(re.sub(r"<script[\s\S]*?</script>|<[^>]+>|\s+", "", html)) > 100:
+        return None
+    target = urljoin(base_url, targets.pop())
+    return target if target != base_url and target.startswith(("http://", "https://")) else None
 
 
 # Stop at the next tag opener even if '>' is missing. Check attributes independently
