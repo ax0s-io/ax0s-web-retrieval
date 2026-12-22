@@ -25,7 +25,7 @@ import httpx
 from . import content, routing
 from .config import Settings
 from .search import RECENCY_QUERY, SiteScope, result
-from .service_common import SourcePolicy, _excluded_source
+from .service_common import SourcePolicy, _excluded_source, encodable
 from .net import retry_after_seconds
 
 KEENABLE_BASE = "https://api.keenable.ai"
@@ -516,6 +516,7 @@ class KeenableSearch:
                 for value in (item.get("url"), item.get("title"), item.get("snippet"), item.get("description"))
             ):
                 continue
+            item = encodable(item)
             raw_url = (item.get("url") or "").strip()
             if scope and not scope.matches(raw_url):
                 continue
