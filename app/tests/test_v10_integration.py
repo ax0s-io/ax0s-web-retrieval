@@ -203,19 +203,19 @@ def test_partial_pdf_cache_only_satisfies_reads_with_enough_pages(tmp_path, monk
         async def get(url, **kw):
             return service.Response(url, url, 200, "application/pdf", b"%PDF-test")
 
-        def parse(body, max_pages):
-            limits.append(max_pages)
-            return {"content": f"Last page: {min(80, max_pages)}", "pages": 80}
+        async def parse(kind, body, *, pages, seconds):
+            limits.append(pages)
+            return {"content": f"Last page: {min(80, pages)}", "pages": 80, "read": min(80, pages), "stopped": None}
 
         monkeypatch.setattr(svc.fetcher, "get", get)
-        monkeypatch.setattr(service.content, "pdf_doc", parse)
+        monkeypatch.setattr(svc.documents, "parse", parse)
         view = dict(format="auto", objective=None, max_chars=500, offset=0, section=None)
         try:
             partial = await svc._read_one(url, view, "never", False, http_timeout=0.85, pdf_max_pages=40)
             assert partial["partial_pdf"] and partial["parsed_pages"] == 40
             assert (await svc._read_one(url, view, "never", False, pdf_max_pages=40))["cached"]
             larger = await svc._read_one(url, view, "never", False, pdf_max_pages=60)
-            assert larger["content"] == "Last page: 60" and larger["partial_pdf"]
+            assert larger["content"].startswith("Last page: 60") and larger["partial_pdf"]
             complete = (await svc.read([url]))["results"][0]
             assert complete["content"] == "Last page: 80" and not complete.get("partial_pdf")
             assert (await svc.read([url]))["results"][0]["cached"]

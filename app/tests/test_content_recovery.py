@@ -602,6 +602,8 @@ def test_lead_cannot_crowd_out_match_in_oversized_chunk():
     ('<time itemprop="datePublished" datetime="2023-03-19"></time>', "2023-03-19"),
     ('<header><time datetime="2023-03-20"></time></header>', "2023-03-20"),
     ('<meta property="article:published_time" content="2023-03-21">', "2023-03-21"),
+    ('<meta property="article:published_time" content="2025-01-02T00:01:00+03:00">', "2025-01-02T00:01:00+03:00"),  # another day in UTC, so the offset stays
+    ('<meta property="article:published_time" content="2025-01-02T00:01:00">', "2025-01-02"),
     ('<header><time itemprop="dateModified" datetime="2023-03-22"></time></header>', None),
 ])
 def test_historical_inline_time_is_not_publication_date(stamp, expected):

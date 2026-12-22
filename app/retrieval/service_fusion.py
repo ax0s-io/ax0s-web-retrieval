@@ -6,7 +6,7 @@ import time
 
 from . import scholar, wiki
 from .search import CODE_QUERY, SITE_OP, SiteScope, clean_rows, merge_rrf, result as search_result, scoped, site_query
-from .service_common import SECRET, _can_append_wiki, _domain_excluded, _excluded_source, _is_direct_file_site_target, ms
+from .service_common import SECRET, _can_append_wiki, _domain_excluded, _excluded_source, _is_direct_file_site_target, log, ms
 from .service_excerpts import Speculation
 from .urls import host_of, search_key
 
@@ -112,7 +112,8 @@ class FusionMixin:
         return rows
 
     async def _search_fused(self, queries, mode, max_results, time_range, region, backend, fresh,
-                            excerpts, excerpt_chars, excluded, objective):
+                            excerpts, excerpt_chars, policy, objective):
+        excluded = policy.domains
         t0 = time.monotonic()
         combined = " | ".join(queries)
         if any(SECRET.search(q) for q in queries):
@@ -127,15 +128,15 @@ class FusionMixin:
 
         async def branch(i, q):
             key = self._search_cache_key(q, mode, time_range, region, backend, excerpts, excerpt_chars, focus,
-                                         excluded, settings=self.s, max_results=max_results, fused=True)
+                                         policy, settings=self.s, max_results=max_results, fused=True)
 
             def on_batch(rows):
-                reads.offer(scoped(rows, scopes[i]), i if reserve else 0)
+                reads.offer(policy.dated_rows(scoped(rows, scopes[i]), recover=True), i if reserve else 0)
 
             try:
                 return await self._cached_search(key, news, fresh, lambda: self._web_search(
                     q, news, 16, time_range, region, backend, objective=focus, on_batch=on_batch if excerpts else None,
-                    excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
+                    excerpts=excerpts, excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy,
                 ))
             finally:
                 if reserve:
@@ -149,6 +150,7 @@ class FusionMixin:
             wiki.index_articles(ready, [r for r in rows if r.get("excerpts") and not _excluded_source(r, excluded)])
 
         if (excerpts and not news and backend != "ddgs" and self.s.wikipedia_fast_path
+                and not policy.dated and not policy.allow
                 and "_search_uncached" not in self.__dict__
                 and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)):
             for q, scope in zip(queries, scopes):
@@ -163,13 +165,19 @@ class FusionMixin:
         try:
             results = await asyncio.gather(*web, return_exceptions=True)
             rows, route = [], []
-            outcomes, errors = set(), []
+            outcomes, failed, searched = set(), [], []
             for i, result in enumerate(results):
                 if not isinstance(result, dict):
+                    log.error("search branch failed", exc_info=result)
+                    outcomes.add("failed")
+                    failed.append({"query": queries[i], "error": {
+                        "kind": "internal_error", "message": f"{type(result).__name__}: {str(result)[:160]}"}})
                     continue
+                searched.append(result["searched_at"])
                 outcomes.add(result.get("outcome") or "failed")
-                if result.get("error"):
-                    errors.append(result["error"])
+                if (result.get("outcome") or "failed") == "failed":
+                    failed.append({"query": queries[i], "error": result.get("error") or {
+                        "kind": "search_failed", "message": "the search failed; see route"}})
                 route.extend(result.get("route") or [])
                 hits = scoped(result.get("results") or [], scopes[i])
                 site, _ = site_query(queries[i])
@@ -190,7 +198,8 @@ class FusionMixin:
                 if extra:
                     route.insert(0, {"backend": source, "ms": ms(t0), "results": len(extra)})
             rows = self._combine(combined, focus, rows, wiki_rows, scholar_rows,
-                                 max_results, excerpt_chars, excluded, fused=True)[:max_results]
+                                 max_results, excerpt_chars, excluded, fused=True)
+            rows = policy.dated_rows(rows, recover=excerpts)[:max_results]
             for i, r in enumerate(rows, 1):
                 r["engines"] = list(dict.fromkeys(e.split(":", 1)[-1] for e in r.get("engines") or []))
                 r["rank"] = i
@@ -200,12 +209,16 @@ class FusionMixin:
                                                    ready_wiki=ready, excluded=excluded)
             route.append({"step": "fuse", "queries": len(queries), "results": len(rows), "ms": ms(t0)})
             if rows:
-                outcome = "degraded" if "degraded" in outcomes or ("failed" in outcomes and "ok" not in outcomes) else "ok"
+                outcome = "degraded" if outcomes & {"degraded", "failed"} else "ok"
             else:
-                outcome = "failed" if "failed" in outcomes and not outcomes.intersection(("ok", "empty")) else "empty"
+                outcome = "failed" if failed else "empty"
             out = {"query": combined, "queries": queries, "outcome": outcome, "results": rows, "route": route, "cached": False}
-            if not rows and errors:
-                out["error"] = errors[0]
+            if searched:
+                out["searched_at"] = min(searched)
+            if failed:
+                out["failed_queries"] = failed
+                if not rows:
+                    out["error"] = {**failed[0]["error"], "query": failed[0]["query"]}
             return out
         finally:
             await cancel_tasks([*web, *articles, *papers, *reads.tasks.values()])

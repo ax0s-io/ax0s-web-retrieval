@@ -30,12 +30,12 @@ def fake_http(gateway, monkeypatch, html):
     monkeypatch.setattr(gateway.fetcher, "get", fetch)
 
 
-def fake_renderer(gateway, html, status=200, markdown=""):
+def fake_renderer(gateway, html, status=200):
     calls = []
 
-    async def render(url):
+    async def render(url, admit):
         calls.append(url)
-        return {"html": html, "markdown": markdown, "status": status, "final_url": url}
+        return {"html": html, "title": "", "status": status, "final_url": url}
 
     gateway.renderer = SimpleNamespace(render=render)
     return calls
@@ -49,14 +49,10 @@ def test_extract_rejects_http_challenge_before_matching(gateway, monkeypatch, ca
         gateway.cache.set("raw", URL + "|0", {"html": CHALLENGE, "final_url": URL}, 60)
     calls = fake_renderer(gateway, ARTICLE)
     result = asyncio.run(gateway.extract(URL, fields={"heading": "h1::text"}, render=render))
-    if render == "never":
-        assert result["outcome"] == "failed"
-        assert result["error"]["kind"] == "needs_browser"
-        assert calls == []
-    else:
-        assert result["outcome"] == "ok"
-        assert result["fields"]["heading"] == ["Captcha research"]
-        assert calls == [URL]
+    # The browser is for pages built with JavaScript, never for getting past a refusal.
+    assert result["outcome"] == "failed"
+    assert result["error"]["kind"] == "needs_browser"
+    assert calls == []
 
 
 @pytest.mark.parametrize("status,html,expected", [

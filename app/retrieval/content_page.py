@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import datetime, timezone
 
 import html_to_markdown
 import lxml.html
@@ -14,6 +15,7 @@ XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)", re.I)
 META_DATE_KEYS = (
     "article:published_time", "og:published_time", "datepublished", "publishdate",
     "publish_date", "pubdate", "date", "dc.date", "dc.date.issued", "dcterms.created",
@@ -71,6 +73,23 @@ def _script_json(raw: str):
         return None
 
 
+ARTICLE_TYPE = re.compile(r"Article\b|BlogPosting\b|Report\b")
+
+
+def _page_date(text: str | None) -> str | None:
+    """The day a page gives. When that's another day in UTC, which date filters use, keep its time and offset."""
+    if not (m := DATE_ISO.search(text or "")):
+        return None
+    if stamp := DATE_TIME.match(text, m.start()):
+        try:
+            at = datetime.fromisoformat(stamp[0].upper())
+            if at.astimezone(timezone.utc).date() != at.date():
+                return at.isoformat()
+        except (ValueError, OverflowError):
+            pass
+    return m[1]
+
+
 def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     """Fast metadata extraction directly from a parsed lxml tree (~0.3ms vs ~28ms for htmldate)."""
     title = author = date = sitename = desc = canonical = None
@@ -92,49 +111,46 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     desc = metas.get("description") or metas.get("og:description") or metas.get("twitter:description")
 
     for k in META_DATE_KEYS:
-        if k in metas and (m := DATE_ISO.search(metas[k])):
-            date = m.group(1)
+        if date := _page_date(metas.get(k)):
             break
 
     if not date or not author:
+        nodes = []
         for sc in tree.xpath(".//script[@type='application/ld+json']"):
             raw = (sc.text or "").strip()
             if not raw or len(raw) > 200_000:
                 continue
             data = _script_json(raw)
-            stack = data if isinstance(data, list) else [data]
-            while stack:
-                obj = stack.pop()
-                if not isinstance(obj, dict):
-                    continue
-                if isinstance(obj.get("@graph"), list):
-                    stack.extend(obj["@graph"])
-                if not date:
-                    for dk in ("datePublished", "dateCreated", "uploadDate"):
-                        if isinstance(obj.get(dk), str) and (m := DATE_ISO.search(obj[dk])):
-                            date = m.group(1)
-                            break
-                if not author and "author" in obj:
-                    a = obj["author"]
-                    if isinstance(a, list) and a:
-                        a = a[0]
-                    if isinstance(a, dict) and isinstance(a.get("name"), str):
-                        author = a["name"].strip() or None
-                    elif isinstance(a, str):
-                        author = a.strip() or None
+            for obj in data if isinstance(data, list) else [data]:
+                if isinstance(obj, dict):
+                    nodes += [obj, *(obj["@graph"] if isinstance(obj.get("@graph"), list) else ())]
+        # The page's own article first, then document order: a related video has dates and authors too.
+        for obj in sorted((n for n in nodes if isinstance(n, dict)), key=lambda n: not ARTICLE_TYPE.search(str(n.get("@type")))):
+            if not date:
+                for dk in ("datePublished", "dateCreated", "uploadDate"):
+                    if isinstance(obj.get(dk), str) and (date := _page_date(obj[dk])):
+                        break
+            if not author and "author" in obj:
+                a = obj["author"]
+                if isinstance(a, list) and a:
+                    a = a[0]
+                if isinstance(a, dict) and isinstance(a.get("name"), str):
+                    author = a["name"].strip() or None
+                elif isinstance(a, str):
+                    author = a.strip() or None
 
     if not date:
         # An inline date can describe a historical event rather than publication.
         header_date = None
         for t in tree.xpath(".//time[@datetime] | .//relative-time[@datetime]"):
-            if not (m := DATE_ISO.search(t.get("datetime") or "")):
+            if not (day := _page_date(t.get("datetime"))):
                 continue
             key = (t.get("itemprop") or t.get("property") or "").lower()
             if "pubdate" in t.attrib or key in META_DATE_KEYS:
-                date = m.group(1)
+                date = day
                 break
-            if not key and not header_date and t.xpath("ancestor::header"):
-                header_date = m.group(1)
+            if not key and not header_date and t.xpath("ancestor::header[ancestor::article or ancestor::main]"):
+                header_date = day
         date = date or header_date
 
     for lnk in tree.xpath(".//head/link[@rel='canonical']"):
@@ -319,9 +335,19 @@ def _unwrap_chrome_wrappers(
     for wrapper in anchor.iterancestors("nav", "aside", "footer"):
         if has_main or _prose_stats(wrapper)[1] >= 400:
             wrapper.tag = "div"
+            wrapper.attrib.pop("role", None)  # a landmark role would still get it stripped
 
 
 def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
+    return _html_markdown(_page_html(tree, url))
+
+
+def _html_markdown(page: str) -> str:
+    return _trim_leading_link_bars(BLANKS.sub("\n\n", html_to_markdown.convert(page).content).strip())
+
+
+def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
+    """The page's content region as HTML, without navigation and other chrome. Changes `tree`."""
     _restore_math(tree, page=True)
     # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
     for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
@@ -354,9 +380,10 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
     if root is None:
         root = tree
     _trim_edge_nav(root)
-    page = lxml.html.tostring(root, encoding="unicode")
-    md = html_to_markdown.convert(page).content
-    return _trim_leading_link_bars(BLANKS.sub("\n\n", md).strip())
+    # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic.
+    for value in root.xpath(".//@*[contains(., '<!--')]"):
+        del value.getparent().attrib[value.attrname]
+    return lxml.html.tostring(root, encoding="unicode")
 
 
 BAR_LINK = re.compile(r"\[([^\]\n]{1,30})\]\([^#)\n]+\)")

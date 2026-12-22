@@ -5,7 +5,7 @@ Contributions are welcome. Keep changes focused, deterministic, and backed by of
 ## Design rules
 
 - **Zero LLM inside the gateway.** All routing, ranking, multi-hop planning, extraction, and excerpt budgeting must stay deterministic and mechanical. Relevance judgment belongs in the calling agent, not inside this service.
-- **100% self-hosted by default.** The default stack must run via `docker compose up -d` with zero API keys, zero search/scraping API fees, and no headless browser. Optional integrations (such as Crawl4AI rendering or the third-party Keenable backend) must stay disabled by default and degrade cleanly to the self-hosted path.
+- **100% self-hosted by default.** The default stack must run via `docker compose up -d` with zero API keys, zero search/scraping API fees, and no headless browser. Optional integrations (such as browser rendering or the third-party Keenable backend) must stay disabled by default and degrade cleanly to the self-hosted path.
 - **Preserve the security boundary.** Every outbound fetch of a user-supplied URL must go through Smokescreen from inside the jailed `app` container, with `robots.txt` respected by default, cookies disabled, and `Host`/`Origin` and credential-guard checks intact.
 
 ## Prerequisites
@@ -19,6 +19,7 @@ Run the offline unit and fixture suite (no internet required):
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
+CHROME_TEST=1 uv run --frozen --with pytest==9.0.3 pytest -q tests/test_chrome.py  # real Chrome in Docker; after changing its image, flags or render.py
 ```
 
 Start the stack locally and run the live end-to-end suite (42 cases):

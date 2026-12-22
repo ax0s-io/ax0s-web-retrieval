@@ -6,13 +6,19 @@ from dataclasses import dataclass, field as data_field
 
 from .content_chunks import _table_header_end, tokens
 
+PLURAL = r"\b(?!does\b|this\b)[a-z][a-z-]{2,}(?<![su])s"
 # Require an enumeration operator or a plural interrogative. "Which version",
-# "how many", "the list of", and "does ... list all" are not requests for rows.
+# "how many", "on the list of", and "does ... list all" are not requests for rows.
 ENUM = re.compile(
     r"\b(?:list|enumerate|name|identify|show|give|return|find)\s+(?:me\s+)?(?:all|every|each|both)\b"
     r"|(?:^|[.?!,:;]\s*)(?:please\s+)?(?:enumerate|list)\s+(?!(?:one|a|the (?:first|last|only)|of)\b)"
     r"|\b(?:names?|roster|set|list)\s+of\s+(?:all|every)\b"
-    r"|\b(?:which|what)\s+(?:[a-z-]+\s+){0,2}?(?:[a-z-]{2,}(?<!s)s|people|children)\s+(?:are|were|have|do|did|can|qualify|meet|include|belong)\b",
+    r"|\b(?:which|what)\s+(?:[a-z-]+\s+){0,2}?(?:[a-z-]{2,}(?<!s)s|people|children)\s+(?:are|were|have|do|did|can|qualify|meet|include|belong)\b"
+    r"|\b(?:which|what)\s+(?:are|were)\s+(?:the\s+)?(?:[\w.'/-]+\s+){0,4}?" + PLURAL + r"\b"
+    # Not "What causes red eyes?" (a verb) or "Which HBO series premiered?" (one of them).
+    r"|\b(?:which|what)\s+(?!(?:causes|gets|happens|keeps|makes)\b)(?:[\w.-]+\s+){0,2}?(?!series\b)" + PLURAL + r"\s+(?:[a-z]{2,}ed|support|use|contain|exist)\b"
+    r"|^(?:(?:a|the|full|complete)\s+)*list\s+of\s+(?:[\w.'/-]+\s+){0,5}?" + PLURAL + r"\b"
+    r"|^(?!(?:are|were|what|which|who|how|can|could|should|do|has|have|will)\b)[^?\n]*" + PLURAL + r"\s+list\s*\??$",
     re.IGNORECASE,
 )
 SINGULAR = re.compile(
@@ -45,8 +51,9 @@ def set_intent(query: str) -> bool:
 
 # Bounded labels; support parentheses in Wiki targets and quoted titles.
 LINK = re.compile(
-    r"(!?)\[(\[[\w.-]+\]|[^\[\]\n]{0,500})\]\((?:https?://|#|/|\.\.?/)(?:[^()\n]++|\((?:[^()\n]++|\([^()\n]*+\))*+\))*+\)"
+    r"(!?)\[(\\?\[[\w.-]+\\?\]|[^\[\]\n]{0,500})\]\((?:https?://|#|/|\.\.?/)(?:[^()\n]++|\((?:[^()\n]++|\([^()\n]*+\))*+\))*+\)"
 )
+CITE = re.compile(r"<sup>(\[[\w.-]+\])</sup>")
 ROW = re.compile(r"^(?:\||[-*+] |\d+[.)] )")
 SCOPE = re.compile(
     r"^(?:\[truncated|\[omitted|\[\^?[\w.-]+\]:|[†‡]\s*|(?:\*{0,2})(?:notes?|exceptions?|scope|correction|continuation|next(?: page)?|warning)s?\s*:\s*|(?:page|entries|rows)\s+\d+)"
@@ -57,13 +64,24 @@ SEP = "\n\n…\n\n"
 
 
 def _label(m: re.Match) -> str:
-    s = m[2]
+    # Trafilatura escapes the brackets of a citation label.
+    s = m[2].replace("\\[", "[").replace("\\]", "]")
     if m[1] and not s:
         return ""
     return "[" + s + "]" if s.isdigit() or len(s) == 1 else s
 
 
-def _strip_targets(text: str) -> str:
+def _strip_targets(text: str, keep: frozenset[str] = frozenset()) -> str:
+    """Drop link targets, except links whose label shares a word with `keep`."""
+
+    def label(m):
+        if keep and not m[1] and "\\[" not in m[2] and keep.intersection(tokens(m[2])):
+            return m[0]
+        return _label(m)
+
+    def strip(s):
+        return CITE.sub(r"\1", LINK.sub(label, s))
+
     if "](" not in text:
         return text
     # Literal examples, unlike navigation, may need the precise Markdown.
@@ -71,13 +89,13 @@ def _strip_targets(text: str) -> str:
         if len(re.findall(r"(?m)^\s*(?:\x60{3}|~~~)", text)) % 2:
             return text
         return "".join(
-            s if i % 2 else LINK.sub(_label, s)
+            s if i % 2 else strip(s)
             for i, s in enumerate(
                 re.split(r"(?ms)(^(?:\x60{3}|~~~).*?^(?:\x60{3}|~~~)[^\n]*$)", text)
             )
         )
-    out = LINK.sub(_label, text)
-    return LINK.sub(_label, out) if "[!" in text else out
+    out = strip(text)
+    return strip(out) if "[!" in text else out
 
 
 def _definition(text: str, limit: int, requested: bool, objective: str) -> str:
@@ -131,8 +149,12 @@ def _structure(text: str) -> str:
                     break
                 lines[k] = "| " + lines[k].strip(" |") + " |"
         text = "\n".join(lines)
+    return _narrow_rows(text)
 
-    # Width padding and alignment dashes need not consume the row budget.
+
+def _narrow_rows(text: str) -> str:
+    """Width padding and alignment dashes need not consume the row budget."""
+
     def narrow(m):
         s = re.sub(" {2,}", " ", m[0])
         return re.sub("-{4,}", "---", s) if re.fullmatch(r"[-|: ]+", s) else s

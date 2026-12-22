@@ -92,6 +92,20 @@ def test_correction_prefix_is_not_an_unrelated_field():
     assert correction in out and len(out) <= 600
 
 
+@pytest.mark.parametrize(('query', 'line'), [
+    ('Which ship did Dana Mason captain?', '- Northern Star: Dana Mason, 1931'),
+    ('What does code 136m cover?', 'Entry 15: 136m, indemnities'),
+])
+def test_labelled_line_is_checked_as_list_and_identifier_when_label_does_not_match(query, line):
+    # Prose that repeats the name and ID outranks the register, so only the witness pass can keep its line.
+    prose = '\n\n'.join(f'Dana Mason was a captain; code 136m; which ship did captain Dana Mason praise in story {i}? ' * 8
+                        for i in range(12))
+    entries = [f'- Vessel {i}: Person {i}, 19{i}' for i in range(10, 50)]
+    page = prose + '\n\n## Register\n' + '\n'.join([*entries[:20], line, *entries[20:]])
+    out = SearchFocus.for_query(query).page(page, 2200)[0]
+    assert line in out and len(out) <= 2200
+
+
 @pytest.mark.parametrize('wrap', [' ', '\n'])
 def test_pdf_section_identifier_beats_title_echo_and_keeps_page_marker(wrap):
     plan = SearchFocus.for_query('What is the section title for 136m in "Federal Insecticide Act.pdf"?')
@@ -183,3 +197,26 @@ def test_cold_warm_and_no_store_skip_shared_focus_lru(tmp_path, monkeypatch):
             await svc.close()
 
     asyncio.run(run())
+
+
+def test_search_excerpts_spend_their_budget_on_text_instead_of_link_targets():
+    def link(i):
+        return f"[area {i}](https://example.org/wiki/a_rather_long_target_path_that_says_nothing_{i})"
+
+    text = "\n\n".join(f"Kestrel pairs were counted in {link(i)}, {link(i + 50)} and {link(i + 90)} during survey {i}: {i}00 birds."
+                       for i in range(12))
+    out = SearchFocus.for_query("How many kestrel pairs were counted in the survey?").page(text, 900)[0]
+    assert "target_path" not in out and len(out) <= 900
+    assert sum(f"survey {i}:" in out for i in range(12)) >= 6
+
+
+def test_a_match_that_exists_only_in_a_link_target_is_kept():
+    text = "\n\n".join(["Plain filler sentence about nothing much. " * 6] * 12 + ["[Download PDF](https://example.org/zyxcorp-filing.pdf)"])
+    out, matched, _ = SearchFocus.for_query("zyxcorp").page(text, 900)
+    assert matched and "zyxcorp-filing.pdf" in out
+
+
+def test_link_targets_are_still_stripped_when_the_query_matches_by_stem():
+    text = "\n\n".join(f"A kestrel was seen in [area {i}](https://example.org/wiki/a_long_target_path_{i}) on day {i}." for i in range(40))
+    out, matched, _ = SearchFocus.for_query("How many kestrels?").page(text, 900)
+    assert matched and "target_path" not in out

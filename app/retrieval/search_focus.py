@@ -4,6 +4,7 @@ import re
 
 from . import content, wiki
 from .content_chunks import SENT_SPLIT, _table_header_end, tokens
+from .content_focus import compact
 from .content_tables import SEP, URL_REQUEST, VINTAGE, _strip_targets, set_intent
 
 # Normalize for scoring only. Display original field names, units and values.
@@ -88,8 +89,9 @@ class SearchFocus:
                 key = _terms(_CAMEL.sub(' ', field[1].rstrip('0123456789'))) & self.terms
                 if key and line not in original:
                     yield 10 + len(key), line
-                # A prefix such as "Correction:" can introduce relevant prose.
-                if key or not _BOUNDARY.search(line.lower()):
+                # A prefix such as "Correction:" can introduce relevant prose, and
+                # the asked-for name or identifier may be the value, not the label.
+                if key or not (i < end or self.ids & _terms(line) or _BOUNDARY.search(line.lower())):
                     continue
             low = line.lower()
             if not any(w in low for w in self.needles) and not (i == start < end and label):
@@ -191,12 +193,16 @@ class SearchFocus:
     def page(self, text, budget, *, include_lead=False):
         if '\n\n' not in text and content._series_header_end(text.split('\n', 4)) is not None:
             return content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
+        if len(text) > budget:
+            raw, text = text, compact(text, self.query)
+            rank = content._rank(text, self.query)
+            if not rank and text != raw:  # a link target can hold the only match
+                text, rank = raw, content._rank(raw, self.query)
+            if not rank:
+                return raw[:budget], False, 0.0
         if len(text) <= budget:
             stock, matched, cov = content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
             return self._append(text, stock, budget), matched, cov
-        rank = content._rank(text, self.query)
-        if not rank:
-            return text[:budget], False, 0.0
         stock, matched, cov = content._stock_focus(text, rank, budget, include_lead)
         return self._append(text, stock, budget, rank), matched, cov
 

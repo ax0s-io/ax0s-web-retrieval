@@ -1,5 +1,5 @@
 """Turning bytes into clean text: native Markdown/JSON/text kept as is, Trafilatura (article) and a
-whole-page Markdown conversion for HTML, pdfium for PDFs, and a small BM25 ranker that keeps only
+whole-page Markdown conversion for HTML, and a small BM25 ranker that keeps only
 the passages relevant to an objective. Functions are synchronous; callers offload unbounded
 CPU work to a worker thread, while looks_blocked uses cheap text scans inline."""
 
@@ -8,7 +8,6 @@ import re
 import threading
 
 import lxml.html
-import pypdfium2 as pdfium
 import trafilatura
 from trafilatura.xpaths import BODY_XPATH
 
@@ -22,26 +21,25 @@ from .content_detection import (
     CHALLENGE, CHALLENGE_TEXT, CHALLENGE_HEADING, CHALLENGE_TITLE, CHALLENGE_STRONG_B, CHALLENGE_STRONG_S,
     CHALLENGE_PAIRS_B, CHALLENGE_PAIRS_S, CHALLENGE_HIDDEN, CHALLENGE_SCAN_BYTES, _feed_challenge_prefix,
     _ChallengeSample, _ChallengeFound, _ChallengePage, _has_challenge_hint, looks_blocked, META_REFRESH,
-    META_CONTENT, meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
-    _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
+    meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
+    js_redirect_target, is_challenge, _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
 )
 from .content_embedded import (
     STATE_ASSIGNMENT, ARTICLE_ARRAY_FIELDS, ARTICLE_TYPES, _article_nodes, _article_text,
-    _article_paragraphs, _state_article, _extract_embedded_json,
+    _article_paragraphs, _state_article, _extract_embedded_json, _noscript_body,
 )
 from .content_focus import _FocusRank, focus_with_coverage, _set_excerpt, _rank, _stock_focus, focus
 from .content_formats import (
-    MARKDOWN_TYPES, JSON_TYPES, HTML_TYPES, _delimited_rows, kind_of, decode, decode_html, FENCE,
-    TABLE_ROW, MONEY, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, FRONTMATTER,
+    MARKDOWN_TYPES, JSON_TYPES, HTML_TYPES, _delimited_rows, kind_of, decode, decode_html, decode_text, FENCE,
+    TABLE_ROW, MONEY, count_prices, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, FRONTMATTER,
     SCHEMA_JSON_BLOCK, MD_NAV_LINK, MD_COOKIE, MD_FEEDBACK, _is_prose_block, _is_link_only_block,
     _is_md_chrome_block, _trim_md_head_before_h1, _trim_md_footer_menu, _clean_native_markdown,
-    markdown_doc, json_doc, HEADING, _heading_matches, headings, plain, section, PDFIUM_LOCK, pdf_doc,
-    _pdf_doc, text_doc,
+    markdown_doc, json_doc, HEADING, _heading_matches, headings, plain, section, text_doc,
 )
 from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
     CHROME_TOKENS, CHROME_TOKEN_RE, parse_tree, extract_meta, _trim_edge_nav, _prose_stats,
-    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _restore_math,
+    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _page_html, _html_markdown, _restore_math,
     _unwrap_chrome_wrappers, BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars,
     page_markdown,
 )
@@ -69,6 +67,41 @@ BLOCK_TAGS = frozenset((
 ))
 
 
+def _text_lengths(tree: lxml.html.HtmlElement, tag: str) -> dict:
+    """len(" ".join(e.text_content().split())) of every `tag` element, in one pass over the tree."""
+    lengths, opened, unstarted = {}, {}, []
+    chars = gaps = 0
+    space = False  # whitespace since the last word
+
+    def add(text):
+        nonlocal chars, gaps, space
+        if words := (text or "").split():
+            gap = space or text[0].isspace()
+            for el in unstarted:  # the gap before an element's first word is not part of it
+                opened[el][1] += gap
+            unstarted.clear()
+            gaps += gap + len(words) - 1
+            chars += sum(map(len, words))
+            space = text[-1].isspace()
+        elif text:
+            space = True
+
+    for event, el in lxml.etree.iterwalk(tree, events=("start", "end", "comment", "pi")):
+        if event == "start":
+            if el.tag == tag:
+                opened[el] = [chars, gaps]
+                unstarted.append(el)
+            add(el.text)
+            continue
+        if event == "end" and el.tag == tag:
+            before = opened.pop(el)
+            lengths[el] = chars + gaps - sum(before)
+            if unstarted and unstarted[-1] is el:
+                unstarted.pop()
+        add(el.tail)
+    return lengths
+
+
 def _normalize_article_tree(tree: lxml.html.HtmlElement) -> lxml.html.HtmlElement | None:
     """Remove article chrome, unify split bodies and return the primary body if matched."""
     _drop_hidden_microdata(tree)
@@ -81,14 +114,14 @@ def _normalize_article_tree(tree: lxml.html.HtmlElement) -> lxml.html.HtmlElemen
             card.drop_tree()
 
     # 1. Drop nested <article> recommendation cards inside a prose-bearing outer <article>.
-    for nested in tree.xpath("//article//article"):
-        if nested.getparent() is not None:
-            outer = next((a for a in nested.iterancestors("article")), None)
-            if outer is not None:
-                n_len = len(" ".join(nested.text_content().split()))
-                o_len = len(" ".join(outer.text_content().split()))
-                if o_len - n_len >= 400:
-                    nested.drop_tree()
+    if cards := tree.xpath("//article//article"):
+        lengths = _text_lengths(tree, "article")
+        for nested in cards:
+            outer = next(nested.iterancestors("article"), None)
+            if outer is not None and lengths[outer] - lengths[nested] >= 400:
+                for ancestor in nested.iterancestors("article"):
+                    lengths[ancestor] -= lengths[nested]
+                nested.drop_tree()
 
     # 2. Drop small (<1500 chars) print-chrome, newsletter, related-stories, share, and cookie widgets;
     #    promote leaf prose `<div class="...paragraph...">` nodes to `<p>` so strict precision mode
@@ -231,8 +264,32 @@ def _is_catalog(tree, main, og_type: str) -> bool:
     ):
         return True
     return (main is not None and len(main.xpath(".//a//img")) >= 10
-            and len(MONEY.findall(main.text_content())) >= 10
+            and count_prices(main.text_content()) >= 10
             and main.find(".//*[@id='comments']//article") is None)
+
+
+CELL_WRAPPERS = ("ul", "ol", "dl", "li", "dt", "dd", "div", "section", "center", "label", "time")
+
+
+def _inline_cells(table: lxml.html.HtmlElement) -> None:
+    """Trafilatura blanks lists, linked blocks and dates inside cells. Keep their text inline."""
+    wrappers = list(table.iter(*CELL_WRAPPERS))
+    if not wrappers:
+        return
+    lxml.etree.strip_elements(table, "style", with_tail=False)
+    size = len(" ".join(table.text_content().split()))
+    linked = sum(len(" ".join(a.text_content().split())) for a in table.iter("a")) / max(size, 1)
+    if (linked > 0.75 or table.xpath(".//pre|.//form|.//blockquote|.//h1|.//h2|.//h3")
+            or any(len(cell.text_content()) > 1500 for cell in table.iter("td", "th"))):
+        return  # navigation or page layout
+    if linked > 0.4:
+        # It deletes any table that is mostly links. Prefer the facts to their targets.
+        for a in {a for node in wrappers for a in node.iter("a")}:
+            a.drop_tag()
+    for node in wrappers:
+        node.text = " " + (node.text or "")
+        node.tail = " " + (node.tail or "")
+        node.drop_tag()
 
 
 def _prepare_article_tables(tree: lxml.html.HtmlElement) -> None:
@@ -241,6 +298,7 @@ def _prepare_article_tables(tree: lxml.html.HtmlElement) -> None:
     for table in tree.iter("table"):
         if table.get("role") == "presentation" or table.find(".//table") is not None:
             continue
+        _inline_cells(table)
         row = table.find(".//tr")
         if row is None or len(row) < 2:
             continue
@@ -260,14 +318,21 @@ def _main_structure(main: lxml.html.HtmlElement, article: bool, hub_link_share: 
     text = " ".join(main.text_content().split())
     linked = sum(len(" ".join(a.text_content().split())) for a in main.iter("a"))
     hub = bool(text) and linked >= hub_link_share * len(text)
-    return hub or (not article and len(MONEY.findall(text)) >= 10), len(text)
+    return hub or (not article and count_prices(text) >= 10), len(text)
+
+
+def _too_large_for_article(tree: lxml.html.HtmlElement, chars: int) -> bool:
+    if chars > ARTICLE_MAX_CHARS and chars - sum(len(s.text or "") for s in tree.iter("script")) > ARTICLE_MAX_CHARS:
+        return True
+    return (sum(1 for _ in tree.iter()) > ARTICLE_MAX_ELEMENTS
+            or any(sum(1 for _ in t.iterancestors("table")) > 50 for t in tree.iter("table")))
 
 
 def _quick_page_reason(tree, page, p, links, hub_threshold, prose_chars, pricing):
     """Only skip article extraction for substantial structure that survived conversion."""
     if len(FENCE.findall(page)) >= 40:
         return "code-heavy page: preserve fenced examples"
-    if pricing and prose_chars < 0.30 * p and len(MONEY.findall(page)) >= 10:
+    if pricing and prose_chars < 0.30 * p and count_prices(page) >= 10:
         return "price list: preserve plans with their prices"
     # A link-heavy main can be a narrow index beside a much larger article.
     if links >= hub_threshold and sum(len(s) + 1 for t in tree.itertext() if (s := t.strip())) <= p:
@@ -290,6 +355,13 @@ def _lost_structure(article, page, a, p, has_main, is_article_meta):
     return None
 
 
+# Trafilatura holds a process-wide lock, and its time grows faster than the page: 1.3 s for 30,000
+# elements, 130 s for 300,000 or for a thousand tables inside each other. Past these limits the whole-page view
+# has to do. The largest of 2,734 benchmark pages has 28,591 elements, 5.3 million characters.
+ARTICLE_MAX_ELEMENTS = 30_000
+ARTICLE_MAX_CHARS = 6_000_000
+
+
 def extract_html(
     html: bytes | str,
     url: str,
@@ -305,6 +377,13 @@ def extract_html(
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     tree = parse_tree(cleaned)
     meta = _metadata(tree, cleaned, url)
+    if tree is not None and _too_large_for_article(tree, len(cleaned)):
+        source = _page_html(tree, url)
+        del tree  # hundreds of MB, and the converter needs as much again
+        page = _html_markdown(source)
+        doc = {**meta, "variants": {"page": page}, "content": page, "backend": "page-markdown"}
+        return doc, {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page",
+                     "why": "too large for article extraction"}
     embedded = ""
     discussion = has_prose = structured = has_main = is_article_meta = retail = False
     p = links = main_chars = 0
@@ -361,7 +440,7 @@ def extract_html(
                 for script in tree.xpath(".//script"):
                     script.drop_tree()
             elif not force_article:
-                embedded = _extract_embedded_json(tree, thin_chars)
+                embedded = _noscript_body(tree, url, thin_chars) or _extract_embedded_json(tree, thin_chars)
         _normalize_article_tree(tree)
         article = _trafilatura_text(tree, url)
     elif retail:
@@ -383,6 +462,10 @@ def extract_html(
         page = page_markdown(cleaned, url)
         p = text_len(page)
         links = link_share(page)
+
+    # All the prose counted above can sit in an app's <noscript> copy, which both passes drop.
+    if has_prose and not force_article and max(a, p) < thin_chars and not looks_blocked(cleaned, thin_chars):
+        embedded = _noscript_body(parse_tree(cleaned), url, thin_chars)
 
     # On shells, Trafilatura may itself return a JSON-LD description. Keep
     # additional structured facts only when the whole description survives.

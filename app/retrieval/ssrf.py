@@ -1,17 +1,14 @@
-"""Direct egress: resolve once, check every address, pin a fresh curl handle per hop."""
+"""Direct egress, without the proxy: resolve once, check every address, pin the connection to them."""
 
 import asyncio
-from contextlib import asynccontextmanager
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 import re
 import socket
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from curl_cffi import CurlOpt
-from curl_cffi.requests import AsyncSession
-from curl_cffi.requests.exceptions import TooManyRedirects
 
-from .urls import URLRejected, normalize
+from .urls import URLRejected
 
 # Whole special allocations including globally routed exceptions (as in wirecall).
 _SPECIAL = tuple(map(ip_network, """
@@ -22,7 +19,6 @@ _SPECIAL = tuple(map(ip_network, """
 _NAT64 = ip_network("64:ff9b::/96")
 _LOCAL_NAT64 = ip_network("64:ff9b:1::/48")
 _SIX_TO_FOUR = ip_network("2002::/16")
-_MAX_REDIRECTS = 8
 
 
 def permitted(ip: IPv4Address | IPv6Address) -> bool:
@@ -44,7 +40,8 @@ def permitted(ip: IPv4Address | IPv6Address) -> bool:
             and not any(ip in net for net in _SPECIAL))
 
 
-async def _pin(url: str) -> dict:
+async def pin(url: str) -> dict:
+    """curl options that hold a request to the public addresses its host resolves to now."""
     parts = urlsplit(url)
     host = parts.hostname
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -74,38 +71,3 @@ async def _pin(url: str) -> dict:
     # RESOLVE leaves the original URL, SNI, Host header and certificate name intact.
     options[CurlOpt.RESOLVE] = [f"{host}:{port}:{','.join(addresses)}"]
     return options
-
-
-@asynccontextmanager
-async def direct_get(url: str, *, timeout: float, blocked=None, **kwargs):
-    """Own both the DNS cache and the connection pool until the streamed body is consumed."""
-    async with asyncio.timeout(timeout):
-        for hop in range(_MAX_REDIRECTS + 1):
-            url = normalize(url, redirect=hop > 0)
-            if blocked and blocked(url):
-                raise URLRejected("excluded destination")
-            options = await _pin(url)
-            if hop:
-                # curl_cffi otherwise rewrites escapes like %7E in signed queries.
-                kwargs["quote"] = False
-            async with AsyncSession(
-                max_clients=1, trust_env=False, verify=True, allow_redirects=False,
-                impersonate="chrome", curl_options=options,
-            ) as session:
-                response = await session.get(url, timeout=timeout, **kwargs)
-                try:
-                    location = response.headers.get("location")
-                    if response.status_code not in (301, 302, 303, 307, 308) or not location:
-                        yield response
-                        return
-                    if hop == _MAX_REDIRECTS:
-                        raise TooManyRedirects("too many redirects")
-                    try:
-                        url = urljoin(url, location)
-                    except ValueError:
-                        raise URLRejected("malformed redirect") from None
-                finally:
-                    # aclose waits for the transfer; don't queue an unwanted redirect body.
-                    if response.quit_now is not None:
-                        response.quit_now.set()
-                    await response.aclose()

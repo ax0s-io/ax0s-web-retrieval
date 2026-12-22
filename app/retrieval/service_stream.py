@@ -26,14 +26,16 @@ async def _optional(task, timeout):
 
 class StreamingMixin:
     async def _search_one_streaming(self, query, focus_obj, max_results, time_range, region, backend,
-                                    fresh, excerpt_chars, excluded, *, is_site_wiki=False):
+                                    fresh, excerpt_chars, policy, *, is_site_wiki=False):
         t0 = time.monotonic()
+        excluded = policy.domains
 
         def allowed(articles):
             return [r for r in articles if not _excluded_source(r, excluded)]
 
         evidence = None
-        if query == focus_obj and not self._can_keenable(False, backend):
+        defer_focus = query == focus_obj and self._can_keenable(False, backend)
+        if query == focus_obj and not defer_focus:
             evidence = SearchFocus.for_query(query)
 
         async def wiki_only(articles, path):
@@ -53,6 +55,19 @@ class StreamingMixin:
         reads = Speculation(self, query, evidence or focus_obj, excerpt_chars, fresh, excluded, max_results)
         ready = {}
 
+        def local_focus():
+            # A configured provider may time out or return nothing. Restore the same
+            # evidence selection as a local search before the first speculative read.
+            nonlocal evidence, defer_focus
+            if defer_focus:
+                evidence = SearchFocus.for_query(query)
+                reads.focus = evidence or focus_obj
+                defer_focus = False
+
+        def on_local_batch(rows):
+            local_focus()
+            reads.offer(rows)
+
         def publish(articles):
             wiki.index_articles(ready, [r for r in allowed(articles) if r.get("excerpts")])
 
@@ -70,8 +85,8 @@ class StreamingMixin:
         if not is_site_wiki and scholar.is_scholarly_query(query):
             scholar_task = asyncio.create_task(scholar.search_scholarly(self.fetcher, query, focus_obj, timeout=.85))
         search_task = asyncio.create_task(self._web_search(
-            query, False, 20, time_range, region, backend, objective=focus_obj, on_batch=reads.offer,
-            excerpts=True, excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
+            query, False, 20, time_range, region, backend, objective=focus_obj, on_batch=on_local_batch if defer_focus else reads.offer,
+            excerpts=True, excerpt_chars=excerpt_chars, policy=policy, visible_results=max_results,
         ))
         try:
             done = set()
@@ -83,6 +98,8 @@ class StreamingMixin:
                     return await wiki_only(articles, "early_commit")
             res = await search_task
             neural = any(r.get("backend") == "keenable" for r in res["results"])
+            if not neural:
+                local_focus()
             if wiki_task not in done:
                 # Don't wait for slower Wiki lanes after a neural answer. Retain finished pages.
                 articles = allowed(await _optional(wiki_task, 0 if neural else .14)) or _unique(ready.values())
@@ -241,7 +258,7 @@ class _Followup:
             try:
                 return await self.service.keenable.search(
                     q, mode="realtime", objective=self.plan.target_predicate or self.focus, max_results=6,
-                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False,
+                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True,
                 )
             except Exception as exc:
                 return [], [type(exc).__name__]

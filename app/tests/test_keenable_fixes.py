@@ -614,3 +614,10 @@ def test_pmc_summaries_are_batched_filtered_and_scored_on_real_evidence():
     assert rows[0]["excerpts"] == [rows[0]["snippet"]]
     assert rows[1]["url"].endswith("/PMC123/") and rows[1]["_cov"] == 0.6667
     assert all(q not in r["snippet"].casefold() for r in rows)
+
+
+def test_half_an_emoji_from_keenable_cannot_reach_a_reply_or_the_cache():
+    ks = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True))
+    item = json.loads(r'{"url": "https://example.com/a", "title": "Cut \ud83d", "snippet": "A long snippet cut \ud83d", "published_at": "\ud83d"}')
+    rows = ks._parse_items([item], focus_obj="cut", excerpts=True, excerpt_chars=2200, seen_keys=set())
+    assert rows and json.dumps(rows, ensure_ascii=False).encode()

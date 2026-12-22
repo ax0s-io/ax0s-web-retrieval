@@ -1,13 +1,14 @@
 """Content sniffing, native formats, Markdown structure and serialized PDF parsing."""
 
+import codecs
 import csv
 import json
 import re
-import threading
 from email.message import Message
 
-import pypdfium2 as pdfium
 import trafilatura
+
+from .content_documents import is_notebook, zip_kind
 
 
 MARKDOWN_TYPES = ("text/markdown", "text/x-markdown")
@@ -31,6 +32,12 @@ def _delimited_rows(lines: list[str]) -> bool:
     return False
 
 
+# Plain text formats whose registered type doesn't start with text/.
+PLAIN_TYPES = frozenset(f"application/{t}" for t in (
+    "csv", "x-bibtex", "x-research-info-systems", "n-triples", "yaml", "x-yaml", "toml", "x-tex", "sql",
+))
+
+
 def kind_of(content_type: str, body: bytes, url: str) -> str:
     """What the bytes are. Magic bytes beat the label: a PDF served as octet-stream is a PDF, and
     an error page or JSON served as application/pdf is not."""
@@ -38,6 +45,8 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
     head = body[:1024].lstrip().lower()
     if body[:5] == b"%PDF-":
         return "pdf"
+    if body[:4] == b"PK\x03\x04":
+        return zip_kind(body) or "binary"
     # XHTML can arrive as generic XML with a declaration before its root tag.
     if head.startswith(b"<?xml "):
         head = head.partition(b"?>")[2].lstrip()
@@ -45,9 +54,11 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
         return "html"
     if ct in MARKDOWN_TYPES:
         return "markdown"
+    if is_notebook(body):
+        return "notebook"
     if ct in JSON_TYPES or ct.endswith("+json"):
         return "json"
-    if ct == "application/csv":
+    if ct in PLAIN_TYPES:
         return "binary" if b"\0" in body[:8192] else "text"
     if ct == "application/vnd.ms-excel":
         # Excel labels both text exports and binary workbooks with the same MIME type.
@@ -68,7 +79,7 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
             text = body.decode("utf-8")
         except UnicodeDecodeError:
             return "binary"
-        if head[:1] in (b"{", b"["):
+        if head[:1] in (b"{", b"[") and len(text) <= JSON_MAX:
             try:
                 json.loads(text)
                 return "json"
@@ -85,6 +96,37 @@ def decode(body: bytes) -> str:
         return body.decode("latin-1")
 
 
+# The Python codec for each encoding the web uses. As in browsers, Latin-1 and ASCII labels mean
+# windows-1252, and labels for anything else (punycode, base64, undefined) are ignored: Python's
+# other codecs can be quadratic or raise their own errors.
+WEB_CODECS = {
+    "utf-8": "utf-8", "utf-16": "utf-16", "utf-16-le": "utf-16-le", "utf-16-be": "utf-16-be",
+    "ascii": "cp1252", "iso8859-1": "cp1252", "iso8859-9": "cp1254", "iso8859-11": "cp874", "tis-620": "cp874",
+    "gb2312": "gb18030", "gbk": "gb18030", "gb18030": "gb18030", "hz": "hz", "big5": "big5hkscs", "big5hkscs": "big5hkscs",
+    "shift_jis": "cp932", "cp932": "cp932", "euc_jp": "euc_jp", "iso2022_jp": "iso2022_jp", "euc_kr": "cp949", "cp949": "cp949",
+    "koi8-r": "koi8-r", "koi8-u": "koi8-u", "cp866": "cp866", "cp874": "cp874", "mac-roman": "mac-roman", "mac-cyrillic": "mac-cyrillic",
+    **{f"iso8859-{n}": f"iso8859-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)},
+    **{f"cp125{n}": f"cp125{n}" for n in range(9)},
+}
+
+
+def web_codec(label: str) -> str | None:
+    try:
+        return WEB_CODECS.get(codecs.lookup(label).name)
+    except (LookupError, UnicodeError, ValueError):
+        return None
+
+
+def decode_text(body: bytes, content_type: str = "") -> str:
+    """Plain text has no <meta charset>: a byte-order mark, then valid UTF-8, then the HTTP label, then detection."""
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return body.decode("utf-16", "replace")
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return decode_html(body, content_type or "text/plain")
+
+
 def decode_html(body: bytes | str, content_type: str = "") -> str:
     """Honor the HTTP charset; otherwise detect from the document/bytes."""
     if isinstance(body, str):
@@ -93,46 +135,69 @@ def decode_html(body: bytes | str, content_type: str = "") -> str:
         return trafilatura.utils.decode_file(body)
     header = Message()
     header["content-type"] = content_type
-    if encoding := header.get_content_charset():
+    if codec := web_codec(header.get_content_charset() or ""):
         try:
-            return body.decode(encoding)
-        except (LookupError, UnicodeDecodeError):
+            return body.decode(codec)
+        except UnicodeError:
             pass
     return trafilatura.utils.decode_file(body)
 
 
-FENCE = re.compile(r"^\s*```", re.M)
-TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$", re.M)
-MONEY = re.compile(r"[$€£¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP)\b")
+FENCE = re.compile(r"^[^\S\n]*```", re.M)
+TABLE_ROW = re.compile(r"^[^\S\n]*\|.*\|[^\S\n]*$", re.M)
+# Takes a whole run of digits even when no currency follows: "1,2,3,…" is quadratic if each digit retries.
+MONEY = re.compile(r"([$€£¥]\s?\d)|\b\d[\d,.]*+(\s?(?:USD|EUR|GBP)\b)?")
 LINK_TARGET = re.compile(r"\]\([^)]*\)")
 BLANKS = re.compile(r"\n{3,}")
 
 
-PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\((?!#)[^)]*\)")
+# Consumes a bracket pair even when no link follows, so the next `[` never rescans the same text.
+PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*+)(?:\](\((?!#)[^)]*+\))?)?")
 
 
 def link_share(md: str) -> float:
     """Fraction of the readable text that is link text. Articles sit near 0.0-0.2 (Wikipedia
     0.21); front pages, release lists and link hubs at 0.35-0.8, where the links are the content."""
-    return sum(map(len, PAGE_LINK.findall(md))) / max(1, text_len(md))
+    return sum(len(m[1]) for m in PAGE_LINK.finditer(_closed(md)) if m[2]) / max(1, text_len(md))
 
 
 def evidence(md: str) -> dict[str, int]:
     """Countable structure an agent may need verbatim: code blocks, table rows and prices."""
-    return {"code blocks": len(FENCE.findall(md)) // 2, "table rows": len(TABLE_ROW.findall(md)), "prices": len(MONEY.findall(md))}
+    return {"code blocks": len(FENCE.findall(md)) // 2, "table rows": len(TABLE_ROW.findall(md)), "prices": count_prices(md)}
+
+
+def count_prices(text: str) -> int:
+    return sum(1 for m in MONEY.finditer(text) if m.lastindex)
 
 
 def text_len(md: str) -> int:
     """Characters of readable text, not counting link targets or table pipes."""
-    return len(re.sub(r"[|\-\s]+", " ", LINK_TARGET.sub("]", md)))
+    return len(re.sub(r"[|\-\s]+", " ", drop_targets(md)))
 
 
-FRONTMATTER = re.compile(r"\A(?:<!--[\s\S]*?-->\s*)*---\r?\n[\s\S]*?\r?\n---\r?\n*")
-SCHEMA_JSON_BLOCK = re.compile(
-    r"\n*```json\s*\n\s*[\{\[][\s\S]*?(?:schema\.org|\"@context\"|\"@type\")[\s\S]*?\n```\s*",
-    re.I,
-)
-MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^>]*>|[^)]*)\))?")
+def _closed(md: str) -> str:
+    """`md` up to the first `](` that no `)` follows. Looking for that `)` from every later one is quadratic."""
+    unclosed = md.find("](", md.rfind(")") + 1)
+    return md if unclosed < 0 else md[:unclosed + 1]
+
+
+def drop_targets(md: str) -> str:
+    head = _closed(md)
+    return LINK_TARGET.sub("]", head) + md[len(head):]
+
+
+def _drop_nav_links(md: str) -> tuple[str, int]:
+    """`md` without its links, and how many there were."""
+    head = _closed(md)
+    (kept, links), (tail, labels) = MD_NAV_LINK.subn("", head), MD_NAV_LABEL.subn("", md[len(head):])
+    return kept + tail, links + labels
+
+
+FRONTMATTER = re.compile(r"\A(?>(?:<!--[\s\S]*?-->\s*+)*+)---\r?\n[\s\S]*?\r?\n---\r?\n*")
+# A site's own metadata, added after the end of the page.
+SCHEMA_JSON_BLOCK = re.compile(r"```json\s[\s\S]*(?:schema\.org|\"@context\")", re.I)
+MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^<>\n]*>|[^)]*)\))?")
+MD_NAV_LABEL = re.compile(r"!?\[[^\]]{0,160}\]")
 MD_COOKIE = re.compile(
     r"(?:\bcookies?\b.*\b(?:accept|reject|essential|optional|consent|policy|preferences)\b"
     r"|\b(?:essential|optional|accept|reject|manage)\b.*\bcookies?\b)",
@@ -146,7 +211,7 @@ def _is_prose_block(block: str) -> bool:
     s = block.strip()
     if len(s) < 100 or s.startswith(("#", "```")):
         return False
-    plain_txt = re.sub(r"\s+", " ", MD_NAV_LINK.sub("", s)).strip()
+    plain_txt = re.sub(r"\s+", " ", _drop_nav_links(s)[0]).strip()
     return len(plain_txt) >= 100
 
 
@@ -154,7 +219,7 @@ def _is_link_only_block(block: str) -> bool:
     s = block.strip()
     if not s or s.startswith("#") or len(s) > 2500 or "[" not in s:
         return False
-    stripped = MD_NAV_LINK.sub("", s)
+    stripped = _drop_nav_links(s)[0]
     non_link = re.sub(r"[\s|•·\-*>:/#.,‹›«»()\\]+", "", stripped)
     if len(non_link) <= 12:
         return True
@@ -194,11 +259,12 @@ def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
         return blocks
     preamble = blocks[:h1_idx]
     link_blocks = sum(1 for b in preamble if _is_link_only_block(b))
-    total_links = sum(len(MD_NAV_LINK.findall(b)) for b in preamble)
+    dropped = [_drop_nav_links(b) for b in preamble]
+    total_links = sum(links for _, links in dropped)
     long_prose = sum(
-        1 for b in preamble
+        1 for b, (text, _) in zip(preamble, dropped)
         if not b.startswith((">", "-", "*", "#"))
-        and len(re.sub(r"\s+", " ", MD_NAV_LINK.sub("", b)).strip()) >= 260
+        and len(re.sub(r"\s+", " ", text).strip()) >= 260
     )
     if long_prose == 0 and (link_blocks >= 2 or total_links >= 6):
         return blocks[h1_idx:]
@@ -229,13 +295,29 @@ def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     return blocks
 
 
+def _md_blocks(text: str) -> list[str]:
+    """Split at blank lines, but keep each code fence in one piece, with its indentation."""
+    blocks, start, fence = [], 0, ""
+    for m in re.finditer(r"^ {0,3}(`{3,}+|~{3,}+)(.*)|\n{2,}", text, re.M):
+        if marker := m[1]:
+            if not fence:
+                fence = marker if marker[0] == "~" or "`" not in m[2] else ""
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not m[2].strip():
+                fence = ""
+        elif not fence:
+            blocks.append(text[start:m.start()])
+            start = m.end()
+    blocks.append(text[start:])
+    return [b.rstrip() for b in blocks if b.strip()]
+
+
 def _clean_native_markdown(text: str) -> str:
     """Trim YAML frontmatter, trailing schema.org JSON-LD dumps, and leading/trailing nav,
     cookie-banner, or multi-column footer link blocks from native `text/markdown` responses."""
     body = FRONTMATTER.sub("", text, count=1).strip()
-    if "```" in body and re.search(r"```json", body, re.IGNORECASE):
-        body = SCHEMA_JSON_BLOCK.sub("\n\n", body).strip()
-    blocks = [block for b in body.split("\n\n") if (block := b.strip())]
+    blocks = _md_blocks(body)
+    while len(blocks) > 1 and SCHEMA_JSON_BLOCK.match(blocks[-1]):
+        body = body[:body.rindex(blocks.pop())].rstrip()
     if len(blocks) < 3:
         return body
     blocks = _trim_md_head_before_h1(blocks)
@@ -251,23 +333,62 @@ def _clean_native_markdown(text: str) -> str:
     return cleaned if len(cleaned) >= max(100, int(len(body) * 0.20)) else body
 
 
-def markdown_doc(body: bytes) -> dict:
-    raw = decode(body).strip()
+def markdown_doc(body: bytes, content_type: str = "") -> dict:
+    raw = decode_text(body, content_type).strip()
     m = re.search(r"^#\s+(.+)$", raw[:5000], re.M) or re.search(r"^title:\s*(.+)$", raw[:2000], re.M)
     title = m.group(1).strip().strip('"\'') if m else None
     return {"title": title, "content": _clean_native_markdown(raw)}
 
 
-def json_doc(body: bytes) -> dict:
-    text = decode(body)
+# Indenting can multiply a deeply nested file's size by 26, and parsing it costs as much again. Past
+# either limit, in characters, the JSON is shown as it came.
+JSON_MAX = 1_000_000
+INDENTED_MAX = 4_000_000
+INDENT = ["\n" + " " * depth for depth in range(51)]
+JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*+"|[{}\[\],:]|[^\s{}\[\],:"]++')
+
+
+def _indent_json(text: str) -> str:
+    """Indent valid JSON without re-serializing it, which would drop duplicate keys and turn 1.10 into 1.1."""
+    if len(text) > JSON_MAX:
+        raise ValueError("too long to indent")
+    json.loads(text)
+    out, depth, last, size = [], 0, "", 0
+    for m in JSON_TOKEN.finditer(text):
+        token = m[0]
+        if token in "}]":
+            depth -= 1
+            if last not in "{[":
+                out.append(INDENT[min(depth, 50)])
+                size += len(out[-1])
+        elif last and last in "{[,":
+            out.append(INDENT[min(depth, 50)])
+            size += len(out[-1])
+        if token in "{[":
+            depth += 1
+        elif token == ":":
+            token = ": "
+        elif "\\u" in token:
+            readable = json.dumps(json.loads(token), ensure_ascii=False)
+            token = token if re.search("[\ud800-\udfff]", readable) else readable
+        out.append(token)
+        last = token
+        size += len(token)
+        if size > INDENTED_MAX:
+            raise ValueError("too long when indented")
+    return "".join(out)
+
+
+def json_doc(body: bytes, content_type: str = "") -> dict:
+    text = decode_text(body, content_type)
     try:
-        text = json.dumps(json.loads(text), indent=1, ensure_ascii=False)
-    except ValueError:
+        text = _indent_json(text)
+    except (ValueError, RecursionError):  # not JSON, too long, or nested too deeply: show it as it came
         pass
     return {"title": None, "content": f"```json\n{text.strip()}\n```"}
 
 
-HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$", re.M)
+HEADING = re.compile(r"^(#{1,6})[^\S\n]++(\S(?:.*?\S)??)(?:[^\S\n]++#++)?[^\S\n]*+$", re.M)
 
 
 def _heading_matches(text: str):
@@ -294,7 +415,7 @@ def headings(text: str, limit: int = 80) -> list[dict]:
 
 def plain(md: str) -> str:
     """Heading text without link targets or permalink marks: "[Task groups](https://…)¶" -> "Task groups"."""
-    return LINK_TARGET.sub("]", md).replace("[", "").replace("]", "").rstrip("¶ ").strip()
+    return drop_targets(md).replace("[", "").replace("]", "").rstrip("¶ ").strip()
 
 
 def section(text: str, name: str) -> str | None:
@@ -310,47 +431,6 @@ def section(text: str, name: str) -> str | None:
     return None
 
 
-# PDFium is not thread-safe, even for independent documents. Include construction,
-# text extraction and native-object teardown in the same process-wide critical section.
-PDFIUM_LOCK = threading.Lock()
-
-
-def pdf_doc(body: bytes, max_pages: int = 300) -> dict:
-    with PDFIUM_LOCK:
-        return _pdf_doc(body, max_pages)
-
-
-def _pdf_doc(body: bytes, max_pages: int) -> dict:
-    pdf = pdfium.PdfDocument(body)
-    try:
-        meta = pdf.get_metadata_dict() or {}
-        pages = []
-        for i in range(min(len(pdf), max_pages)):
-            page = pdf[i]
-            try:
-                textpage = page.get_textpage()
-                try:
-                    text = textpage.get_text_bounded().replace("\r\n", "\n").replace("\r", "\n").strip()
-                finally:
-                    textpage.close()
-                if text:
-                    pages.append(f"[page {i + 1}]\n{text}")
-            finally:
-                page.close()
-        total = len(pdf)
-    finally:
-        pdf.close()
-    content = "\n\n".join(pages)
-    if pages and total > max_pages:
-        content += f"\n\n[stopped after {max_pages} of {total} pages]"
-    return {
-        "title": (meta.get("Title") or "").strip() or None,
-        "author": (meta.get("Author") or "").strip() or None,
-        "published_at": None,
-        "content": content,
-        "pages": total,
-    }
-
-
-def text_doc(body: bytes) -> dict:
-    return {"title": None, "content": decode(body).strip()}
+def text_doc(body: bytes, content_type: str = "") -> dict:
+    # Keep indentation and empty leading cells: only blank lines go.
+    return {"title": None, "content": re.sub(r"\A(?:[^\S\n]*+\n)++", "", decode_text(body, content_type).rstrip())}

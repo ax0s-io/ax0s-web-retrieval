@@ -1,5 +1,6 @@
 """Focused regressions for the gateway review; no network or native PDF concurrency."""
 import asyncio
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -82,45 +83,6 @@ def test_page_markdown_detects_utf8_without_header():
     assert phrase in content.page_markdown(f"<html><body><p>{phrase}</p></body></html>".encode(), "https://example.com")
 
 
-def test_pdfium_operations_are_serialized(monkeypatch):
-    entered = threading.Event()
-    release = threading.Event()
-    second_entered = threading.Event()
-    calls = 0
-
-    class Document:
-        def __init__(self, body):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                entered.set()
-                assert release.wait(2)
-            else:
-                second_entered.set()
-
-        def get_metadata_dict(self):
-            return {}
-
-        def __len__(self):
-            return 0
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(content.pdfium, "PdfDocument", Document)
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(content.pdf_doc, b"first")
-        assert entered.wait(1)
-        second = pool.submit(content.pdf_doc, b"second")
-        try:
-            assert not second_entered.wait(0.1), "PDFium entered concurrently"
-        finally:
-            release.set()
-        first.result()
-        second.result()
-    assert calls == 2
-
-
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 @pytest.mark.parametrize("opener,closer", [("```", "```"), ("```", "````"), ("~~~", "~~~~")])
 def test_markdown_sections_ignore_fenced_comments(newline, opener, closer):
@@ -178,14 +140,11 @@ def test_long_challenge_is_not_success(gateway, monkeypatch):
     assert "browser" in doc["warning"]
 
     async def render(*args):
-        return {"html": "<html><body><p>Real evidence.</p></body></html>",
-                "markdown": "Real evidence.", "final_url": "https://example.com/check", "status": 200}
+        raise AssertionError("a challenge page must not be sent to the browser")
 
     gateway.renderer = object()
     monkeypatch.setattr(gateway, "_render", render)
-    rendered = asyncio.run(gateway._read_uncached("https://example.com/check", "auto"))
-    assert "Real evidence" in rendered["content"]
-    assert "Verify you are human" not in rendered["content"]
+    assert asyncio.run(gateway._read_uncached("https://example.com/check", "auto"))["incomplete"] is True
 
 
 @pytest.mark.parametrize("as_bytes", [True, False])
@@ -485,3 +444,16 @@ def test_no_store_html_never_populates_shared_cache(gateway, monkeypatch, first_
         assert len(calls) == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("line, title", [("## Install ##", "Install"), ("# Overview ###", "Overview"), ("# C#", "C#"),
+                                         ("## Overview\xa0", "Overview"), ("## \xa0Overview", "Overview"), ("## A b\r", "A b")])
+def test_heading_titles_drop_closing_marks_and_any_whitespace(line, title):
+    assert [h["title"] for h in content.headings(line + "\n\ntext")] == [title]
+
+
+@pytest.mark.parametrize("text", ["# a" + " " * 100_000 + "b", "# a" + " #" * 50_000 + "b"], ids=["spaces", "marks"])
+def test_heading_match_time_stays_linear(text):
+    start = time.perf_counter()
+    content.headings(text)
+    assert time.perf_counter() - start < 1

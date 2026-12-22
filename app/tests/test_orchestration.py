@@ -152,8 +152,8 @@ def test_article_read_cannot_overwrite_auto_selection(gateway, name):
         auto = await read()
         assert auto["backend"] == "page-markdown"
         assert (await read(format="article", fresh=True))["backend"] == "trafilatura"
-        warm = await read()
-        assert warm["cached"] and warm["content_sha256"] == auto["content_sha256"]
+        # The fresh read retired the older automatic document; the next one is still chosen automatically.
+        assert (await read())["content_sha256"] == auto["content_sha256"]
 
     gateway.fetcher.get = get
     asyncio.run(run())
@@ -429,7 +429,7 @@ def test_extract_shares_cold_fetch_not_selectors_or_fresh_policy(gateway):
         outputs = await asyncio.gather(*jobs[1:])
         assert calls == [url, url]
         assert [o["fields"]["text"] for o in outputs] == [["Apollo"], ["Mercury"], ["Apollo"]]
-        assert all([s["step"] for s in o["route"]] == ["robots", "http", "scrapling"] for o in outputs)
+        assert all([s["step"] for s in o["route"]] == ["http", "scrapling"] for o in outputs)
 
     gateway.fetcher.get = fetch
     asyncio.run(run())

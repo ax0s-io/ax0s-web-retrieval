@@ -59,7 +59,7 @@ def test_rss_route_and_timings(tmp_path):
         "# Today & tomorrow", "https://example.org/", "Daily news", "## Morning",
         "Fri, 16 Oct 2026 04:08:11 GMT", "https://example.org/1", "Some news More",
     ]
-    assert [s["step"] for s in doc["route"]] == ["robots", "http", "feed"]
+    assert [s["step"] for s in doc["route"]] == ["http", "feed"]
     assert all(s["ms"] >= 0 for s in doc["route"])
 
 
@@ -115,7 +115,7 @@ def test_limits_and_truncation():
     assert feeds.parse(RSS + b" " * feeds.MAX_BYTES, URL) is None
     body = b"<rss><channel>" + b"<item><title>Item</title></item>" * (feeds.MAX_ITEMS + 1) + b"</channel></rss>"
     doc = feeds.parse(body, URL)
-    assert doc["content"].count("## Item") == feeds.MAX_ITEMS and "warning" in doc
+    assert doc["content"].count("## Item") == feeds.MAX_ITEMS and str(feeds.MAX_ITEMS) in doc["cut"]
     deep = RSS.replace(b"Daily news", b"<p>" * 1000 + b"</p>" * 1000)
     assert feeds.parse(deep, URL) is None
     assert feeds.parse(RSS.replace(b"Daily news", b"<p/>" * 50_000), URL) is None

@@ -158,7 +158,7 @@ def make(proxy, tmp_path):
     made = []
 
     def build(**over):
-        base = dict(egress_proxy=proxy, data_dir=str(tmp_path), crawl4ai_url="", domain_interval=0.0, fetch_timeout=2.0)
+        base = dict(egress_proxy=proxy, data_dir=str(tmp_path), browser_url="", domain_interval=0.0, fetch_timeout=2.0)
         svc = Service(replace(Settings(), **{**base, **over}))
         made.append(svc)
         return svc

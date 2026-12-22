@@ -22,7 +22,7 @@ CHALLENGE_HEADING = re.compile(
     re.I,
 )
 CHALLENGE_TITLE = re.compile(
-    r"^(?:just a moment\.{0,3}|access denied|attention required!(?:\s*\|\s*cloudflare)?)[.!\s]*$",
+    r"^(?:just a moment\.{0,3}|access denied|client challenge|attention required!(?:\s*\|\s*cloudflare)?)[.!\s]*$",
     re.I,
 )
 # Fast C-speed pre-filter tokens for looks_blocked (all ASCII lowercase):
@@ -32,7 +32,7 @@ CHALLENGE_STRONG_B = tuple(hint.encode("ascii") for hint in CHALLENGE_STRONG_S)
 CHALLENGE_PAIRS_S = (
     ("enable", "javascript"), ("require", "javascript"), ("require", "js"),
     ("checking", "browser"), ("verify", "human"),
-    ("just", "moment"), ("access", "denied"), ("attention", "required"),
+    ("just", "moment"), ("client", "challenge"), ("access", "denied"), ("attention", "required"),
     ("continue", "shopping"),
 )
 CHALLENGE_PAIRS_B = tuple((a.encode("ascii"), b.encode("ascii")) for a, b in CHALLENGE_PAIRS_S)
@@ -166,21 +166,33 @@ def looks_blocked(html: bytes | str, thin: int = 200) -> bool:
     return not truncated and weak and parser.length < thin
 
 
-META_REFRESH = re.compile(r"<meta\b[^>]*\bhttp-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", re.I)
-META_CONTENT = re.compile(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
+JS_PLEA = re.compile(r"(?:enable javascript|requires? (?:javascript|js))(?!(?: enabled)? and cookies)", re.I)
+BOT_CHECK = re.compile(r"captcha|not a robot|security check|unusual traffic|incapsula|\bbots?\b", re.I)
+BOT_SCRIPT = re.compile(r"_incapsula_|awswaf", re.I)
+
+
+def is_challenge(html: bytes | str, thin: int = 200) -> bool:
+    """looks_blocked, minus app pages that only say they need JavaScript: those are not refusals."""
+    if not looks_blocked(html, thin):
+        return False
+    text = decode(html) if isinstance(html, bytes) else html
+    if BOT_SCRIPT.search(text) or looks_blocked(JS_PLEA.sub(" ", text), thin) or (tree := parse_tree(text)) is None:
+        return True
+    return bool(BOT_CHECK.search(" ".join(tree.xpath("//text()[not(parent::script or parent::style)]"))))
+
+
+META_REFRESH = re.compile(r"<meta\b[^<>]*\bhttp-equiv\s*=\s*['\"]?refresh", re.I)
+# Where markup or a script is only shown, or kept for later: a browser would not act on it.
+INERT = "ancestor::template or ancestor::textarea or ancestor::title or ancestor::xmp or ancestor::iframe or ancestor::noembed or ancestor::noframes"
 
 
 def meta_refresh_target(html: str, base_url: str) -> str | None:
     """Target URL of an instant `<meta http-equiv="refresh" content="0..5; url=...">` redirect."""
-    if len(html) > 100_000:
+    if len(html) > 100_000 or not META_REFRESH.search(html) or (tree := parse_tree(html)) is None:
         return None
-    m = META_REFRESH.search(html)
-    if not m:
-        return None
-    cm = META_CONTENT.search(m.group(0))
-    if not cm:
-        return None
-    val = (cm.group(1) or cm.group(2) or cm.group(3) or "").strip()
+    # One in <noscript> counts: it is written for clients like this one.
+    metas = tree.xpath(f"//meta[translate(normalize-space(@http-equiv),'REFSH','refsh')='refresh' and not({INERT})]")
+    val = (metas[0].get("content") or "").strip() if metas else ""
     head, sep, rest = re.split(r"([;,])", val, maxsplit=1) if (";" in val or "," in val) else (val, "", "")
     try:
         delay = float(head.strip())
@@ -193,6 +205,40 @@ def meta_refresh_target(html: str, base_url: str) -> str | None:
         return None
     target = urljoin(base_url, um.group(1).strip())
     return None if target == base_url else target
+
+
+JS_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|//[^\n]*|/\*[\s\S]*?\*/|<!--[^\n]*|-->[^\n]*""")
+JS_GO = re.compile(
+    r"""(?<![\w.$])(?:(?:window|document|self|top)\s*\.\s*)?location(?:\s*\.\s*href)?\s*"""
+    r"""(?:=\s*(["'])([^"'\\\s<>]{1,2000})\1|\.\s*(?:replace|assign)\s*\(\s*(["'])([^"'\\\s<>]{1,2000})\3\s*\))""")
+JS_IGNORED = re.compile(r"""[\s;]+|(["'])use strict\1|\bwindow\s*\.\s*opener\s*=\s*null""")
+# What is left of a script that only redirects, with each redirect as @: at once, on load or from a timer.
+JS_STUB = re.compile(
+    r"""@+|(?:window\.)?onload=FN|(?:window\.)?setTimeout\(FN(?:,\d+)?\)|\(FN\)\(\)|\(FN\(\)\)"""
+    r"""|(?:document|window)\.addEventListener\((["'])(?:DOMContentLoaded|load)\1,FN\)""".replace(
+        "FN", r"(?:function\w*\(\)\{@+\}|\(\)=>(?:@|\{@+\}))"))
+
+
+def js_redirect_target(html: str, base_url: str) -> str | None:
+    """Target of a stub page whose only job is one literal `location = "..."`.
+
+    Scripts that also set a cookie or compute the address are gates or apps, not redirects, and code
+    shown in the page or left in a comment never runs."""
+    if len(html) > 4096 or "location" not in html or "cookie" in html.lower() or (tree := parse_tree(html)) is None:
+        return None
+    if len("".join("".join(tree.xpath("//text()[not(ancestor::script or ancestor::style)]")).split())) > 100:
+        return None
+    scripts = [s.text or "" for s in tree.xpath(f"//script[not(@src) and not(ancestor::noscript or {INERT})]")
+               if (s.get("type") or "text/javascript").strip().lower() in ("text/javascript", "application/javascript", "module")]
+    targets = set()
+    for script in scripts:
+        code = JS_COMMENT.sub(lambda m: m[1] or " ", script)
+        if JS_STUB.fullmatch(JS_IGNORED.sub("", JS_GO.sub("@", code))):
+            targets.update(m[2] or m[4] for m in JS_GO.finditer(code))
+    if len(targets) != 1:
+        return None
+    target = urljoin(base_url, targets.pop())
+    return target if target != base_url and target.startswith(("http://", "https://")) else None
 
 
 # Stop at the next tag opener even if '>' is missing. Check attributes independently
