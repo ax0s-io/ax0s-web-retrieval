@@ -19,7 +19,7 @@ from curl_cffi.requests import exceptions as cx
 
 from .cache import Cache, SingleFlight
 from .config import Settings
-from .ssrf import direct_get
+from .ssrf import direct_get, stop
 from .urls import URLRejected, host_of, normalize, origin_of
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
@@ -230,16 +230,14 @@ class Fetcher:
                             raise URLRejected("malformed redirect") from None
                         kwargs["quote"] = False  # Keep signed redirect queries opaque.
                     finally:
-                        if getattr(response, "quit_now", None) is not None:
-                            response.quit_now.set()
-                        await response.aclose()
+                        await stop(self.session, response)
             return
         response = await self.session.get(url, **kwargs)
         try:
             yield response
         finally:
             try:
-                await response.aclose()
+                await stop(self.session, response)
             except Exception:
                 pass
 

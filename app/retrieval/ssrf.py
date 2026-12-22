@@ -76,6 +76,19 @@ async def _pin(url: str) -> dict:
     return options
 
 
+async def stop(session: AsyncSession, response) -> None:
+    """Close a streamed response, dropping any body still on its way.
+
+    aclose() alone waits for the transfer, so a refused body would keep filling memory. quit_now
+    ends it at the next chunk; removing the handle ends it now, even if no chunk ever comes."""
+    if getattr(response, "quit_now", None) is not None:
+        response.quit_now.set()
+    task = getattr(response, "astream_task", None)
+    if task is not None and not task.done():  # once done, the handle may already serve another request
+        session.acurl.set_result(response.curl)
+    await response.aclose()
+
+
 @asynccontextmanager
 async def direct_get(url: str, *, timeout: float, blocked=None, **kwargs):
     """Own both the DNS cache and the connection pool until the streamed body is consumed."""
@@ -105,7 +118,4 @@ async def direct_get(url: str, *, timeout: float, blocked=None, **kwargs):
                     except ValueError:
                         raise URLRejected("malformed redirect") from None
                 finally:
-                    # aclose waits for the transfer; don't queue an unwanted redirect body.
-                    if response.quit_now is not None:
-                        response.quit_now.set()
-                    await response.aclose()
+                    await stop(session, response)

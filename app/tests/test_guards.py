@@ -1,0 +1,146 @@
+"""Host/Origin, body limits, robots, size caps and egress."""
+
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import SITE, page
+from retrieval import net
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from retrieval import server
+    monkeypatch.setattr(server, "settings", replace(server.settings, data_dir=str(tmp_path), egress_proxy=""))
+    # No lifespan: the guard and validation run before the service is needed.
+    return TestClient(server.app, base_url="http://localhost", raise_server_exceptions=False)
+
+
+@pytest.mark.parametrize("host", ["evil.example", "localhost.evil.example", "127.0.0.1.nip.io", "", "localhost@evil.example"])
+@pytest.mark.parametrize("path", ["/v1/stats", "/mcp", "/health", "/docs"])
+def test_unknown_hosts_are_refused_everywhere(client, host, path):
+    assert client.get(path, headers={"host": host}).status_code == 421
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "http://localhost.evil.example", "http://evil.example:8890", "file://", "http://"])
+@pytest.mark.parametrize("path", ["/v1/read", "/mcp"])
+def test_cross_origin_requests_are_refused(client, origin, path):
+    assert client.post(path, headers={"origin": origin}, json={}).status_code == 403
+
+
+@pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded"])
+def test_simple_cors_content_types_are_not_parsed_as_json(client, ctype):
+    # These need no preflight, so accepting them would allow blind cross-site calls.
+    r = client.post("/v1/read", content=b'{"urls": ["http://a.example/"]}', headers={"content-type": ctype})
+    assert r.status_code == 422
+
+
+def test_preflight_is_not_approved(client):
+    r = client.options("/v1/read", headers={"origin": "null", "access-control-request-method": "POST"})
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_gzip_bomb_is_capped_on_decompressed_bytes(web, svc):
+    import gzip
+    web.add("/gz", gzip.compress(b"a" * 60 * 1024 * 1024), "text/plain", content_encoding="gzip")
+    assert svc().get(SITE + "/gz")["error"]["kind"] == "too_large"
+
+
+def test_redirect_to_an_excluded_host_is_refused_only_inside_its_context(web, svc):
+    import asyncio
+    from retrieval.net import FetchError, restrict_destinations
+    web.add("/r", b"", status=302, location="http://blocked.example/x")
+    web.routes["http://blocked.example/x"] = (200, {"content-type": "text/plain"}, b"other host")
+    s = svc()
+
+    async def limited():
+        with restrict_destinations(lambda u: "blocked.example" in u):
+            try:
+                return (await s.fetcher.get(SITE + "/r")).body
+            except FetchError as e:
+                return e.kind
+
+    async def both():
+        return await asyncio.gather(limited(), s.fetcher.get(SITE + "/r"))
+    kind, open_ = s.run(both())
+    assert kind == "blocked" and open_.body == b"other host"
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1/", "http://[::1]/", "http://2130706433/", "http://localhost/",
+                                 "http://169.254.169.254/latest", "http://[::ffff:10.0.0.1]/", "file:///etc/passwd", "ftp://a.example/",
+                                 "http://user:pw@a.example/"])
+def test_private_and_non_http_urls_never_reach_the_network(web, svc, url):
+    assert svc().get(url)["error"]["kind"] in ("blocked", "invalid_url", "bad_url")
+    assert not web.hits
+
+
+def test_every_tool_labels_its_output_untrusted(web, svc, hits, monkeypatch):
+    s, url = svc(), web.add("/a", page())
+    monkeypatch.setattr(s.searxng, "search", hits(url))
+    outs = [s.run(s.read([url])), s.run(s.extract(url, fields={"t": "h1"})), s.run(s.search(["gardening"]))]
+    assert all("untrusted" in o["notice"].lower() for o in outs)
+
+
+def test_abandoned_reads_release_every_slot(web, svc):
+    # A disconnect does not cancel the shared fetch (by design), so slots free only when it ends.
+    import asyncio
+    web.routes["/slow"] = lambda h: time.sleep(0.5)
+    s = svc(fetch_timeout=1.0)
+
+    async def go():
+        tasks = [asyncio.create_task(s.read([f"http://h{i}.example/slow"])) for i in range(40)]
+        await asyncio.sleep(0.3)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        async with asyncio.timeout(10):
+            while s.fetcher.pending or s.flight.inflight:
+                await asyncio.sleep(0.05)
+        return s.fetcher.pending, s.fetcher.sem._value, len(s.flight.inflight)
+    assert s.run(go()) == (0, 24, 0)
+
+
+def test_an_oversized_body_stops_downloading_once_refused(web, svc):
+    total, sent = 400 * 1024 * 1024, [0]
+
+    def flood(h):
+        h.send_response(200)
+        h.send_header("content-type", "text/html")
+        h.send_header("content-length", str(total))
+        h.end_headers()
+        block = b"x" * 1024 * 1024
+        try:
+            while sent[0] < total:
+                h.wfile.write(block)
+                sent[0] += len(block)
+        except OSError:
+            pass
+    web.routes["/flood"] = flood
+    s = svc()
+    assert s.get(SITE + "/flood")["error"]["kind"] == "too_large"
+    time.sleep(0.2)
+    assert sent[0] < 40 * 1024 * 1024  # the cap is 15 MB
+
+
+@pytest.mark.parametrize("excluding", [False, True], ids=["plain", "with excluded domains"])
+def test_a_host_that_declares_too_much_then_stalls_is_dropped_at_once(web, svc, excluding):
+    def big(h):
+        h.send_response(200)
+        h.send_header("content-type", "text/html")
+        h.send_header("content-length", "99999999")
+        h.end_headers()
+        h.wfile.write(b"x")
+        time.sleep(4)
+    web.routes["/big"] = big
+    web.add("/after", page())
+    s = svc(fetch_concurrency=1)
+
+    async def go():
+        with net.restrict_destinations((lambda u: False) if excluding else None):
+            return await s.read([SITE + "/big"])
+    doc = s.run(go())["results"][0]
+    assert doc["error"]["kind"] == "too_large" and doc["duration_ms"] < 1500
+    assert s.fetcher.sem._value == 1
+    assert s.get(SITE + "/after")["outcome"] == "ok"  # the connection pool still works
