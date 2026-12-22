@@ -4,6 +4,7 @@ import re
 
 from . import content, wiki
 from .content_chunks import SENT_SPLIT, _table_header_end, tokens
+from .content_focus import compact
 from .content_tables import SEP, URL_REQUEST, VINTAGE, _strip_targets, set_intent
 
 # Normalize for scoring only. Display original field names, units and values.
@@ -190,6 +191,8 @@ class SearchFocus:
         return SEP.join([*stock, *extra])
 
     def page(self, text, budget, *, include_lead=False):
+        if len(text) > budget:
+            text = compact(text, self.query)
         if '\n\n' not in text and content._series_header_end(text.split('\n', 4)) is not None:
             return content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
         if len(text) <= budget:

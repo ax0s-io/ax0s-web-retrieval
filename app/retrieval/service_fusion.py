@@ -112,7 +112,8 @@ class FusionMixin:
         return rows
 
     async def _search_fused(self, queries, mode, max_results, time_range, region, backend, fresh,
-                            excerpts, excerpt_chars, excluded, objective):
+                            excerpts, excerpt_chars, policy, objective):
+        excluded = policy.domains
         t0 = time.monotonic()
         combined = " | ".join(queries)
         if any(SECRET.search(q) for q in queries):
@@ -127,15 +128,15 @@ class FusionMixin:
 
         async def branch(i, q):
             key = self._search_cache_key(q, mode, time_range, region, backend, excerpts, excerpt_chars, focus,
-                                         excluded, settings=self.s, max_results=max_results, fused=True)
+                                         policy, settings=self.s, max_results=max_results, fused=True)
 
             def on_batch(rows):
-                reads.offer(scoped(rows, scopes[i]), i if reserve else 0)
+                reads.offer(policy.dated_rows(scoped(rows, scopes[i]), recover=True), i if reserve else 0)
 
             try:
                 return await self._cached_search(key, news, fresh, lambda: self._web_search(
                     q, news, 16, time_range, region, backend, objective=focus, on_batch=on_batch if excerpts else None,
-                    excerpts=excerpts, excerpt_chars=excerpt_chars, excluded=excluded, visible_results=max_results,
+                    excerpts=excerpts, excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy,
                 ))
             finally:
                 if reserve:
@@ -149,6 +150,7 @@ class FusionMixin:
             wiki.index_articles(ready, [r for r in rows if r.get("excerpts") and not _excluded_source(r, excluded)])
 
         if (excerpts and not news and backend != "ddgs" and self.s.wikipedia_fast_path
+                and not policy.dated and not policy.allow
                 and "_search_uncached" not in self.__dict__
                 and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)):
             for q, scope in zip(queries, scopes):
@@ -190,7 +192,8 @@ class FusionMixin:
                 if extra:
                     route.insert(0, {"backend": source, "ms": ms(t0), "results": len(extra)})
             rows = self._combine(combined, focus, rows, wiki_rows, scholar_rows,
-                                 max_results, excerpt_chars, excluded, fused=True)[:max_results]
+                                 max_results, excerpt_chars, excluded, fused=True)
+            rows = policy.dated_rows(rows, recover=excerpts)[:max_results]
             for i, r in enumerate(rows, 1):
                 r["engines"] = list(dict.fromkeys(e.split(":", 1)[-1] for e in r.get("engines") or []))
                 r["rank"] = i

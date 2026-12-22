@@ -21,7 +21,8 @@ NUMERIC_ID = re.compile(r"\b(?:\d+(?:[-./]\d+)+|\d{5,})\b")
 
 
 def tokens(text: str) -> list[str]:
-    return [w for w in WORD.findall(text.lower()) if w not in STOP and len(w) > 1]
+    # Extracted prose escapes identifiers: wait\_for must match wait_for.
+    return [w for w in WORD.findall(text.lower().replace("\\_", "_")) if w not in STOP and len(w) > 1]
 
 
 def _stem(w: str) -> str:
@@ -143,6 +144,7 @@ def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[
     hit = units[best]
     if len(hit) > limit:
         # One very wide cell or run-on sentence: anchor on the actual match.
+        hit = hit.replace("\\_", "_")  # as in tokens()
         low = hit.lower()
         spans = [m.span() for p in phrases if (m := p.search(low))]
         if spans:
@@ -154,7 +156,7 @@ def _focus_window(piece: str, limit: int, score, query: set[str], phrases: list[
         else:
             stems = {_stem(w) for w in query if len(w) >= 6}
             pos = next((m.start() for m in WORD.finditer(low) if m[0] in query or _stem(m[0]) in stems), 0)
-        start = min(len(hit) - limit, max(0, pos - limit // 2))
+        start = max(0, min(len(hit) - limit, pos - limit // 2))
         return hit[start:start + limit]
 
     if end == 3 and len(header) + len(hit) > limit:
