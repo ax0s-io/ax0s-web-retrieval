@@ -892,6 +892,8 @@ class ReadMixin:
             out["backend"] = "browser+scrapling"
             out.update(cached=bool(cached_at), retrieved_at=cached_at or now_iso())
             route.append({"step": "scrapling", "ms": ms(t), "on": "rendered", "matched_fields": sum(bool(v) for v in out["fields"].values())})
+            if not any(out["fields"].values()) and not out.get("tables"):
+                out["warning"] = "nothing matched, even in the rendered page; check the selectors"
             return self._extract_done(url, out, route, start, client)
         except Failure as f:
             return self._extract_done(url, {"error": f.as_dict()}, route, start, client)

@@ -90,8 +90,8 @@ For any deployment reachable beyond localhost, copy `.env.example` to `.env`, ge
 
 [Methods, results and reproduction commands](benchmarks/README.md). The gateway ran without a paid search API, LLM or browser. Track 3 used an external Haiku reader and grader.
 
-- **Article extraction (Scrapinghub, 181 pages, Dec 21, 2026):** Plain-text F1 was **0.9715 (#1/35)** with Markdown links unwrapped, or 0.9178 with links intact. Recall was 0.9821 (#2/14 among extractors with F1 ≥ 0.90). A fresh Trafilatura 2.3.1 run scored 0.9598 with comments disabled. The gaps to archived AutoExtract and `rs_trafilatura` (both 0.9700) were too small to distinguish statistically. Extraction alone ran at 156.7 pages/s on one pinned CPU.
-- **Two blind extraction checks:** WebMainBench (545 pages) scored **0.4513** overall, up from 0.3881, with the largest gains on tables. On WCXB, plain-text F1 was **0.8711** on the 372 test pages absent from development and 0.8599 on all 511, slightly below Trafilatura with comments disabled (0.8714 and 0.8632).
+- **Article extraction (Scrapinghub, 181 pages, Dec 21, 2026):** Plain-text F1 was **0.9716 (#1/35)** with Markdown links unwrapped, or 0.9178 with links intact. Recall was 0.9821 (#2/14 among extractors with F1 ≥ 0.90). A fresh Trafilatura 2.3.1 run scored 0.9598 with comments disabled. The gaps to archived AutoExtract and `rs_trafilatura` (both 0.9700) were too small to distinguish statistically. Extraction alone ran at 156.7 pages/s on one pinned CPU.
+- **Two blind extraction checks:** WebMainBench (545 pages) scored **0.4530** overall, up from 0.3881, with the largest gains on tables. On WCXB, plain-text F1 was **0.8727** on the 372 test pages absent from development and 0.8611 on all 511, level with Trafilatura with comments disabled (0.8714 and 0.8632).
 - **Live scraping (WebCrawlerAPI):** With robots rules on, the Dec 21 run at `1367677` returned 625/867 pages (621/806 on the upstream filtered subset). F1 ranked **#1/8 on each scraper's own successes** (0.6263) but **#6/8 across all 867 URLs** (0.4515, failures scored zero). The checked-in Dec 10 run at `61cfccd` returned 628/867 and scored 0.6282 and 0.4550 respectively.
 - **Search QA (2,182 questions):** The Dec 10 run at `61cfccd` had supported answers on **62.9% of all questions (#7/11)**: 90.9% on SimpleQA Verified, 81.8% on FreshQA and 20.8% on FRAMES. Among answers graded correct, source support ranked #1/11 on SimpleQA (100.0%) and FreshQA (93.9%), but #5/11 pooled (96.96%). The comparison uses November Haiku rereads and regrades, not simultaneous searches.
 
@@ -120,7 +120,7 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-On Dec 22, 2026, 1,615 offline app tests passed, and so did 10 browser tests against real Chrome (`CHROME_TEST=1`, needs Docker). See [validation details](VALIDATION.md).
+On Dec 22, 2026, 1,616 offline app tests passed, and so did 10 browser tests against real Chrome (`CHROME_TEST=1`, needs Docker). See [validation details](VALIDATION.md).
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests

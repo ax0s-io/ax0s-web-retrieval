@@ -167,6 +167,8 @@ def _():
 
 @case("read", "a JavaScript-only page is flagged incomplete with a browser hint (rendering off)")
 def _():
+    if RENDER:
+        raise Skip("render profile is on")
     d = read1("https://quotes.toscrape.com/js/", fresh=True)
     assert d["outcome"] == "incomplete" and "browser" in d["warning"], d
     return d["warning"][:90]
@@ -219,7 +221,7 @@ def _():
 
 @case("extract", "a field that matches nothing stays empty, with a warning")
 def _():
-    _, d = call("/v1/extract", {"url": "https://quotes.toscrape.com/js/", "fresh": True, "fields": {"quotes": ".quote .text"}})
+    _, d = call("/v1/extract", {"url": "https://quotes.toscrape.com/", "fresh": True, "fields": {"quotes": ".no-such-quote .text"}})
     assert d["fields"]["quotes"] == [] and "warning" in d, d
     return d["warning"][:80]
 
@@ -385,6 +387,8 @@ def _():
 
 @case("failure", "robots.txt disallow is honoured")
 def _():
+    if not SETTINGS["respect_robots"]:
+        raise Skip("the robots.txt check is off")
     d = read1("https://www.google.com/search?q=web+retrieval", fresh=True)
     assert err(d) == "robots_disallowed", d
     return "robots_disallowed"
@@ -425,6 +429,8 @@ def _():
 
 @case("concurrency", "requests to one site are paced")
 def _():
+    if SETTINGS["domain_interval"] < 1:
+        raise Skip("pacing is loosened")
     urls = [f"https://quotes.toscrape.com/page/{i}/?wr={secrets.token_hex(3)}" for i in range(1, 7)]
     t = time.time()
     _, d = call("/v1/read", {"urls": urls, "max_chars": 500})
@@ -478,8 +484,9 @@ def main():
     ap.add_argument("-k", help="only cases whose name contains this")
     a = ap.parse_args()
     BASE = a.base.rstrip("/")
-    global RENDER
+    global RENDER, SETTINGS
     s, h = call("/health")
+    SETTINGS = call("/v1/stats")[1]["settings"]
     RENDER = h["backends"].get("browser", {}).get("enabled", True)
     print(f"health {s}: " + ", ".join(f"{k}={'ok' if v['ok'] else 'DOWN'}" for k, v in h["backends"].items()))
     results = []

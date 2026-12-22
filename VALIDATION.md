@@ -3,7 +3,7 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **Offline (Dec 21, 2026):** 1,330 app tests and 21 Track 3 harness tests passed (1,615 app tests on Dec 22). All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
+- **Offline (Dec 21, 2026):** 1,330 app tests and 21 Track 3 harness tests passed (1,616 app tests on Dec 22). All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
 - **Live (Dec 21, 2026):** The running stack passed 42/42 checks in `scripts/validate.py` and 7/7 in `scripts/check-jail.sh`. These checks predate the extraction and search fixes above.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
@@ -27,7 +27,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | headless-shell (Chromium 160) | **optional, disabled by default** | Replaced Crawl4AI on December 21, 2026. On 189 benchmark URLs that plain HTTP could not read, 32 qualified for the browser and 24 became readable. The two peaked at 524 MB (this) and 2,418 MB (Crawl4AI) of memory, 39% and 142% of a core on average; the image is 833 MB instead of 8.18 GB. Crawl4AI in the shipped setup read almost nothing: it pinned IPv6 addresses the container could not reach. |
 | mcp-searxng 2.6.0 | **evaluated, not adopted** | See "Comparison with mcp-searxng" below. |
 
-## Offline unit and fixture tests: 1,615 app tests
+## Offline unit and fixture tests: 1,616 app tests
 
 These run in `app/tests` against a local mock server plus 10 frozen real pages (`tests/fixtures/html`), requiring no internet access:
 
