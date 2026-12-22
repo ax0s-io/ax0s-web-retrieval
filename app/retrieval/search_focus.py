@@ -190,8 +190,9 @@ class SearchFocus:
         return SEP.join([*stock, *extra])
 
     def page(self, text, budget, *, include_lead=False):
-        if len(text) > budget:
-            text = compact(text, self.query)
+        # Keep the targets when they hold the only match, as in "[Download](/acme-2024.pdf)".
+        if len(text) > budget and not set(tokens(self.query)).isdisjoint(tokens(short := compact(text, self.query))):
+            text = short
         if '\n\n' not in text and content._series_header_end(text.split('\n', 4)) is not None:
             return content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
         if len(text) <= budget:

@@ -194,3 +194,9 @@ def test_search_excerpts_spend_their_budget_on_text_instead_of_link_targets():
     out = SearchFocus.for_query("How many kestrel pairs were counted in the survey?").page(text, 900)[0]
     assert "target_path" not in out and len(out) <= 900
     assert sum(f"survey {i}:" in out for i in range(12)) >= 6
+
+
+def test_a_match_that_exists_only_in_a_link_target_is_kept():
+    text = "\n\n".join(["Plain filler sentence about nothing much. " * 6] * 12 + ["[Download PDF](https://example.org/zyxcorp-filing.pdf)"])
+    out, matched, _ = SearchFocus.for_query("zyxcorp").page(text, 900)
+    assert matched and "zyxcorp-filing.pdf" in out

@@ -68,7 +68,10 @@ def _search(data, limit, chars, objective=None, *, refocus=False):
                 row.update(excerpts=[text[:chars]], excerpt_truncated=True)
         return row
 
-    return [dict(q, results=[trim(r, (objective or "").strip() or site_query(q["query"])[1]) for r in q["results"][:limit]]) for q in data["queries"]]
+    def focus_of(q):
+        return (objective or "").strip() or " ".join(site_query(sub)[1] for sub in q.get("queries") or [q["query"]])
+
+    return [dict(q, results=[trim(r, focus_of(q)) for r in q["results"][:limit]]) for q in data["queries"]]
 
 
 def _page(doc, chars):

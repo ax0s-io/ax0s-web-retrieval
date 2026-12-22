@@ -122,3 +122,12 @@ def test_total_cap_focuses_on_the_objective_then_the_query_without_site():
     data = {"notice": "x", "queries": [{"query": "Acme annual report site:acme.example", "results": [{"excerpts": [text]}]}]}
     assert "4 million" in bounded(data, 1000, "CEO compensation")["queries"][0]["results"][0]["excerpts"][0]
     assert "revenue" in bounded(data, 1000)["queries"][0]["results"][0]["excerpts"][0]
+
+
+def test_total_cap_ignores_site_terms_of_fused_queries(monkeypatch):
+    seen = set()
+    monkeypatch.setattr("retrieval.response_budget.focus", lambda text, goal, chars: (seen.add(goal), (text[:chars], True))[1])
+    q = {"query": "acme pay site:acme.example | acme ceo", "queries": ["acme pay site:acme.example", "acme ceo"],
+         "results": [{"excerpts": ["Acme pay. " * 400]}]}
+    bounded({"notice": "x", "queries": [q]}, 1000)
+    assert seen == {"acme pay acme ceo"}
