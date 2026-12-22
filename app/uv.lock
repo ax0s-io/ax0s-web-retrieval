@@ -72,6 +72,8 @@ name = "ax0s-web-retrieval"
 version = "0.2.1"
 source = { virtual = "." }
 dependencies = [
+    { name = "certifi" },
+    { name = "cryptography" },
     { name = "curl-cffi" },
     { name = "ddgs" },
     { name = "fastapi" },
@@ -82,10 +84,13 @@ dependencies = [
     { name = "scrapling" },
     { name = "trafilatura" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "certifi", specifier = "==2026.7.22" },
+    { name = "cryptography", specifier = "==50.0.2" },
     { name = "curl-cffi", specifier = "==0.16.3" },
     { name = "ddgs", specifier = "==9.16.0" },
     { name = "fastapi", specifier = "==0.143.2" },
@@ -96,6 +101,7 @@ requires-dist = [
     { name = "scrapling", specifier = "==0.4.15" },
     { name = "trafilatura", specifier = "==2.3.1" },
     { name = "uvicorn", extras = ["standard"], specifier = "==0.54.0" },
+    { name = "websockets", specifier = "==17.2" },
 ]
 
 [[package]]

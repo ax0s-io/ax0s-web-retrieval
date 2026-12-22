@@ -1,5 +1,5 @@
 """Turning bytes into clean text: native Markdown/JSON/text kept as is, Trafilatura (article) and a
-whole-page Markdown conversion for HTML, pdfium for PDFs, and a small BM25 ranker that keeps only
+whole-page Markdown conversion for HTML, and a small BM25 ranker that keeps only
 the passages relevant to an objective. Functions are synchronous; callers offload unbounded
 CPU work to a worker thread, while looks_blocked uses cheap text scans inline."""
 
@@ -8,7 +8,6 @@ import re
 import threading
 
 import lxml.html
-import pypdfium2 as pdfium
 import trafilatura
 from trafilatura.xpaths import BODY_XPATH
 
@@ -23,20 +22,19 @@ from .content_detection import (
     CHALLENGE_PAIRS_B, CHALLENGE_PAIRS_S, CHALLENGE_HIDDEN, CHALLENGE_SCAN_BYTES, _feed_challenge_prefix,
     _ChallengeSample, _ChallengeFound, _ChallengePage, _has_challenge_hint, looks_blocked, META_REFRESH,
     META_CONTENT, meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
-    _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
+    js_redirect_target, is_challenge, _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
 )
 from .content_embedded import (
     STATE_ASSIGNMENT, ARTICLE_ARRAY_FIELDS, ARTICLE_TYPES, _article_nodes, _article_text,
-    _article_paragraphs, _state_article, _extract_embedded_json,
+    _article_paragraphs, _state_article, _extract_embedded_json, _noscript_body,
 )
 from .content_focus import _FocusRank, focus_with_coverage, _set_excerpt, _rank, _stock_focus, focus
 from .content_formats import (
-    MARKDOWN_TYPES, JSON_TYPES, HTML_TYPES, _delimited_rows, kind_of, decode, decode_html, FENCE,
+    MARKDOWN_TYPES, JSON_TYPES, HTML_TYPES, _delimited_rows, kind_of, decode, decode_html, decode_text, FENCE,
     TABLE_ROW, MONEY, count_prices, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, FRONTMATTER,
     SCHEMA_JSON_BLOCK, MD_NAV_LINK, MD_COOKIE, MD_FEEDBACK, _is_prose_block, _is_link_only_block,
     _is_md_chrome_block, _trim_md_head_before_h1, _trim_md_footer_menu, _clean_native_markdown,
-    markdown_doc, json_doc, HEADING, _heading_matches, headings, plain, section, PDFIUM_LOCK, pdf_doc,
-    _pdf_doc, text_doc,
+    markdown_doc, json_doc, HEADING, _heading_matches, headings, plain, section, text_doc,
 )
 from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
@@ -270,12 +268,37 @@ def _is_catalog(tree, main, og_type: str) -> bool:
             and main.find(".//*[@id='comments']//article") is None)
 
 
+CELL_WRAPPERS = ("ul", "ol", "dl", "li", "dt", "dd", "div", "section", "center", "label", "time")
+
+
+def _inline_cells(table: lxml.html.HtmlElement) -> None:
+    """Trafilatura blanks lists, linked blocks and dates inside cells. Keep their text inline."""
+    wrappers = list(table.iter(*CELL_WRAPPERS))
+    if not wrappers:
+        return
+    lxml.etree.strip_elements(table, "style", with_tail=False)
+    size = len(" ".join(table.text_content().split()))
+    linked = sum(len(" ".join(a.text_content().split())) for a in table.iter("a")) / max(size, 1)
+    if (linked > 0.75 or table.xpath(".//pre|.//form|.//blockquote|.//h1|.//h2|.//h3")
+            or any(len(cell.text_content()) > 1500 for cell in table.iter("td", "th"))):
+        return  # navigation or page layout
+    if linked > 0.4:
+        # It deletes any table that is mostly links. Prefer the facts to their targets.
+        for a in {a for node in wrappers for a in node.iter("a")}:
+            a.drop_tag()
+    for node in wrappers:
+        node.text = " " + (node.text or "")
+        node.tail = " " + (node.tail or "")
+        node.drop_tag()
+
+
 def _prepare_article_tables(tree: lxml.html.HtmlElement) -> None:
     # Trafilatura emits a delimiter row per header (including captions),
     # but none at all for td-only grids. Match the page converter's first row.
     for table in tree.iter("table"):
         if table.get("role") == "presentation" or table.find(".//table") is not None:
             continue
+        _inline_cells(table)
         row = table.find(".//tr")
         if row is None or len(row) < 2:
             continue
@@ -415,7 +438,7 @@ def extract_html(
                 for script in tree.xpath(".//script"):
                     script.drop_tree()
             elif not force_article:
-                embedded = _extract_embedded_json(tree, thin_chars)
+                embedded = _noscript_body(tree, url, thin_chars) or _extract_embedded_json(tree, thin_chars)
         _normalize_article_tree(tree)
         article = _trafilatura_text(tree, url)
     elif retail:

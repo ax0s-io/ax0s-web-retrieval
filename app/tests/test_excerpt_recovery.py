@@ -429,6 +429,20 @@ def test_empty_wiki_batch_gets_one_normal_read_and_api_honors_retry_after():
     assert not wiki.wikipedia_title_from_url(links[0] + "%7COther")
 
 
+def test_unsent_wiki_batch_is_not_counted_as_attempted():
+    async def run():
+        reader = Reader()
+        spent = {url: asyncio.create_task(asyncio.sleep(0, result=doc(url))) for url in URLS}
+        await asyncio.gather(*spent.values())
+        route = []
+        wikis = rows([f"https://en.wikipedia.org/wiki/Topic_{i}" for i in range(3)])
+        await reader._attach_excerpts("Archive", wikis, 900, route, True, prefetched_tasks=spent)
+        assert not reader.calls and route[0]["fetch_starts"] == 12
+        assert route[0]["attempted"] == 0
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("site", [False, True])
 def test_wiki_only_filters_excluded_redirect_before_slicing(tmp_path, monkeypatch, site):
     async def run():

@@ -1,25 +1,36 @@
 """Known sources read through their native representation instead of their HTML page.
 
 Deterministic URL rules, each visible in the route:
-- github.com/<owner>/<repo>/blob/<ref>/<path>  ->  raw.githubusercontent.com (the file itself)
+- github.com/<owner>/<repo>/(blob|raw)/<ref>/<path>  ->  raw.githubusercontent.com (the file itself)
 - github.com/<owner>/<repo>/(issues|pull)/<n>  ->  the public GitHub REST API (issue/PR + comments)
 - arxiv.org/abs/<id>                           ->  arxiv.org/html/<id> when available (falls back cleanly)
 - Google Docs / Slides / Sheets / Drive share URLs  ->  their public HTML/download export URLs
+- github.com/<owner>/<repo>/tree/<ref>/<dir>, /issues, /pulls  ->  the same API (robots.txt closes
+  the /tree/ pages to crawlers and points at the API)
+- PubMed Central articles and PubMed records  ->  NCBI E-utilities (the pages answer with a script check)
+- YouTube videos  ->  the title, channel, date and description the page itself carries
+- DOIs whose publisher refuses us  ->  the DOI registry's record: authors, journal, abstract
+- pages that are gone (opt-in)  ->  the Internet Archive's latest copy
 - StackOverflow / StackExchange question pages  ->  the public StackExchange API (question plus the
   top answers). The HTML pages sit behind a Cloudflare challenge that no plain HTTP client passes.
 """
 
+import asyncio
 import html
 import json
 import re
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import html_to_markdown
+import lxml.etree
+import lxml.html
 
-from .net import Fetcher, FetchError
+from . import public_apis
+from .content_page import page_markdown
+from .net import Fetcher, FetchError, Response
 
-GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$")
+GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)$")
 GITHUB_ISSUE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(issues|pull)/(\d+)/?(?:[?#].*)?$")
 ARXIV_PAPER = re.compile(r"^https?://(?:www\.)?arxiv\.org/abs/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)(?:[?#].*)?$", re.I)
 GDOC = re.compile(r"^https?://docs\.google\.com/document/d/(?!e/)([-\w]+)")
@@ -64,6 +75,8 @@ def rewrite_url(url: str) -> tuple[str, str] | None:
         return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/gviz/tq?tqx=out:html{gid}", "Google Sheet -> HTML export"
     if m := GDRIVE.match(url):
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}", "Google Drive viewer -> direct download"
+    if api := public_apis.dblp_url(url):
+        return api, "dblp record or search -> dblp's API server"
     return None
 
 
@@ -200,3 +213,263 @@ async def _json_api(fetcher: Fetcher, url: str, label: str):
 
 def _unescape(text: str | None) -> str | None:
     return html.unescape(text) if text else text
+
+
+GITHUB_LIST = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(tree/([^/?#]+)(?:/([^?#]*))?|issues|pulls)/?(?:#.*)?$")
+
+
+def github_list_target(url: str) -> tuple | None:
+    """(owner, repo, kind, ref, path) for a directory listing or an unfiltered issue or PR list."""
+    if m := GITHUB_LIST.match(url):
+        kind = m[3] if m[3] in ("issues", "pulls") else "tree"
+        return m[1], m[2], kind, unquote(m[4] or ""), unquote(m[5] or "").strip("/")
+    return None
+
+
+async def github_list(fetcher: Fetcher, owner: str, repo: str, kind: str, ref: str, path: str) -> dict:
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    web = f"https://github.com/{owner}/{repo}"
+    if kind != "tree":
+        items = await _json_api(fetcher, f"{base}/{kind}?state=open&per_page=50", "GitHub API")
+        lines = [
+            f"- [#{i['number']} {i['title']}]({i['html_url']}) - @{(i.get('user') or {}).get('login')}, {(i.get('created_at') or '')[:10]}"
+            + (f", labels: {', '.join(l['name'] for l in i['labels'])}" if i.get("labels") else "")
+            for i in items if kind == "pulls" or "pull_request" not in i
+        ]
+        label = "issues" if kind == "issues" else "pull requests"
+        return {"title": f"{owner}/{repo}: open {label}",
+                "content": f"# {owner}/{repo}: open {label}, newest first\n\n" + ("\n".join(lines) or f"No open {label}.")}
+    items = await _json_api(fetcher, f"{base}/contents/{quote(path)}?ref={quote(ref, safe='')}", "GitHub API")
+    if not isinstance(items, list):  # a file or submodule; let the ordinary route handle it
+        raise FetchError("not a directory", kind="not_found")
+    items.sort(key=lambda i: (i["type"] != "dir", i["name"].lower()))
+    lines = [f"- [{i['name']}{'/' if i['type'] == 'dir' else ''}]({i.get('html_url') or web})"
+             + (f" ({i['size']} bytes)" if i.get("size") else "") for i in items]
+    title = "/".join(filter(None, (f"{owner}/{repo}", path)))
+    parts = [f"# {title} at {ref}", "\n".join(lines)]
+    readme = next((i for i in items if i["type"] == "file" and i["name"].lower() in ("readme.md", "readme.rst", "readme")), None)
+    if readme and readme.get("download_url"):
+        try:
+            r = await fetcher.get(readme["download_url"], timeout=10, retries=0)
+            if r.status == 200:
+                parts.append(f"## {readme['name']}\n\n{r.body.decode('utf-8', 'replace').strip()}")
+        except FetchError:
+            pass  # the listing is what was asked for
+    return {"title": title, "content": "\n\n".join(parts)}
+
+
+# ---- NCBI -----------------------------------------------------------------------------------------
+
+PMC = re.compile(r"^https?://(?:pmc\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov/pmc)/articles/(?:PMC)?(\d+)/?(?:[?#].*)?$", re.I)
+PUBMED = re.compile(r"^https?://(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov/pubmed)/(\d+)/?(?:[?#].*)?$", re.I)
+EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?tool=ax0s-web-retrieval&retmode=xml"
+JATS_TAGS = {"italic": "em", "bold": "strong", "monospace": "code", "list-item": "li", "disp-quote": "blockquote",
+             "graphic": None, "media": None, "object-id": None, "fig": "div", "caption": "div", "table-wrap": "div",
+             "table-wrap-foot": "div", "fn": "p", "label": "strong", "xref": "span", "ext-link": "span", "disp-formula": "div"}
+JATS_TABLE = {"table", "thead", "tbody", "tfoot", "tr", "th", "td", "sup", "sub", "p", "br"}
+
+
+def ncbi_target(url: str) -> tuple[str, str] | None:
+    if m := PMC.match(url):
+        return "pmc", m[1]
+    if m := PUBMED.match(url):
+        return "pubmed", m[1]
+    return None
+
+
+def _words(node) -> str:
+    return " ".join("".join(node.itertext()).split()) if node is not None else ""
+
+
+def _jats_html(node, depth: int = 2) -> lxml.html.HtmlElement:
+    """The journal XML (JATS) as the HTML our page converter already handles."""
+    out = lxml.html.Element("div")
+
+    def convert(src, dst, level):
+        dst.text = src.text
+        for e in src:
+            tag = e.tag if isinstance(e.tag, str) else ""
+            local = tag.rsplit("}", 1)[-1]
+            new = None
+            if tag.startswith("{") and local == "math":
+                new = lxml.html.Element("span")
+                new.text = " ".join("".join(e.itertext()).split())
+            elif local == "tex-math":
+                new = lxml.html.Element("code")
+                new.text = re.sub(r"[\s\S]*\\begin\{document\}|\\end\{document\}[\s\S]*", "", e.text or "").strip()
+            elif local == "alternatives":  # the same figure or formula several times over; keep one
+                new = lxml.html.Element("span")
+                pick = next((c for name in ("table", "tex-math") for c in e if isinstance(c.tag, str) and c.tag.endswith(name)), None)
+                if pick is None:
+                    pick = next((c for c in e if isinstance(c.tag, str) and c.tag.endswith("}math")), None)
+                if pick is not None:
+                    holder = lxml.etree.Element("x")
+                    holder.append(pick)
+                    convert(holder, new, level)
+            elif tag and not (local in JATS_TAGS and JATS_TAGS[local] is None):
+                if local == "title":
+                    new = lxml.html.Element(f"h{min(6, level)}")
+                elif local == "list":
+                    new = lxml.html.Element("ol" if e.get("list-type") == "order" else "ul")
+                else:
+                    new = lxml.html.Element(JATS_TAGS.get(local) or (local if local in JATS_TABLE else "div" if local in ("sec", "abstract", "body", "app") else "span"))
+                for k in ("colspan", "rowspan"):
+                    if e.get(k):
+                        new.set(k, e.get(k))
+                convert(e, new, level + 1 if local == "sec" else level)
+            if new is None:  # keep the text around a dropped element
+                new = lxml.html.Element("span")
+            new.tail = e.tail
+            dst.append(new)
+
+    convert(node, out, depth)
+    return out
+
+
+def _parse_xml(body: bytes):
+    if re.search(rb"<!ENTITY", body[:4096], re.I) or b"\0" in body[:64]:
+        raise FetchError("unexpected XML from the NCBI API", kind="http_error")
+    try:
+        return lxml.etree.fromstring(body, lxml.etree.XMLParser(
+            resolve_entities=False, no_network=True, load_dtd=False, remove_comments=True, remove_pis=True))
+    except lxml.etree.XMLSyntaxError as e:
+        raise FetchError(f"unreadable XML from the NCBI API: {str(e)[:80]}", kind="http_error") from None
+
+
+async def ncbi(fetcher: Fetcher, db: str, uid: str) -> dict:
+    r = await fetcher.get(f"{EUTILS}&db={db}&id={uid}", timeout=15)
+    if r.status != 200:
+        raise FetchError(f"the NCBI API returned HTTP {r.status}", kind="rate_limited" if r.status == 429 else "http_error")
+    try:
+        return await asyncio.to_thread(_pmc_doc if db == "pmc" else _pubmed_doc, r.body, uid)
+    except (AttributeError, ValueError, TypeError, RecursionError) as e:
+        raise FetchError(f"unexpected NCBI record ({type(e).__name__})", kind="http_error") from None
+
+
+def _pmc_doc(body: bytes, uid: str) -> dict:
+    article = _parse_xml(body).find("article")
+    if article is None or article.find("body") is None:
+        raise FetchError("the publisher doesn't share this article's full text through the NCBI API", kind="not_found")
+    front = article.find("front")
+    meta = front.find("article-meta")
+    title = _words(meta.find("title-group/article-title"))
+    names = [" ".join(filter(None, (_words(n.find("given-names")), _words(n.find("surname")))))
+             for n in meta.iterfind("contrib-group/contrib[@contrib-type='author']/name")]
+    dates = [d for d in meta.iterfind("pub-date") if d.findtext("year")]
+    best = max(dates, key=lambda d: (d.find("day") is not None, d.find("month") is not None), default=None)
+    date = "-".join(v.zfill(2) for f in ("year", "month", "day") if (v := best.findtext(f)) and v.isdigit()) if best is not None else None
+    ids = {i.get("pub-id-type"): _words(i) for i in meta.iterfind("article-id")}
+    about = " | ".join(filter(None, (", ".join(names[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else ""),
+                                     _words(front.find("journal-meta/journal-title-group/journal-title")), date,
+                                     f"doi:{ids['doi']}" if ids.get("doi") else "")))
+    parts = [f"# {title}", about]
+    for n, abstract in enumerate(meta.iterfind("abstract")):
+        text = page_markdown(lxml.html.tostring(_jats_html(abstract, 3), encoding="unicode"), "")
+        parts.append(text if text.startswith("#") and n else f"## Abstract\n\n{text}")
+    # Figures keep their captions; reference lists become one line per entry.
+    parts.append(page_markdown(lxml.html.tostring(_jats_html(article.find("body")), encoding="unicode"), ""))
+    refs = [f"{_words(ref.find('label')) or n}. {_words(c)}" for n, ref in enumerate(article.iterfind("back/ref-list//ref"), 1)
+            if (c := next((x for x in ref.iter("mixed-citation", "element-citation")), None)) is not None]
+    if refs:
+        parts.append("## References\n\n" + "\n".join(refs))
+    return {"title": title or None, "author": ", ".join(names[:12]) or None, "published_at": date,
+            "content": "\n\n".join(filter(None, parts)), "final_url": f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{uid}/"}
+
+
+def _pubmed_doc(body: bytes, uid: str) -> dict:
+    root = _parse_xml(body)
+    art = root.find(".//MedlineCitation/Article")
+    if art is None:
+        raise FetchError("PubMed has no such record", kind="not_found")
+    title = _words(art.find("ArticleTitle"))
+    names = [" ".join(filter(None, (a.findtext("ForeName"), a.findtext("LastName")))) or a.findtext("CollectiveName") or ""
+             for a in art.iterfind("AuthorList/Author")]
+    when = art.find("Journal/JournalIssue/PubDate")
+    date = " ".join(e.text or "" for e in when) if when is not None else ""
+    ids = {i.get("IdType"): (i.text or "") for i in root.iterfind(".//PubmedData/ArticleIdList/ArticleId")}
+    abstract = [(f"**{p.get('Label').capitalize()}:** " if p.get("Label") else "") + _words(p) for p in art.iterfind("Abstract/AbstractText")]
+    links = " | ".join(f"{k}: {v}" for k, v in (("PMID", uid), ("doi", ids.get("doi")), ("PMC", ids.get("pmc"))) if v)
+    terms = [_words(m) for m in root.iterfind(".//MeshHeading/DescriptorName")]
+    parts = [f"# {title}", " | ".join(filter(None, (", ".join(filter(None, names)), art.findtext("Journal/Title"), date))), links,
+             "\n\n".join(abstract) or "[This record has no abstract.]", "MeSH terms: " + ", ".join(terms) if terms else ""]
+    return {"title": title or None, "author": ", ".join(filter(None, names[:12])) or None, "published_at": None,
+            "content": "\n\n".join(filter(None, parts)), "final_url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/"}
+
+
+# ---- YouTube --------------------------------------------------------------------------------------
+
+YT_PLAYER = re.compile(r"ytInitialPlayerResponse\s*=\s*(?=\{)")
+
+
+def youtube_doc(url: str, page: str) -> dict | None:
+    """What a watch page says about its video. Captions sit behind robots-disallowed endpoints, so
+    they are never fetched."""
+    p = urlsplit(url)
+    host = (p.hostname or "").removeprefix("www.").removeprefix("m.").removeprefix("music.")
+    if host != "youtu.be" and not (host == "youtube.com" and p.path.startswith(("/watch", "/shorts/", "/live/"))):
+        return None
+    if not (m := YT_PLAYER.search(page)):
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(page, m.end())
+        video, micro = data["videoDetails"], (data.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+        title, seconds = video["title"], int(video.get("lengthSeconds") or 0)
+        facts = [f"Channel: {video.get('author')}", f"Published: {micro['publishDate'][:10]}" if micro.get("publishDate") else "",
+                 f"Length: {seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}" if seconds else "",
+                 f"Views: {int(video['viewCount']):,}" if video.get("viewCount") else ""]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return {"title": title, "author": video.get("author"), "published_at": micro.get("publishDate"),
+            "content": "\n\n".join(filter(None, (f"# {title}", " | ".join(filter(None, facts)), (video.get("shortDescription") or "").strip()))),
+            "warning": "this is the video's description, not its transcript: YouTube's robots.txt disallows the caption endpoints"}
+
+
+# ---- fallbacks ------------------------------------------------------------------------------------
+
+DOI = re.compile(r"/(10\.\d{4,9}/[^?#\s]+)")
+
+
+def doi_of(url: str) -> str | None:
+    """The DOI in a doi.org link or in a publisher's article URL."""
+    if not (m := DOI.search(unquote(urlsplit(url).path))):
+        return None
+    return re.sub(r"(?:/(?:full|pdf|epdf|abstract|html|fulltext|meta)|\.pdf|\.full)?/*$", "", m[1])
+
+
+async def doi_record(fetcher: Fetcher, doi: str) -> dict | None:
+    """The registered metadata of a DOI, through the registry's own content negotiation."""
+    r = await fetcher.get(f"https://doi.org/{quote(doi, safe='/')}", timeout=12,
+                          headers={"Accept": "application/vnd.citationstyles.csl+json"})
+    try:
+        d = json.loads(r.body) if r.status == 200 else None
+        title = d["title"][0] if isinstance(d["title"], list) else d["title"]
+        names = [" ".join(filter(None, (a.get("given"), a.get("family")))) or a.get("literal") or a.get("name") or "" for a in d.get("author") or []]
+        date = "-".join(f"{int(n):02}" for n in ((d.get("issued") or {}).get("date-parts") or [[]])[0] if n)
+        journal = d.get("container-title")
+        journal = journal[0] if isinstance(journal, list) and journal else journal
+        abstract = _md(re.sub(r"<(/?)jats:title>", r"<\1strong>", re.sub(r"<(/?)jats:(?!title)", r"<\1", d.get("abstract") or "")))
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    where = ", ".join(str(v) for v in (journal or d.get("publisher"), f"vol. {d['volume']}" if d.get("volume") else "",
+                                       f"no. {d['issue']}" if d.get("issue") else "", f"pp. {d['page']}" if d.get("page") else "") if v)
+    parts = [f"# {_unescape(title)}", " | ".join(filter(None, (", ".join(filter(None, names)), where, date))), f"doi: https://doi.org/{doi}",
+             f"## Abstract\n\n{abstract}" if abstract else "[The registry has no abstract for this work.]"]
+    return {"title": _unescape(title), "author": ", ".join(filter(None, names[:12])) or None, "published_at": date or None,
+            "content": "\n\n".join(filter(None, parts))}
+
+
+async def archived(fetcher: Fetcher, url: str) -> tuple[Response, str, str] | None:
+    """(original page bytes, capture date, capture URL) of the Internet Archive's latest good copy."""
+    r = await fetcher.get(f"https://archive.org/wayback/available?url={quote(url, safe='')}", timeout=8, retries=0)
+    try:
+        shot = json.loads(r.body)["archived_snapshots"]["closest"]
+        stamp, status = shot["timestamp"], shot["status"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if status != "200" or not re.fullmatch(r"\d{14}", stamp):
+        return None
+    # `id_` asks for the page as captured, without the archive's toolbar and rewritten links.
+    copy = await fetcher.get(f"https://web.archive.org/web/{stamp}id_/{url}", timeout=15, retries=0)
+    if copy.status != 200:
+        return None
+    return copy, f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}", f"https://web.archive.org/web/{stamp}/{url}"

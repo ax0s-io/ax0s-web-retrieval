@@ -480,7 +480,7 @@ def main():
     BASE = a.base.rstrip("/")
     global RENDER
     s, h = call("/health")
-    RENDER = h["backends"].get("crawl4ai", {}).get("enabled", True)
+    RENDER = h["backends"].get("browser", {}).get("enabled", True)
     print(f"health {s}: " + ", ".join(f"{k}={'ok' if v['ok'] else 'DOWN'}" for k, v in h["backends"].items()))
     results = []
     for group, name, fn in CASES:

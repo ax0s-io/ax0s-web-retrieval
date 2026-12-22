@@ -424,6 +424,7 @@ class SearXNG:
         self.engine_sems: dict[str, asyncio.Semaphore] = {
             e: asyncio.Semaphore(ENGINE_CONCURRENCY.get(e, 1)) for e in self.engines
         }
+        self.standby: asyncio.Task | None = None  # the last request that filled in for a failed engine
         self.engine_pace_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.engines}
         self.engine_next: dict[str, float] = {}
         self.soft_errors: dict[str, int] = {}
@@ -561,6 +562,12 @@ class SearXNG:
                     break
         return chosen
 
+    def _yahoo_free(self) -> bool:
+        """Whether a request could start now. A standby task that hasn't reached the slot yet counts as busy."""
+        sem = self.engine_sems.get("yahoo")
+        return (self.verdicts["yahoo"]["ok"] and not (sem and sem.locked()) and (self.standby is None or self.standby.done())
+                and self.engine_next.get("yahoo", 0.0) <= asyncio.get_running_loop().time())
+
     async def _run_engines(self, query: str, chosen: list[str], *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
         """Acquire per-engine concurrency slot, apply brief start pacing, query SearXNG, and update verdicts."""
         async with AsyncExitStack() as stack:
@@ -656,6 +663,7 @@ class SearXNG:
                 return [], errors + ["search: query too long for configured engines"]
         # Yahoo fills a vacancy in parallel, never a spare distilled or serial
         # recovery lane when two distinct non-Yahoo upstream families can serve.
+        standby = "yahoo" in healthy
         primary_pool = [e for e in healthy if e != "yahoo"]
         if not SITE_OP.search(query) and len({ENGINE_FAMILY.get(e, e) for e in primary_pool}) >= 2:
             healthy = primary_pool
@@ -718,6 +726,18 @@ class SearXNG:
                         if len(backend_errors) == len(tasks):
                             raise backend_errors[0]
                         batch, failures = [], [f"searxng: {exc}"]
+                    else:
+                        # An engine that fails or is benched mid-search leaves the same vacancy. Fill it
+                        # only when Yahoo can start now, so its long pacing never delays the answer.
+                        if (task in primary and failures and not batch and standby and "yahoo" not in tried
+                                and self._yahoo_free()):
+                            tried.add("yahoo")
+                            extra = asyncio.create_task(self._run_engines(
+                                primary_query, ["yahoo"], time_range=time_range, language=language, page=page))
+                            self.standby = extra
+                            tasks.append(extra)
+                            primary.add(extra)
+                            pending.add(extra)
                     batch = scoped(batch, scope)
                     batches[task] = (batch, failures)
                     clean = clean_rows(batch, query)
@@ -751,7 +771,7 @@ class SearXNG:
         # healthy engine remains, try it so results stay multi-engine corroborated.
         active_engines = {e for r in rows for e in (r.get("engines") or []) if e}
         single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
-        if (not rows or (live_err and len(rows) < 3) or single_engine_collapse) and len(tried) < len(healthy):
+        if not rows or (live_err and len(rows) < 3) or single_engine_collapse:
             still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
             backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
             if backup:

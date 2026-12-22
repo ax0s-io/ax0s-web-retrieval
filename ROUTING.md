@@ -56,21 +56,29 @@ These rules apply to each URL. A batch never fails because one URL did.
 | 1 | URL is not a public http(s) URL: carries credentials, non-http scheme, literal private/loopback/CGNAT IP, `localhost`, `.internal`, `.local`, or `.ts.net` | Rejected before any network use | `invalid_url` |
 | 2 | `render: always` and rendering is off | Refused | `render_unavailable` |
 | 3 | stackoverflow.com and other StackExchange sites | StackExchange API 2.3 (question plus answers by votes, as Markdown) | `ok`. Falls through to a plain fetch if the API fails |
+| 3a | GitHub `/tree/<ref>/<dir>`, `/issues` and `/pulls` without a query; PubMed Central articles; PubMed records | GitHub REST API; NCBI E-utilities | Same |
+| 3b | YouTube watch page | Title, channel, date and description from the page. Captions are disallowed by robots.txt, so there is no transcript | `ok` with a warning |
 | 4 | `github.com/<owner>/<repo>/blob/<ref>/<path>`, or public Google Docs / Slides / Sheets / Drive share URLs | Rewritten to raw file or public HTML/download export | |
+| 4a | dblp search API or record export on `dblp.org` | Rewritten to `api.dblp.org`, dblp's server for programs | |
 | 5 | `robots.txt` disallows us (token `web-retrieval`) | Not fetched | `robots_disallowed` |
+| 5a | arXiv `/api/query`, Zenodo `/api/records`, dblp's API, PyPI `/pypi/<name>/json` | Exempt from row 5: these APIs are published for programs. Called under our own name, one request at a time, at least 3 / 2 / 1 / 1 s apart | |
 | 6 | Fetch goes through Smokescreen. Sends `Accept: text/markdown` first, no cookies, follows at most 8 redirects, checks every hop | | |
 | 6a | Destination resolves to a non-public address (directly, after a redirect, or after DNS rebinding) | Refused by Smokescreen | `blocked` |
-| 6b | DNS failure, timeout, or site unreachable | Not retried if it timed out. Other failures get at most one retry | `dns` / `timeout` / `unreachable` |
+| 6b | Server omits its intermediate certificate | Fetched from the address in the certificate, verified for this host against the public roots, then retried. Any other certificate error stays an error | `ok` / `tls` |
+| 6b2 | DNS failure, timeout, or site unreachable | Not retried if it timed out. Other failures get at most one retry | `dns` / `timeout` / `unreachable` |
 | 6c | 429, or 5xx with `Retry-After` <= 15 s | One retry after the wait | |
 | 6d | 429 with a longer wait, or still 429 | Wait is returned to the caller; we do not sleep it | `rate_limited`, `retry_after_s` |
 | 6e | 404 / 410 | Cached for 5 min (`error_ttl = 300`) | `not_found` |
-| 6f | 401 / 403 / challenge page (Cloudflare, Akamai, captcha) | Rendered if rendering is on; otherwise caller is pointed at a browser | `needs_browser` / `access_denied` |
-| 6g | Body larger than 15 MB | Stopped mid-download | `too_large` |
+| 6f | 401 / 403 / challenge page (Cloudflare, Akamai, captcha) | Never rendered. If the URL holds a DOI, the DOI registry's record (authors, journal, abstract) comes back instead, marked **`incomplete`** | `needs_browser` / `access_denied` |
+| 6f2 | Page gone or host down (6b2, 6e, 5xx), `ARCHIVE_FALLBACK=true`, and no query string in the URL | Internet Archive's latest copy, with `archived_at` and a warning | `ok` |
+| 6g | Body larger than 15 MB (64 MB for PDFs) | Stopped mid-download | `too_large` |
 | 6h | More than 128 fetches waiting (`max_pending = 128`) | Fails fast | `busy` |
-| 7 | Body starts with `%PDF-` (whatever the header says) | pdfium text, with `[page N]` markers | `ok`. **`incomplete`** with a warning if there is no text layer (scanned) |
+| 7 | Body starts with `%PDF-` (whatever the header says) | pdfium text, with `[page N]` markers, in a child process capped at 512 MB and 10 s (30 s for large files) | `ok`. **`incomplete`** with the pages read so far if it hits a cap, `timeout` / `too_large` if there are none |
+| 7a | PDF with no text layer (scanned), direct reads only | Local OCR (English) of the first 20 pages, at most 45 s | `ok` with a warning if every page was read, else **`incomplete`** |
+| 7b | DOCX, XLSX, PPTX, EPUB, Jupyter notebooks | Converted to Markdown in the same kind of child process | `ok` |
 | 8 | Labelled PDF, but bytes are not a PDF | | `malformed_content` |
 | 9 | Markdown, JSON, CSV/TSV, plain text, or untyped body that decodes as text | Kept as structured text (JSON pretty-printed; CSV/TSV rows preserved intact) | `ok` |
-| 10 | Images, archives, other binaries | | `unsupported_content` |
+| 10 | Images, other archives, other binaries | | `unsupported_content` |
 | 11 | HTML | Article-vs-page choice below | `ok` |
 | 12 | HTML with under 200 chars of text plus marks of a JavaScript app (empty app mount, `<noscript>` plea, heavy inline script, or many script tags) | Rendered if rendering is on, otherwise flagged | **`incomplete`** + browser hint |
 | 13 | HTML with under 200 chars of text and no such marks (short FAQ, example.com) | Short counts as complete | `ok` |

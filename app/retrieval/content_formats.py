@@ -4,11 +4,11 @@ import codecs
 import csv
 import json
 import re
-import threading
 from email.message import Message
 
-import pypdfium2 as pdfium
 import trafilatura
+
+from .content_documents import is_notebook, zip_kind
 
 
 MARKDOWN_TYPES = ("text/markdown", "text/x-markdown")
@@ -32,6 +32,12 @@ def _delimited_rows(lines: list[str]) -> bool:
     return False
 
 
+# Plain text formats whose registered type doesn't start with text/.
+PLAIN_TYPES = frozenset(f"application/{t}" for t in (
+    "csv", "x-bibtex", "x-research-info-systems", "n-triples", "yaml", "x-yaml", "toml", "x-tex", "sql",
+))
+
+
 def kind_of(content_type: str, body: bytes, url: str) -> str:
     """What the bytes are. Magic bytes beat the label: a PDF served as octet-stream is a PDF, and
     an error page or JSON served as application/pdf is not."""
@@ -39,6 +45,8 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
     head = body[:1024].lstrip().lower()
     if body[:5] == b"%PDF-":
         return "pdf"
+    if body[:4] == b"PK\x03\x04":
+        return zip_kind(body) or "binary"
     # XHTML can arrive as generic XML with a declaration before its root tag.
     if head.startswith(b"<?xml "):
         head = head.partition(b"?>")[2].lstrip()
@@ -46,9 +54,11 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
         return "html"
     if ct in MARKDOWN_TYPES:
         return "markdown"
+    if is_notebook(body):
+        return "notebook"
     if ct in JSON_TYPES or ct.endswith("+json"):
         return "json"
-    if ct == "application/csv":
+    if ct in PLAIN_TYPES:
         return "binary" if b"\0" in body[:8192] else "text"
     if ct == "application/vnd.ms-excel":
         # Excel labels both text exports and binary workbooks with the same MIME type.
@@ -105,6 +115,16 @@ def web_codec(label: str) -> str | None:
         return WEB_CODECS.get(codecs.lookup(label).name)
     except (LookupError, UnicodeError, ValueError):
         return None
+
+
+def decode_text(body: bytes, content_type: str = "") -> str:
+    """Plain text has no <meta charset>: a byte-order mark, then valid UTF-8, then the HTTP label, then detection."""
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return body.decode("utf-16", "replace")
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return decode_html(body, content_type or "text/plain")
 
 
 def decode_html(body: bytes | str, content_type: str = "") -> str:
@@ -296,15 +316,15 @@ def _clean_native_markdown(text: str) -> str:
     return cleaned if len(cleaned) >= max(100, int(len(body) * 0.20)) else body
 
 
-def markdown_doc(body: bytes) -> dict:
-    raw = decode(body).strip()
+def markdown_doc(body: bytes, content_type: str = "") -> dict:
+    raw = decode_text(body, content_type).strip()
     m = re.search(r"^#\s+(.+)$", raw[:5000], re.M) or re.search(r"^title:\s*(.+)$", raw[:2000], re.M)
     title = m.group(1).strip().strip('"\'') if m else None
     return {"title": title, "content": _clean_native_markdown(raw)}
 
 
-def json_doc(body: bytes) -> dict:
-    text = decode(body)
+def json_doc(body: bytes, content_type: str = "") -> dict:
+    text = decode_text(body, content_type)
     try:
         text = json.dumps(json.loads(text), indent=1, ensure_ascii=False)
     except ValueError:
@@ -357,45 +377,5 @@ def section(text: str, name: str) -> str | None:
 
 # PDFium is not thread-safe, even for independent documents. Include construction,
 # text extraction and native-object teardown in the same process-wide critical section.
-PDFIUM_LOCK = threading.Lock()
-
-
-def pdf_doc(body: bytes, max_pages: int = 300) -> dict:
-    with PDFIUM_LOCK:
-        return _pdf_doc(body, max_pages)
-
-
-def _pdf_doc(body: bytes, max_pages: int) -> dict:
-    pdf = pdfium.PdfDocument(body)
-    try:
-        meta = pdf.get_metadata_dict() or {}
-        pages = []
-        for i in range(min(len(pdf), max_pages)):
-            page = pdf[i]
-            try:
-                textpage = page.get_textpage()
-                try:
-                    text = textpage.get_text_bounded().replace("\r\n", "\n").replace("\r", "\n").strip()
-                finally:
-                    textpage.close()
-                if text:
-                    pages.append(f"[page {i + 1}]\n{text}")
-            finally:
-                page.close()
-        total = len(pdf)
-    finally:
-        pdf.close()
-    content = "\n\n".join(pages)
-    if pages and total > max_pages:
-        content += f"\n\n[stopped after {max_pages} of {total} pages]"
-    return {
-        "title": (meta.get("Title") or "").strip() or None,
-        "author": (meta.get("Author") or "").strip() or None,
-        "published_at": None,
-        "content": content,
-        "pages": total,
-    }
-
-
-def text_doc(body: bytes) -> dict:
-    return {"title": None, "content": decode(body).strip()}
+def text_doc(body: bytes, content_type: str = "") -> dict:
+    return {"title": None, "content": decode_text(body, content_type).strip()}

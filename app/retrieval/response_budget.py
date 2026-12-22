@@ -4,9 +4,16 @@ import json
 import re
 
 from .content import focus
-from .excerpts import _QUALIFIER
+from .search import site_query
 
 
+# Where a note starts, not where one is referenced: inline `[^1]`, table daggers and `* ` bullets are
+# ordinary text. Footnote definitions are left out because they are usually a long reference list.
+_NOTE = re.compile(
+    r"^[ \t]*(?:[†‡]|\\\*)[ \t]*\w"
+    r"|(?:^[ \t]*|(?<=[.!?]\s))\*{0,2}(?:notes?|exceptions?|scope|corrections?|warnings?|errata)\s*:",
+    re.IGNORECASE | re.MULTILINE,
+)
 _JSON = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 
@@ -19,19 +26,19 @@ def _fits(data, budget):
     return True
 
 
+def focus_of(q, objective):
+    """What a result's passages should be about; a fused result answers several queries."""
+    return (objective or "").strip() or " ".join(site_query(sub)[1] for sub in q.get("queries") or [q["query"]])
+
+
 def cap_passages(row, chars, objective):
     """Limit the joined passages, reserving whole explicit notes ahead of prose."""
     text = "\n".join(row.get("excerpts") or ())
     if len(text) <= chars:
         return
     row["excerpt_truncated"] = True
-    notes = []
-    if _QUALIFIER.search(text):
-        # Keep the entire paragraph for multi-line qualifications. Asterisks
-        # starting an ordinary list are handled by the normal passage packer.
-        for part in re.split(r"\n\s*\n(?=\S)", text):
-            if (m := _QUALIFIER.search(part)) and not m[0].strip().startswith("* "):
-                notes.append(part[m.start():].strip())
+    # Keep the rest of the paragraph for multi-line qualifications.
+    notes = [part[m.start():].strip() for part in re.split(r"\n\s*\n(?=\S)", text) if (m := _NOTE.search(part))]
     piece, matched = focus(text, objective, chars)
     missing = [note for note in notes if note not in piece]
     if missing:
@@ -52,13 +59,13 @@ def cap_passages(row, chars, objective):
         row.update(excerpts=[piece], excerpt_matched=matched)
 
 
-def _search(data, limit, chars, *, refocus=False):
-    def trim(row, objective):
+def _search(data, limit, chars, objective=None, *, refocus=False):
+    def trim(row, focus_on):
         row = dict(row)
         if row.get("snippet"):
             row["snippet"] = row["snippet"][:chars]
         if refocus:
-            cap_passages(row, chars, objective)
+            cap_passages(row, chars, focus_on)
         elif row.get("excerpts"):
             # Cheap sizing probe. Only refocus once the allocation is known.
             text = "\n".join(row["excerpts"])
@@ -66,7 +73,7 @@ def _search(data, limit, chars, *, refocus=False):
                 row.update(excerpts=[text[:chars]], excerpt_truncated=True)
         return row
 
-    return [dict(q, results=[trim(r, q["query"]) for r in q["results"][:limit]]) for q in data["queries"]]
+    return [dict(q, results=[trim(r, focus_of(q, objective)) for r in q["results"][:limit]]) for q in data["queries"]]
 
 
 def _page(doc, chars):
@@ -80,7 +87,7 @@ def _page(doc, chars):
     return doc
 
 
-def bounded(data, budget):
+def bounded(data, budget, objective=None):
     """Fit all queries/pages fairly. Never clip URLs, status, errors, extracted values or cells."""
     if budget is None or _fits(data, budget):
         return data
@@ -115,7 +122,7 @@ def bounded(data, budget):
     if best is not None and "queries" in data:
         # Refocused text can have more JSON escapes than the sizing prefix.
         while hi > 0:
-            candidate = dict(base, queries=_search(data, limit, hi, refocus=True))
+            candidate = dict(base, queries=_search(data, limit, hi, objective, refocus=True))
             if _fits(candidate, budget):
                 return candidate
             hi //= 2

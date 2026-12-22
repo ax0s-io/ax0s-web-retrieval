@@ -11,10 +11,12 @@ class Settings:
     # searches. Several independent upstreams, so one engine's CAPTCHA or rate limit can't fail a
     # query, and queries fan out across distinct families with per-engine pacing.
     searxng_text_engines: str = "duckduckgo web,yandex,yahoo"
-    # Optional browser rendering (the compose `render` profile). Empty = off: pages that need
-    # JavaScript or a browser session come back as `needs_browser` for the agent's own browser.
-    crawl4ai_url: str = ""
-    crawl4ai_api_token: str = ""
+    # Optional browser rendering (the compose `render` profile): the DevTools address of a headless
+    # Chromium. Empty = off: pages that need JavaScript come back `incomplete`, for the agent's own browser.
+    browser_url: str = ""
+    # Optional: when a page is gone or its host is down, read the Internet Archive's latest copy and
+    # say so. Off by default because it tells archive.org which dead URLs are being read.
+    archive_fallback: bool = False
     # Every outbound fetch of a user-supplied URL goes through this proxy (smokescreen), which
     # refuses private, loopback, link-local, CGNAT (tailnet) and other non-public addresses.
     egress_proxy: str = "http://smokescreen:4750"
@@ -58,9 +60,10 @@ class Settings:
     # Timeouts, seconds.
     search_timeout: float = 8.0
     fetch_timeout: float = 20.0
-    render_timeout: float = 60.0
+    render_timeout: float = 30.0
 
     max_bytes: int = 15 * 1024 * 1024
+    pdf_max_bytes: int = 64 * 1024 * 1024
     max_urls: int = 20
     max_queries: int = 8
     max_chars: int = 40_000
