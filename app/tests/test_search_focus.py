@@ -183,3 +183,14 @@ def test_cold_warm_and_no_store_skip_shared_focus_lru(tmp_path, monkeypatch):
             await svc.close()
 
     asyncio.run(run())
+
+
+def test_search_excerpts_spend_their_budget_on_text_instead_of_link_targets():
+    def link(i):
+        return f"[area {i}](https://example.org/wiki/a_rather_long_target_path_that_says_nothing_{i})"
+
+    text = "\n\n".join(f"Kestrel pairs were counted in {link(i)}, {link(i + 50)} and {link(i + 90)} during survey {i}: {i}00 birds."
+                       for i in range(12))
+    out = SearchFocus.for_query("How many kestrel pairs were counted in the survey?").page(text, 900)[0]
+    assert "target_path" not in out and len(out) <= 900
+    assert sum(f"survey {i}:" in out for i in range(12)) >= 6
