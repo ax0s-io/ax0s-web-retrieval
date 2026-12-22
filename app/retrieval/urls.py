@@ -8,7 +8,7 @@ form for caching and deduplication.
 
 import ipaddress
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 TRACKING = re.compile(
     r"^(utm_[a-z_]+|gclid|dclid|fbclid|msclkid|yclid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref_src|si)$",
@@ -50,8 +50,10 @@ def normalize(url: str, *, redirect: bool = False) -> str:
     netloc = f"[{host}]" if ":" in host else host
     if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
         netloc += f":{port}"
-    query = parts.query if redirect else urlencode(
-        [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not TRACKING.match(k)]
+    # Leave the rest of the query as written: %E9 is not UTF-8, and `?raw` is not `?raw=`.
+    query = parts.query if redirect else "&".join(
+        quote(p, safe="!$%'()*+,-./:;=?@_~") for p in parts.query.split("&")
+        if p and not TRACKING.match(unquote_plus(p.partition("=")[0]))
     )
     return urlunsplit((scheme, netloc, parts.path or "/", query, ""))
 

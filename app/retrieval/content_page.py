@@ -71,6 +71,9 @@ def _script_json(raw: str):
         return None
 
 
+ARTICLE_TYPE = re.compile(r"Article\b|BlogPosting\b|Report\b")
+
+
 def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     """Fast metadata extraction directly from a parsed lxml tree (~0.3ms vs ~28ms for htmldate)."""
     title = author = date = sitename = desc = canonical = None
@@ -97,31 +100,30 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
             break
 
     if not date or not author:
+        nodes = []
         for sc in tree.xpath(".//script[@type='application/ld+json']"):
             raw = (sc.text or "").strip()
             if not raw or len(raw) > 200_000:
                 continue
             data = _script_json(raw)
-            stack = data if isinstance(data, list) else [data]
-            while stack:
-                obj = stack.pop()
-                if not isinstance(obj, dict):
-                    continue
-                if isinstance(obj.get("@graph"), list):
-                    stack.extend(obj["@graph"])
-                if not date:
-                    for dk in ("datePublished", "dateCreated", "uploadDate"):
-                        if isinstance(obj.get(dk), str) and (m := DATE_ISO.search(obj[dk])):
-                            date = m.group(1)
-                            break
-                if not author and "author" in obj:
-                    a = obj["author"]
-                    if isinstance(a, list) and a:
-                        a = a[0]
-                    if isinstance(a, dict) and isinstance(a.get("name"), str):
-                        author = a["name"].strip() or None
-                    elif isinstance(a, str):
-                        author = a.strip() or None
+            for obj in data if isinstance(data, list) else [data]:
+                if isinstance(obj, dict):
+                    nodes += [obj, *(obj["@graph"] if isinstance(obj.get("@graph"), list) else ())]
+        # The page's own article first, then document order: a related video has dates and authors too.
+        for obj in sorted((n for n in nodes if isinstance(n, dict)), key=lambda n: not ARTICLE_TYPE.search(str(n.get("@type")))):
+            if not date:
+                for dk in ("datePublished", "dateCreated", "uploadDate"):
+                    if isinstance(obj.get(dk), str) and (m := DATE_ISO.search(obj[dk])):
+                        date = m.group(1)
+                        break
+            if not author and "author" in obj:
+                a = obj["author"]
+                if isinstance(a, list) and a:
+                    a = a[0]
+                if isinstance(a, dict) and isinstance(a.get("name"), str):
+                    author = a["name"].strip() or None
+                elif isinstance(a, str):
+                    author = a.strip() or None
 
     if not date:
         # An inline date can describe a historical event rather than publication.
@@ -133,7 +135,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
             if "pubdate" in t.attrib or key in META_DATE_KEYS:
                 date = m.group(1)
                 break
-            if not key and not header_date and t.xpath("ancestor::header"):
+            if not key and not header_date and t.xpath("ancestor::header[ancestor::article or ancestor::main]"):
                 header_date = m.group(1)
         date = date or header_date
 

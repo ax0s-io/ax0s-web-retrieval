@@ -252,7 +252,7 @@ def test_access_wall_prefilter_matches_original():
 
 
 def test_native_markdown_frozen_parity():
-    # SHA-256 of the ordered per-body digests from 95de564. The optional external
+    # SHA-256 of the ordered per-body digests from 95de564, plus indentation kept in code blocks. The optional external
     # public panel uses the benchmark's key order; it contains no Track 1 inputs.
     root = Path(__file__).parent / "fixtures" / "html"
     urls = json.loads((root / "urls.json").read_text())
@@ -266,14 +266,14 @@ def test_native_markdown_frozen_parity():
             hashes.update(hashlib.sha256(cleaned.encode()).digest())
         return hashes.hexdigest()
 
-    assert fingerprint(frozen) == "712b49ad03e39dc327f64a415ce4441418a7b2a94d495e18f2bcaf1d7ca9248a"
+    assert fingerprint(frozen) == "b19dc09d4177935910cd95b313ccd7ec0f2479d9b6673696e2a2a1cc8be31b57"
     if panel := os.getenv("RETRIEVAL_REAL_PANEL"):
         paths = {f"{group}/{p.stem}": p for group in ("w2_real_extraction", "w3_clean_focus")
                  for p in (Path(panel) / group / "public").glob("*.html") if not p.stem.endswith("-robots")}
         keys = sorted(paths, key=lambda k: hashlib.sha256(k.encode()).digest())[:36]
         assert len(keys) == 36
         pages = [(paths[k].read_bytes(), json.loads(paths[k].with_suffix(".json").read_text())["url"]) for k in keys]
-        assert fingerprint(pages) == "b1c73124ecefeeb6b07cd1a145abe7b4d073e4c9cedfef778980d255b53d68fc"
+        assert fingerprint(pages) == "c5c663fb3153d300e303202c663218f044c24087d3965d260e1353e05ffb6f51"
 
 
 def test_mcp_compact_keeps_native_quota_and_source(svc, monkeypatch):

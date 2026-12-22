@@ -88,7 +88,7 @@ def _paper_url(url: str) -> str | None:
         return None
 
 
-def _add_paper(out, backend, url, canon, title, meta, abstract, year=None):
+def _add_paper(out, backend, url, canon, title, meta, abstract):
     body = f"{meta}\n{abstract}".strip() if abstract else meta
     if not body:
         return
@@ -98,7 +98,7 @@ def _add_paper(out, backend, url, canon, title, meta, abstract, year=None):
         "title": title,
         "snippet": body[:320],
         "source": host_of(canon).removeprefix("www."),
-        "published_at": f"{year}-01-01T00:00:00+00:00" if year else None,
+        "published_at": None,  # these APIs mostly know the year, which `meta` shows; January 1 would be made up
         "backend": backend,
         "engines": [backend],
         "excerpts": [body] if abstract else [],
@@ -129,7 +129,7 @@ async def _query_openalex(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
         cited = w.get("cited_by_count")
         abstract = _decode_inverted_abstract(w.get("abstract_inverted_index")).strip()
         meta = " | ".join(p for p in [authors_s, venue, str(year) if year else "", f"cited {cited}" if cited is not None else ""] if p)
-        _add_paper(out, "openalex", raw_url, canon, title, meta, abstract, year)
+        _add_paper(out, "openalex", raw_url, canon, title, meta, abstract)
     return out
 
 
@@ -163,7 +163,7 @@ async def _query_crossref(fetcher: Fetcher, clean_q: str, timeout: float) -> lis
                 str(year) if year else "",
             ] if p
         )
-        _add_paper(out, "crossref", raw_url, canon, title, meta, abstract, year)
+        _add_paper(out, "crossref", raw_url, canon, title, meta, abstract)
     return out
 
 

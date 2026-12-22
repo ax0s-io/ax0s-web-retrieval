@@ -201,6 +201,9 @@ class SourcePolicy(NamedTuple):
             raise BadRequest("use time_range or exact dates, not both")
         if include and len(include) > 50:
             raise BadRequest("at most 50 include_domains")
+        if exclude and len(exclude) > 200:
+            raise BadRequest("at most 200 exclude_domains")
+        check_length("domain", *(include or ()), *(exclude or ()))
         allow = set()
         for value in include or ():
             try:
@@ -320,6 +323,16 @@ def ms(start: float) -> int:
 
 class BadRequest(ValueError):
     pass
+
+
+# Several times the longest seen in 14 days of agent use: query 312, objective 384, section 70, URL 292, selector 182.
+MAX_CHARS = {"query": 2000, "objective": 4000, "section": 1000, "URL": 8192, "selector": 2000, "field name": 200, "domain": 300}
+
+
+def check_length(name: str, *texts: str | None) -> None:
+    for text in texts:
+        if text and len(text) > MAX_CHARS[name]:
+            raise BadRequest(f"{name} is {len(text):,} characters long; the limit is {MAX_CHARS[name]:,}")
 
 
 class Failure(Exception):

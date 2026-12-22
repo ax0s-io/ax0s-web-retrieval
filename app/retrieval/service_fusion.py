@@ -6,7 +6,7 @@ import time
 
 from . import scholar, wiki
 from .search import CODE_QUERY, SITE_OP, SiteScope, clean_rows, merge_rrf, result as search_result, scoped, site_query
-from .service_common import SECRET, _can_append_wiki, _domain_excluded, _excluded_source, _is_direct_file_site_target, ms
+from .service_common import SECRET, _can_append_wiki, _domain_excluded, _excluded_source, _is_direct_file_site_target, log, ms
 from .service_excerpts import Speculation
 from .urls import host_of, search_key
 
@@ -165,10 +165,14 @@ class FusionMixin:
         try:
             results = await asyncio.gather(*web, return_exceptions=True)
             rows, route = [], []
-            outcomes, errors = set(), []
+            outcomes, errors, searched = set(), [], []
             for i, result in enumerate(results):
                 if not isinstance(result, dict):
+                    log.error("search branch failed", exc_info=result)
+                    outcomes.add("failed")
+                    errors.append({"kind": "internal_error", "message": f"{type(result).__name__}: {str(result)[:160]}"})
                     continue
+                searched.append(result["searched_at"])
                 outcomes.add(result.get("outcome") or "failed")
                 if result.get("error"):
                     errors.append(result["error"])
@@ -207,6 +211,8 @@ class FusionMixin:
             else:
                 outcome = "failed" if "failed" in outcomes and not outcomes.intersection(("ok", "empty")) else "empty"
             out = {"query": combined, "queries": queries, "outcome": outcome, "results": rows, "route": route, "cached": False}
+            if searched:
+                out["searched_at"] = min(searched)
             if not rows and errors:
                 out["error"] = errors[0]
             return out

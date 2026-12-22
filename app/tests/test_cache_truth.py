@@ -33,6 +33,35 @@ def test_page_view_belongs_to_the_same_snapshot_as_its_metadata(web, svc, monkey
     assert ("version 1" in view["content"]) == (view["retrieved_at"] == auto["retrieved_at"])
 
 
+@pytest.mark.parametrize("first, second", [("article", "auto"), ("auto", "article")])
+def test_a_fresh_read_replaces_every_view_of_the_page(web, svc, first, second):
+    url, s = web.add("/v", versioned), svc()
+    s.get(url, format=first)
+    s.get(url, format=second, fresh=True)
+    assert "version 2" in s.get(url, format=second)["content"] and "version 1" not in s.get(url, format=first)["content"]
+
+
+def test_a_rendered_article_is_not_mixed_up_with_the_http_one(web, svc, monkeypatch):
+    url, s, renders = web.add("/v", page()), svc(), []
+
+    class Browser:
+        async def render(self, url):
+            renders.append(url)
+            return {"html": page("<p>From the browser.</p>").decode(), "final_url": url, "status": 200, "title": "T"}
+
+        async def close(self):
+            pass
+    s.renderer = Browser()
+    s.get(url, format="article")
+    s.get(url, format="page")
+    for _ in range(3):
+        assert "From the browser" in s.get(url, format="article", render="always")["content"]
+    assert len(renders) == 1
+    assert "From the browser" in s.get(url, render="always")["content"]
+    web.routes.clear()
+    assert "From the browser" in s.get(url, format="article")["content"]
+
+
 def test_extract_reports_when_the_page_was_really_fetched(web, svc, monkeypatch):
     url, s = web.add("/a", page()), svc()
     monkeypatch.setattr("retrieval.service_read.now_iso", lambda: "2026-01-01T00:00:00+00:00")
@@ -64,3 +93,58 @@ def test_cache_keys_separate_url_fragments_paths_and_case(svc):
     s = svc()
     keys = [s._canon(SITE + p) for p in ("/A", "/a", "/a/", "/a?x=1", "/a?x=2", "/a%2Fb", "/a/b")]
     assert len(set(keys)) == len(keys)
+
+
+def test_one_crashing_query_does_not_fail_the_batch(web, svc, hits, monkeypatch):
+    s, good = svc(), hits(SITE + "/a")
+
+    async def search(query, **kw):
+        if "bad" in query:
+            raise ValueError("year 56728 is out of range")  # what iso_date raises for a millisecond timestamp
+        return await good(query)
+    monkeypatch.setattr(s.searxng, "search", search)
+    assert [q["outcome"] for q in s.run(s.search(["good query", "bad query"]))["queries"]] == ["ok", "failed"]
+
+
+def test_a_fused_search_whose_branches_crash_is_failed_not_empty(web, svc, hits, monkeypatch):
+    s = svc()
+    monkeypatch.setattr(s.searxng, "search", hits(exc=ValueError("boom")))
+    assert s.run(s.search(["first query", "second query"], fuse=True))["queries"][0]["outcome"] == "failed"
+
+
+def test_extra_queries_are_an_error_like_extra_urls(svc, hits, monkeypatch):
+    from retrieval.service import BadRequest
+    s = svc()
+    monkeypatch.setattr(s.searxng, "search", hits(SITE + "/a"))
+    with pytest.raises(BadRequest):
+        s.run(s.search([f"query number {i}" for i in range(9)]))
+
+
+def test_offset_is_honoured_or_refused_when_an_objective_is_given(web, svc):
+    text = "\n\n".join(f"gardening tomatoes paragraph {i} " + "filler words " * 40 for i in range(60))
+    url, s = web.add("/o", text.encode(), "text/plain"), svc()
+    a = s.get(url, objective="gardening tomatoes", max_chars=1000)
+    b = s.get(url, objective="gardening tomatoes", max_chars=1000, offset=20000)
+    assert a["content"] != b["content"] or "warning" in b
+
+
+def test_a_disk_that_cannot_be_written_costs_only_the_cache(web, svc, hits, monkeypatch):
+    s = svc()
+    monkeypatch.setattr(s.searxng, "search", hits(SITE + "/a"))
+    s.cache.db.execute("pragma query_only=on")
+    assert s.get(web.add("/a", page()))["outcome"] == "ok"
+    assert s.run(s.search(["gardening"]))["queries"][0]["outcome"] == "ok"
+    s.cache.db.execute("pragma query_only=off")
+
+
+@pytest.mark.parametrize("fuse", [False, True])
+def test_a_cached_search_says_when_it_was_really_made(svc, hits, monkeypatch, fuse):
+    s = svc()
+    monkeypatch.setattr(s.searxng, "search", hits(SITE + "/a"))
+    monkeypatch.setattr("retrieval.service.now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    s.run(s.search(["gardening", "tomatoes"], fuse=fuse))
+    monkeypatch.setattr("retrieval.service.now_iso", lambda: "2026-01-01T00:14:00+00:00")
+    again = s.run(s.search(["gardening", "tomatoes"], fuse=fuse))
+    fresh = s.run(s.search(["gardening", "tomatoes"], fuse=fuse, fresh=True))
+    assert again["searched_at"] == "2026-01-01T00:00:00+00:00" and fresh["searched_at"] == "2026-01-01T00:14:00+00:00"
+    assert "searched_at" not in again["queries"][0]

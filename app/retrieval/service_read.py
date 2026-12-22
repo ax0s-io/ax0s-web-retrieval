@@ -14,9 +14,9 @@ from . import content, extract, feeds, public_apis, sources
 from .net import FetchError, Response, retry_after_seconds
 from .documents import KINDS as DOCUMENT_KINDS, LARGE_PDF_SECONDS, OCR_PAGES, OCR_SECONDS, SECONDS, DocumentFailure, has_ocr
 from .render import RenderError
-from .urls import URLRejected, host_of, normalize
+from .urls import URLRejected, host_of, normalize, origin_of
 from .service_common import (
-    BROWSER_HINT, BadRequest, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
+    BROWSER_HINT, BadRequest, check_length, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
     now_iso,
 )
 
@@ -57,7 +57,7 @@ LARGE_BODY = 2 * 1024 * 1024
 
 class LargeSlot:
     def __init__(self, lock: asyncio.Lock):
-        self.lock, self.held = lock, False
+        self.lock, self.held, self.work = lock, False, None
 
     async def claim(self, size: int) -> None:
         if size > LARGE_BODY and not self.held:
@@ -67,7 +67,10 @@ class LargeSlot:
     def release(self) -> None:
         if self.held:
             self.held = False
-            self.lock.release()
+            if self.work and not self.work.done():  # the caller was cancelled, but its thread can't be
+                self.work.add_done_callback(lambda _: self.lock.release())
+            else:
+                self.lock.release()
 
 
 _large_slot: ContextVar[LargeSlot | None] = ContextVar("large_slot", default=None)
@@ -82,6 +85,14 @@ def _release_large() -> None:
     """Before waiting on the network or a browser, which can take a minute."""
     if slot := _large_slot.get():
         slot.release()
+
+
+async def _in_thread(fn, *args, **kwargs):
+    """asyncio.to_thread, but if the caller is cancelled the slot stays taken until the thread ends."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    if slot := _large_slot.get():
+        slot.work = work
+    return await asyncio.shield(work)
 
 
 def one_large_body(fn):
@@ -127,15 +138,19 @@ def _waf_challenge(resp: Response) -> bool:
     return resp.status == 202 and ("x-amzn-waf-action" in resp.headers or len(resp.body) < 4096)
 
 
+def _same_site(url: str, final: str) -> str:
+    """`final`, but on `url`'s origin when only http/https or www. differs, so one robots.txt covers both."""
+    if host_of(url).removeprefix("www.") == host_of(final).removeprefix("www."):
+        return origin_of(url) + final[len(origin_of(final)):]
+    return final
+
+
 class ReadMixin:
-    async def _in_thread(self, size: int, fn, *args, **kwargs):
-        """asyncio.to_thread for work on text that is already here, one large text at a time."""
-        slot = LargeSlot(self.large)
-        try:
-            await slot.claim(size)
-            return await asyncio.to_thread(fn, *args, **kwargs)
-        finally:
-            slot.release()
+    @one_large_body
+    async def _on_text(self, size: int, fn, *args, **kwargs):
+        """Work on text that is already here, one large text at a time."""
+        await _claim_large(size)
+        return await _in_thread(fn, *args, **kwargs)
 
     # ---- fetching -------------------------------------------------------------------------------
 
@@ -146,6 +161,7 @@ class ReadMixin:
             raise Failure("invalid_url", str(e)) from None
 
     async def _robots(self, url: str, route: list, *, timeout: float | None = None):
+        _release_large()
         t = time.monotonic()
         try:
             if timeout is not None and "robots_allows" not in self.fetcher.__dict__:
@@ -178,6 +194,8 @@ class ReadMixin:
             "content_type": resp.content_type or None,
             **({"final_url": resp.final_url} if resp.final_url != url else {}),
         })
+        if resp.final_url != url:
+            await self._robots(_same_site(url, resp.final_url), route, timeout=min(1.5, timeout) if timeout else None)
         return resp
 
     async def _render(self, canon: str, route: list, reason: str) -> dict:
@@ -237,6 +255,9 @@ class ReadMixin:
             raise BadRequest("at least one URL is required")
         if len(urls) > self.s.max_urls:
             raise BadRequest(f"at most {self.s.max_urls} URLs per call ({len(urls)} given)")
+        check_length("URL", *urls)
+        check_length("objective", objective)
+        check_length("section", section)
         # Default budget shrinks as the batch grows: 40k for one page, 6k each for ten.
         budget = max_chars or max(4000, min(self.s.max_chars, 60_000 // len(urls)))
         budget = max(500, min(int(budget), 200_000))
@@ -269,7 +290,7 @@ class ReadMixin:
         rendered = int(doc["backend"].startswith("browser+"))
         raw = None if doc["backend"] == "arxiv-html" else await asyncio.to_thread(self.cache.get, "raw", f"{canon}|{rendered}")
         if raw and raw.get("sha") == doc.get("raw_sha"):
-            await self._in_thread(len(raw["html"]), _materialize, doc, want, raw["html"], raw["final_url"])
+            await self._on_text(len(raw["html"]), _materialize, doc, want, raw["html"], raw["final_url"])
             return doc
         return None  # Refetch when the HTML this document came from is gone, or web_extract has replaced it.
 
@@ -280,13 +301,17 @@ class ReadMixin:
         want = view["format"]
         try:
             canon = self._canon(url)
-            doc = None if fresh else self._cached_doc(canon, pdf_max_pages)
-            if want == "article" and not fresh and (doc is None or _needs_variant(doc, want)):
-                doc = self._cached_doc(canon + ARTICLE_KEY, pdf_max_pages) or doc
+
+            def cached(key):
+                doc = None if fresh else self._cached_doc(key, pdf_max_pages)
+                usable = doc and (doc.get("error") or render != "always" or "browser" in doc["backend"])
+                return doc if usable else None
+
+            doc = cached(canon)
+            if want == "article" and (doc is None or _needs_variant(doc, want)):
+                doc = cached(canon + ARTICLE_KEY) or doc
             if doc and doc.get("error"):
                 return {"url": url, "outcome": "failed", **doc, "cached": True, "duration_ms": ms(start)}
-            if doc and render == "always" and "browser" not in doc["backend"]:
-                doc = None
             if doc and _needs_variant(doc, want):
                 doc = await self._cached_variant(doc, canon, want)
             if doc:
@@ -312,18 +337,21 @@ class ReadMixin:
                     self.counts["singleflight.shared"] += 1
                 doc = dict(doc)
                 doc["cached"] = shared
+                if fresh:  # the other view's entry is now the older one
+                    other = canon if want == "article" else canon + ARTICLE_KEY
+                    await asyncio.to_thread(self.cache.set, "doc", other, None, 1)
             # Auto and page requests share one flight. A page follower can use
             # the leader's transient HTML even when raw caching is forbidden.
             source = doc.pop("_page_source", None)
             if source is not None and _needs_variant(doc, want):
-                await self._in_thread(len(source), _materialize, doc, want, source, doc["final_url"])
+                await self._on_text(len(source), _materialize, doc, want, source, doc["final_url"])
             doc["url"] = url
             cache_focus = not doc.pop("_no_store", False) and not fresh
             if view["objective"]:
                 # Ranking large tables can otherwise block unrelated reads on this loop.
                 variant = (doc.get("variants") or {}).get(view["format"])
                 if (size := len(variant or doc.get("content") or "")) >= 64_000:
-                    return await self._in_thread(size, self._shape, doc, view, start, cache_focus=cache_focus)
+                    return await self._on_text(size, self._shape, doc, view, start, cache_focus=cache_focus)
             return self._shape(doc, view, start, cache_focus=cache_focus)
         except Failure as f:
             return {"url": url, "outcome": "failed", "error": f.as_dict(), "route": f.route, "duration_ms": ms(start)}
@@ -368,6 +396,8 @@ class ReadMixin:
             if matched and view.get("_track_cov"):
                 doc["_focus_cov"] = round(cov, 4)
             doc["truncated"] = not matched and len(text) > budget
+            if matched and view.get("offset"):
+                doc["warning"] = "offset does not apply to an objective's passages; leave the objective out to page through the document"
         if not piece:
             off = min(view.get("offset", 0), len(text))
             piece = text[off:off + budget]
@@ -440,8 +470,8 @@ class ReadMixin:
                     doc, backend = await self._pdf(resp.body, PDF_MAX_PAGES, route), "pdfium"
             elif kind == "html" and not content.looks_blocked(resp.body, self.s.thin_chars):
                 await _claim_large(len(resp.body))
-                text = await asyncio.to_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
-                doc, _ = await asyncio.to_thread(self._html, text, canon, want=want)
+                text = await _in_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
+                doc, _ = await _in_thread(self._html, text, canon, want=want)
                 backend = doc.pop("backend")
             else:
                 return None
@@ -501,8 +531,8 @@ class ReadMixin:
                     ax_resp = await self.fetcher.get(ax_html, timeout=min(http_timeout or 12.0, 12.0), retries=0)
                     await _claim_large(len(ax_resp.body))
                     if ax_resp.status == 200 and content.kind_of(ax_resp.content_type, ax_resp.body, ax_resp.final_url) == "html" and b"HTML is not available" not in ax_resp.body[:4096]:
-                        html_txt = await asyncio.to_thread(content.decode_html, ax_resp.body, ax_resp.headers.get("content-type", ""))
-                        doc, step = await asyncio.to_thread(self._html, html_txt, ax_resp.final_url, want=want)
+                        html_txt = await _in_thread(content.decode_html, ax_resp.body, ax_resp.headers.get("content-type", ""))
+                        doc, step = await _in_thread(self._html, html_txt, ax_resp.final_url, want=want)
                         if content.text_len(doc.get("content") or "") >= self.s.thin_chars:
                             route.append({**step, "step": "arxiv_html", "to": ax_html, "ms": ms(t)})
                             return self._doc(doc, ax_resp, "arxiv-html")
@@ -551,7 +581,7 @@ class ReadMixin:
                 if kind != "pdf" and kind not in DOCUMENT_KINDS:  # those wait in a lane of their own
                     await _claim_large(len(resp.body))
                 if kind == "html" and resp.status < 400:
-                    html = await asyncio.to_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
+                    html = await _in_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
                     refresh = content.meta_refresh_target(html, resp.final_url)
                     if hop < 3 and (nxt := refresh or content.js_redirect_target(html, resp.final_url)):
                         nxt_canon = self._canon(nxt)
@@ -599,12 +629,12 @@ class ReadMixin:
                     return self._doc(doc, resp, kind)
                 elif kind in ("markdown", "json", "text"):
                     if kind == "text" and resp.body[:1024].lstrip().startswith((b"<", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
-                        feed = await asyncio.to_thread(feeds.parse, resp.body, resp.final_url)
+                        feed = await _in_thread(feeds.parse, resp.body, resp.final_url)
                         if feed is not None:
                             route.append({"step": "feed", "ms": ms(parse_start), "chars": len(feed["content"])})
                             return self._doc(feed, resp, "feed")
                     fn = {"markdown": content.markdown_doc, "json": content.json_doc, "text": content.text_doc}[kind]
-                    doc = await asyncio.to_thread(fn, resp.body, resp.headers.get("content-type", ""))
+                    doc = await _in_thread(fn, resp.body, resp.headers.get("content-type", ""))
                     route.append({"step": f"native {kind}", "ms": ms(parse_start), "chars": len(doc["content"])})
                     return self._doc(doc, resp, f"native-{kind}")
                 elif kind == "binary":
@@ -623,7 +653,7 @@ class ReadMixin:
                         d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 
-                    challenge, doc, step, chars, js_shell = await asyncio.to_thread(parse_html)
+                    challenge, doc, step, chars, js_shell = await _in_thread(parse_html)
                     route.append({**step, "ms": ms(parse_start), "challenge": challenge})
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
                     if not challenge and not js_shell:
@@ -647,18 +677,18 @@ class ReadMixin:
                 return http_doc
             raise Failure("render_failed", f"{e}; {BROWSER_HINT}") from None
         parse_start = time.monotonic()
-        doc, step = await asyncio.to_thread(self._html, r["html"], r["final_url"], want=want)
+        doc, step = await _in_thread(self._html, r["html"], r["final_url"], want=want)
         route.append({**step, "ms": ms(parse_start), "on": "rendered"})
         backend = "browser+" + doc.pop("backend")
         if http_doc and len(http_doc["content"]) > len(doc.get("content") or ""):
             route.append({"step": "choose", "picked": "http extraction", "why": "longer than the rendered one"})
             return http_doc
         chars = content.text_len(doc.get("content") or "")
-        if await asyncio.to_thread(content.looks_js_shell, r["html"], chars, self.s.thin_chars):
+        if await _in_thread(content.looks_js_shell, r["html"], chars, self.s.thin_chars):
             doc["incomplete"] = True
             doc["warning"] = f"the rendered page still needs JavaScript: {chars} chars of text came back; {BROWSER_HINT}"
         else:
-            doc["raw_sha"] = await asyncio.to_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
+            doc["raw_sha"] = await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
         doc["title"] = doc.get("title") or r["title"]
         return {**doc, "final_url": r["final_url"], "http_status": r["status"], "content_type": "text/html", "backend": backend}
 
@@ -754,7 +784,12 @@ class ReadMixin:
         start = time.monotonic()
         if render not in RENDER:
             raise BadRequest(f"render must be one of {RENDER}")
-        fields = dict(list((fields or {}).items())[:50])
+        fields = fields or {}
+        if len(fields) > 50:
+            raise BadRequest(f"at most 50 fields per call ({len(fields)} given)")
+        check_length("URL", url)
+        check_length("field name", *fields)
+        check_length("selector", *fields.values())
         if not fields and not tables:
             raise BadRequest("give at least one field selector or tables=true")
         route: list[dict] = []
@@ -822,7 +857,7 @@ class ReadMixin:
                 r = await self._render(canon, route, reason)
             except RenderError as e:
                 raise Failure("render_failed", str(e)) from None
-            await asyncio.to_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
+            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
             return r["html"], r["final_url"], None
         try:
             resp = await self._http(canon, route)
@@ -837,8 +872,8 @@ class ReadMixin:
             raise self._status_failure(resp)
         if kind != "html":
             raise Failure("unsupported_content", f"web_extract needs HTML; got {resp.content_type or kind}")
-        html = await asyncio.to_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
-        await asyncio.to_thread(self._store_raw, canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=False)
+        html = await _in_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
+        await _in_thread(self._store_raw, canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=False)
         return html, resp.final_url, None
 
     async def _run_extract(self, html, final_url, fields, tables, adaptive):
@@ -846,7 +881,7 @@ class ReadMixin:
         if isinstance(html, str):
             html = content.XML_DECLARATION.sub("", html, count=1)
         storage = os.path.join(self.s.data_dir, "scrapling-adaptive.sqlite3")
-        return await self._in_thread(len(html), extract.run, html, final_url, fields, tables, adaptive, storage, host_of(final_url))
+        return await self._on_text(len(html), extract.run, html, final_url, fields, tables, adaptive, storage, host_of(final_url))
 
     def _extract_done(self, url, out, route, start, client) -> dict:
         took = self.record("web_extract", client, start, {

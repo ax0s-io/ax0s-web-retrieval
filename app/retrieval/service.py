@@ -37,7 +37,7 @@ from .service_common import (
     EXCERPT_QUORUM_OK, EXCERPT_MAX_PAGES, EXCERPT_MAX_BYTES, EXCERPT_PDF_MAX_PAGES, PDF_MAX_PAGES,
     QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
     _is_structured_doc, _phrase_text, _quoted_phrases, _phrase_hits, _can_append_wiki, _can_excerpt,
-    _normalize_exclude_domains, _EMBEDDED_HTTP_RE, _WAYBACK_PATH_RE, _PROXY_URL_PARAMS,
+    _normalize_exclude_domains, check_length, _EMBEDDED_HTTP_RE, _WAYBACK_PATH_RE, _PROXY_URL_PARAMS,
     _unwrap_proxy_urls, _domain_excluded, _excluded_source, NOTICE, MODES, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
     REFUSAL, BROWSER_HINT, SECRET, SourcePolicy, now_iso, ms, BadRequest, Failure,
 )
@@ -113,7 +113,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
     async def _cached_search(self, key, news, fresh, run):
         if not fresh and (hit := self.cache.get("search", key)):
             return {**hit, "cached": True}
-        result = await run()
+        result = {**await run(), "searched_at": now_iso()}
         if result["outcome"] in ("ok", "empty", "degraded"):
             ttl = self.s.news_ttl if news else self.s.search_ttl
             self.cache.set("search", key, result, self.s.degraded_ttl if result["outcome"] == "degraded" else ttl)
@@ -261,9 +261,13 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             raise BadRequest(f"backend must be one of {BACKENDS}")
         if backend == "ddgs" and mode != "news":
             raise BadRequest("backend ddgs serves news only; use auto or searxng for general search")
-        queries = [q.strip() for q in dict.fromkeys(queries) if q and q.strip()][: self.s.max_queries]
+        queries = [q.strip() for q in dict.fromkeys(queries) if q and q.strip()]
         if not queries:
             raise BadRequest("at least one non-empty query is required")
+        if len(queries) > self.s.max_queries:
+            raise BadRequest(f"at most {self.s.max_queries} queries per call ({len(queries)} given)")
+        check_length("query", *queries)
+        check_length("objective", objective)
         max_results = max(1, min(int(max_results), 20))
         explicit_cap = excerpts and excerpt_chars is not None
         excerpt_chars = 2200 if excerpt_chars is None else max(500, min(int(excerpt_chars), 12000))
@@ -273,10 +277,12 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         with restrict_destinations((lambda url: _domain_excluded(url, excluded)) if excluded else None):
             if fuse and len(queries) > 1:
                 options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, policy, obj)
-                out = [await self._shared(("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options))]
+                out = [await self._or_failed(" | ".join(queries), self._shared(
+                    ("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options)))]
             else:
                 out = await asyncio.gather(*(
-                    self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, policy, obj)
+                    self._or_failed(q, self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts,
+                                                        excerpt_chars, policy, obj))
                     for q in queries
                 ))
         if policy.dated:
@@ -318,7 +324,18 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             "outcomes": [q["outcome"] for q in out],
             "cached": sum(q["cached"] for q in out),
         })
-        return {"notice": NOTICE, "searched_at": now_iso(), "duration_ms": took, "queries": out}
+        # The oldest answer in the batch, so a cached one never looks new.
+        searched_at = min([q.pop("searched_at") for q in out if "searched_at" in q], default=now_iso())
+        return {"notice": NOTICE, "searched_at": searched_at, "duration_ms": took, "queries": out}
+
+    async def _or_failed(self, query: str, search) -> dict:
+        """A bug or an odd upstream answer fails this query, not the whole batch."""
+        try:
+            return await search
+        except Exception as e:
+            log.exception("search failed")
+            return {"query": query, "outcome": "failed", "results": [], "route": [], "cached": False,
+                    "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
 
     async def _search_one(self, query, mode, max_results, time_range, region, backend, fresh,
                           excerpts: bool = False, excerpt_chars: int = 2500,

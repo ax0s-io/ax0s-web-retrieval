@@ -186,17 +186,17 @@ def drop_targets(md: str) -> str:
     return LINK_TARGET.sub("]", head) + md[len(head):]
 
 
-def _drop_nav_links(md: str) -> str:
+def _drop_nav_links(md: str) -> tuple[str, int]:
+    """`md` without its links, and how many there were."""
     head = _closed(md)
-    return MD_NAV_LINK.sub("", head) + MD_NAV_LABEL.sub("", md[len(head):])
+    (kept, links), (tail, labels) = MD_NAV_LINK.subn("", head), MD_NAV_LABEL.subn("", md[len(head):])
+    return kept + tail, links + labels
 
 
 FRONTMATTER = re.compile(r"\A(?>(?:<!--[\s\S]*?-->\s*+)*+)---\r?\n[\s\S]*?\r?\n---\r?\n*")
-SCHEMA_JSON_BLOCK = re.compile(
-    r"\n*```json\s*\n\s*[\{\[][\s\S]*?(?:schema\.org|\"@context\"|\"@type\")[\s\S]*?\n```\s*",
-    re.I,
-)
-MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^>]*>|[^)]*)\))?")
+# A site's own metadata, added after the end of the page.
+SCHEMA_JSON_BLOCK = re.compile(r"```json\s[\s\S]*(?:schema\.org|\"@context\")", re.I)
+MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^<>\n]*>|[^)]*)\))?")
 MD_NAV_LABEL = re.compile(r"!?\[[^\]]{0,160}\]")
 MD_COOKIE = re.compile(
     r"(?:\bcookies?\b.*\b(?:accept|reject|essential|optional|consent|policy|preferences)\b"
@@ -211,7 +211,7 @@ def _is_prose_block(block: str) -> bool:
     s = block.strip()
     if len(s) < 100 or s.startswith(("#", "```")):
         return False
-    plain_txt = re.sub(r"\s+", " ", _drop_nav_links(s)).strip()
+    plain_txt = re.sub(r"\s+", " ", _drop_nav_links(s)[0]).strip()
     return len(plain_txt) >= 100
 
 
@@ -219,7 +219,7 @@ def _is_link_only_block(block: str) -> bool:
     s = block.strip()
     if not s or s.startswith("#") or len(s) > 2500 or "[" not in s:
         return False
-    stripped = _drop_nav_links(s)
+    stripped = _drop_nav_links(s)[0]
     non_link = re.sub(r"[\s|•·\-*>:/#.,‹›«»()\\]+", "", stripped)
     if len(non_link) <= 12:
         return True
@@ -259,11 +259,12 @@ def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
         return blocks
     preamble = blocks[:h1_idx]
     link_blocks = sum(1 for b in preamble if _is_link_only_block(b))
-    total_links = sum(len(MD_NAV_LINK.findall(b)) for b in preamble)
+    dropped = [_drop_nav_links(b) for b in preamble]
+    total_links = sum(links for _, links in dropped)
     long_prose = sum(
-        1 for b in preamble
+        1 for b, (text, _) in zip(preamble, dropped)
         if not b.startswith((">", "-", "*", "#"))
-        and len(re.sub(r"\s+", " ", _drop_nav_links(b)).strip()) >= 260
+        and len(re.sub(r"\s+", " ", text).strip()) >= 260
     )
     if long_prose == 0 and (link_blocks >= 2 or total_links >= 6):
         return blocks[h1_idx:]
@@ -294,13 +295,29 @@ def _trim_md_footer_menu(blocks: list[str]) -> list[str]:
     return blocks
 
 
+def _md_blocks(text: str) -> list[str]:
+    """Split at blank lines, but keep each code fence in one piece, with its indentation."""
+    blocks, start, fence = [], 0, ""
+    for m in re.finditer(r"^ {0,3}(`{3,}+|~{3,}+)(.*)|\n{2,}", text, re.M):
+        if marker := m[1]:
+            if not fence:
+                fence = marker if marker[0] == "~" or "`" not in m[2] else ""
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not m[2].strip():
+                fence = ""
+        elif not fence:
+            blocks.append(text[start:m.start()])
+            start = m.end()
+    blocks.append(text[start:])
+    return [b.rstrip() for b in blocks if b.strip()]
+
+
 def _clean_native_markdown(text: str) -> str:
     """Trim YAML frontmatter, trailing schema.org JSON-LD dumps, and leading/trailing nav,
     cookie-banner, or multi-column footer link blocks from native `text/markdown` responses."""
     body = FRONTMATTER.sub("", text, count=1).strip()
-    if "```" in body and re.search(r"```json", body, re.IGNORECASE):
-        body = SCHEMA_JSON_BLOCK.sub("\n\n", body).strip()
-    blocks = [block for b in body.split("\n\n") if (block := b.strip())]
+    blocks = _md_blocks(body)
+    while len(blocks) > 1 and SCHEMA_JSON_BLOCK.match(blocks[-1]):
+        body = body[:body.rindex(blocks.pop())].rstrip()
     if len(blocks) < 3:
         return body
     blocks = _trim_md_head_before_h1(blocks)
@@ -323,11 +340,38 @@ def markdown_doc(body: bytes, content_type: str = "") -> dict:
     return {"title": title, "content": _clean_native_markdown(raw)}
 
 
+JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*+"|[{}\[\],:]|[^\s{}\[\],:"]++')
+
+
+def _indent_json(text: str) -> str:
+    """Indent valid JSON without re-serializing it, which would drop duplicate keys and turn 1.10 into 1.1."""
+    out, depth, last = [], 0, ""
+    for m in JSON_TOKEN.finditer(text):
+        token = m[0]
+        if token in "}]":
+            depth -= 1
+            if last not in "{[":
+                out.append("\n" + " " * min(depth, 50))
+        elif last and last in "{[,":
+            out.append("\n" + " " * min(depth, 50))
+        if token in "{[":
+            depth += 1
+        elif token == ":":
+            token = ": "
+        elif "\\u" in token:
+            readable = json.dumps(json.loads(token), ensure_ascii=False)
+            token = token if re.search("[\ud800-\udfff]", readable) else readable
+        out.append(token)
+        last = token
+    return "".join(out)
+
+
 def json_doc(body: bytes, content_type: str = "") -> dict:
     text = decode_text(body, content_type)
     try:
-        text = json.dumps(json.loads(text), indent=1, ensure_ascii=False)
-    except ValueError:
+        json.loads(text)
+        text = _indent_json(text)
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply: show it as it came
         pass
     return {"title": None, "content": f"```json\n{text.strip()}\n```"}
 
@@ -375,7 +419,6 @@ def section(text: str, name: str) -> str | None:
     return None
 
 
-# PDFium is not thread-safe, even for independent documents. Include construction,
-# text extraction and native-object teardown in the same process-wide critical section.
 def text_doc(body: bytes, content_type: str = "") -> dict:
-    return {"title": None, "content": decode_text(body, content_type).strip()}
+    # Keep indentation and empty leading cells: only blank lines go.
+    return {"title": None, "content": re.sub(r"\A(?:[^\S\n]*+\n)++", "", decode_text(body, content_type).rstrip())}

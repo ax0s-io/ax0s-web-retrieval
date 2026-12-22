@@ -152,8 +152,8 @@ def test_article_read_cannot_overwrite_auto_selection(gateway, name):
         auto = await read()
         assert auto["backend"] == "page-markdown"
         assert (await read(format="article", fresh=True))["backend"] == "trafilatura"
-        warm = await read()
-        assert warm["cached"] and warm["content_sha256"] == auto["content_sha256"]
+        # The fresh read retired the older automatic document; the next one is still chosen automatically.
+        assert (await read())["content_sha256"] == auto["content_sha256"]
 
     gateway.fetcher.get = get
     asyncio.run(run())

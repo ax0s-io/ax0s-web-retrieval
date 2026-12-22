@@ -14,10 +14,12 @@ def is_xpath(sel: str) -> bool:
 
 
 def clean(value) -> str:
-    return re.sub(r"[ \t\r\f\v]+", " ", str(value)).strip()[:MAX_ITEM_CHARS]
+    text = re.sub(r"[ \t\r\f\v]+", " ", str(value)).strip()
+    return text if len(text) <= MAX_ITEM_CHARS else text[:MAX_ITEM_CHARS] + " […cut]"
 
 
-def select(page: Selector, selector: str, adaptive: bool) -> list[str]:
+def select(page: Selector, selector: str, adaptive: bool) -> tuple[list[str], int]:
+    """The values, and how many nodes matched before the cap."""
     selector = selector.strip()
     if is_xpath(selector):
         xp = selector.removeprefix("xpath:")
@@ -28,7 +30,7 @@ def select(page: Selector, selector: str, adaptive: bool) -> list[str]:
                 out.append(clean(n.get_all_text(separator=" ", strip=True)))
             else:
                 out.append(clean(n))
-        return [v for v in out if v]
+        return [v for v in out if v], len(nodes)
     m = PSEUDO.match(selector)
     base, text, attr = m.group("base").strip(), m.group("text"), m.group("attr")
     nodes = page.css(base, adaptive=adaptive, auto_save=adaptive)
@@ -44,15 +46,21 @@ def select(page: Selector, selector: str, adaptive: bool) -> list[str]:
             v = n.get_all_text(separator=" ", strip=True)
         if v:
             out.append(clean(v))
-    return out
+    return out, len(nodes)
 
 
-def tables(page: Selector, limit: int = 10, max_rows: int = 200) -> list[dict]:
-    out = []
-    for t in page.css("table")[:limit]:
-        rows = []
-        for tr in t.css("tr")[:max_rows]:
-            cells = [clean(c.get_all_text(separator=" ", strip=True)) for c in tr.css("th, td")]
+def tables(page: Selector, cut: list[str], limit: int = 10, max_rows: int = 200) -> list[dict]:
+    out, found = [], page.css("table")
+    if len(found) > limit:
+        cut.append(f"{len(found)} tables, first {limit} returned")
+    for n, t in enumerate(found[:limit], 1):
+        # A table inside a cell has rows and cells of its own.
+        own = f"count(ancestor::table)={len(t.xpath('ancestor-or-self::table'))}"
+        rows, trs = [], t.xpath(f".//tr[{own}]")
+        if len(trs) > max_rows:
+            cut.append(f"table {n}: {len(trs)} rows, first {max_rows} returned")
+        for tr in trs[:max_rows]:
+            cells = [clean(c.get_all_text(separator=" ", strip=True)) for c in tr.xpath(f".//*[self::th or self::td][{own}]")]
             if any(cells):
                 rows.append(cells)
         if rows:
@@ -68,16 +76,20 @@ def run(html: bytes | str, url: str, fields: dict[str, str], want_tables: bool, 
         adaptive=adaptive,
         **({"storage_args": {"storage_file": storage_file, "url": host}} if adaptive else {}),
     )
-    values, errors = {}, {}
+    values, errors, cut = {}, {}, []
     for name, sel in fields.items():
         try:
-            values[name] = select(page, sel, adaptive)
+            values[name], found = select(page, sel, adaptive)
+            if found > MAX_ITEMS:
+                cut.append(f"{name}: {found} matches, first {MAX_ITEMS} returned")
         except Exception as e:  # bad selector syntax and the like
             values[name] = []
             errors[name] = f"{type(e).__name__}: {str(e)[:200]}"
+    rows = tables(page, cut) if want_tables else None
     return {
         "fields": values,
         "field_errors": errors,
-        "tables": tables(page) if want_tables else None,
+        "tables": rows,
+        **({"truncated": True, "warning": "; ".join(cut)} if cut else {}),
         "title": clean(page.css("title::text").get() or "") or None,
     }

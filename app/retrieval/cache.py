@@ -6,6 +6,7 @@ agents asking for the same page at the same moment share one download (SingleFli
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -15,6 +16,9 @@ from collections.abc import Awaitable, Callable, Hashable
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
+
+
+log = logging.getLogger("retrieval.cache")
 
 
 class Cache:
@@ -73,13 +77,16 @@ class Cache:
             variants = {k: True if v is not None and v == value.get("content") else v
                         for k, v in value["variants"].items()}
             value = {**value, "variants": variants}
-        blob = zlib.compress(json.dumps(value, ensure_ascii=False).encode(), 1)
+        blob = zlib.compress(json.dumps(value, ensure_ascii=False).encode("utf-8", "surrogatepass"), 1)
         now = time.time()
-        with self.lock:
-            self.db.execute(
-                "insert or replace into kv (k, v, expires, created) values (?, ?, ?, ?)",
-                (f"{self.version}:{ns}:{key}", blob, now + ttl, now),
-            )
+        try:
+            with self.lock:
+                self.db.execute(
+                    "insert or replace into kv (k, v, expires, created) values (?, ?, ?, ?)",
+                    (f"{self.version}:{ns}:{key}", blob, now + ttl, now),
+                )
+        except sqlite3.Error as e:  # a full or read-only disk costs the cache, not the answer
+            log.warning("cache write failed: %s", e)
 
     def _reclaim(self, *, full: bool = False) -> None:
         # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait

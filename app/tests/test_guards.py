@@ -163,3 +163,35 @@ def test_robots_with_a_byte_order_mark_is_obeyed():
 def test_odd_retry_after_is_ignored(value):
     wait = net.retry_after_seconds(value)
     assert wait is None or wait < 1e12
+
+
+@pytest.mark.parametrize("path,body", [("/v1/search", {"queries": ["a" * 1_000_000]}),
+                                       ("/v1/read", {"urls": ["http://a.example/"], "objective": "a " * 500_000})])
+def test_request_text_has_a_length_limit(client, path, body):
+    # Today it passes validation (then answers 500 here, because this client starts no service).
+    assert client.post(path, json=body).status_code in (400, 413, 422)
+
+
+def test_robots_is_checked_again_after_an_http_redirect(web, svc):
+    # A <meta refresh> to the same page is refused today; an HTTP redirect is not.
+    web.add("/go", b"", status=302, location="http://other.example/private")
+    web.routes["http://other.example/robots.txt"] = (200, {"content-type": "text/plain"}, b"User-agent: *\nDisallow: /private")
+    web.routes["http://other.example/private"] = (200, {"content-type": "text/plain"}, b"disallowed page")
+    assert svc().get(SITE + "/go")["outcome"] == "failed"
+
+
+def test_a_chunked_body_has_the_same_limit(client):
+    r = client.post("/v1/read", content=(b"x" * 100_000 for _ in range(20)), headers={"content-type": "application/json"})
+    assert r.status_code == 413
+
+
+@pytest.mark.parametrize("where", ["http://www.fixture.example", "http://fixture.example"])
+def test_a_redirect_within_a_site_does_not_fetch_robots_again(web, svc, where):
+    web.add("/robots.txt", b"User-agent: *\nDisallow: /private", "text/plain")
+    web.add("/go", b"", status=302, location=where + "/page")
+    web.add("/bad", b"", status=302, location=where + "/private")
+    web.add("/page", page())
+    web.add("/private", page())
+    s = svc()
+    assert s.get(SITE + "/go")["outcome"] == "ok" and web.hits["/robots.txt"] == 1
+    assert s.get(SITE + "/bad")["error"]["kind"] == "robots_disallowed"

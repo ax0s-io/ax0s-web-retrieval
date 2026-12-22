@@ -140,7 +140,10 @@ async def lifespan(_app):
     async def purge_loop():
         while True:
             await asyncio.sleep(3600)
-            await asyncio.to_thread(svc.cache.purge)
+            try:
+                await asyncio.to_thread(svc.cache.purge)
+            except Exception:  # a full disk must not end the loop that frees it
+                logging.getLogger("retrieval.server").exception("cache purge failed")
 
     async def warm_search():
         try:
@@ -171,6 +174,33 @@ async def guard(request: Request, call_next):
     if origin and origin != "null" and origin.split("://", 1)[-1].rsplit(":", 1)[0].lower() not in ALLOWED_HOSTS:
         return JSONResponse({"error": "cross-origin requests are not allowed"}, status_code=403)
     return await call_next(request)
+
+
+class BodyLimit:
+    """Read the whole request body first, and refuse it past MAX_BODY."""
+    MAX_BODY = 1_000_000
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            return await self.app(scope, receive, send)
+        messages, size, more = [], 0, True
+        while more:
+            messages.append(message := await receive())
+            size += len(message.get("body") or b"")
+            more = message.get("more_body", False)
+            if size > self.MAX_BODY:
+                refusal = JSONResponse({"error": f"the request body is over {self.MAX_BODY:,} bytes"}, status_code=413)
+                return await refusal(scope, receive, send)
+
+        async def replay():
+            return messages.pop(0) if messages else await receive()
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(BodyLimit)
 
 
 def client_of(request: Request) -> str:

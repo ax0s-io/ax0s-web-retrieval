@@ -1,9 +1,10 @@
 """A few big pages at once must not exhaust a 2 GB container, or hold small pages up."""
 
+import asyncio
 import threading
 import time
 
-from conftest import PROSE, page
+from conftest import PROSE, SITE, page
 from retrieval import content
 from retrieval.service_read import LARGE_BODY
 
@@ -68,3 +69,39 @@ def test_a_huge_page_skips_the_article_pass_and_says_so(web, svc):
     assert "too large" in forced["warning"] and forced["content"] == auto["content"][:500]
     ordinary = s.get(web.add("/o", ("<html><body><article><h1>T</h1>" + PROSE * 50 + "</article></body></html>").encode()), format="article")
     assert ordinary["backend"] == "trafilatura" and "warning" not in ordinary
+
+
+def test_a_cancelled_read_keeps_the_slot_until_its_thread_ends(web, svc, monkeypatch):
+    s, url, parsing, go = svc(), web.add("/big", BIG), threading.Event(), threading.Event()
+
+    def slow(*a, **k):
+        parsing.set()
+        go.wait(5)
+        return 1 / 0
+    monkeypatch.setattr(content, "extract_html", slow)
+
+    async def run():
+        read = asyncio.create_task(s._read_uncached(url, "never"))
+        await asyncio.to_thread(parsing.wait, 5)
+        read.cancel()
+        await asyncio.wait([read], timeout=1)
+        held = read.cancelled(), s.large.locked()
+        go.set()
+        await asyncio.sleep(0.2)
+        return *held, s.large.locked()
+    assert s.run(run()) == (True, True, False)
+
+
+def test_the_slot_is_free_while_a_read_goes_back_to_the_network(web, svc, monkeypatch):
+    # A large arXiv page with too little text falls back to the abstract page.
+    s, held = svc(), []
+    monkeypatch.setattr("retrieval.sources.arxiv_html_url", lambda url: SITE + "/paper")
+    web.add("/paper", b"<html><body><p>x</p><!--" + b"x" * LARGE_BODY + b"--></body></html>")
+    web.add("/abs", page())
+    real = s.fetcher.robots_allows
+
+    async def robots(url, **kw):
+        held.append(s.large.locked())
+        return await real(url, **kw)
+    monkeypatch.setattr(s.fetcher, "robots_allows", robots)
+    assert s.get(SITE + "/abs")["outcome"] == "ok" and held == [False, False]

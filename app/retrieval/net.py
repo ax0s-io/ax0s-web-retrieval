@@ -93,7 +93,8 @@ class RobotsRules:
         named, everyone = None, []  # a group for us applies even when it has no rules
         for agents, rules in self.groups:
             if tok in agents:
-                named = (named or []) + rules
+                named = [] if named is None else named
+                named += rules
             elif "*" in agents:
                 everyone += rules
         active = everyone if named is None else named
