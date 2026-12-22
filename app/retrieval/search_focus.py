@@ -88,8 +88,9 @@ class SearchFocus:
                 key = _terms(_CAMEL.sub(' ', field[1].rstrip('0123456789'))) & self.terms
                 if key and line not in original:
                     yield 10 + len(key), line
-                # A prefix such as "Correction:" can introduce relevant prose.
-                if key or not _BOUNDARY.search(line.lower()):
+                # A prefix such as "Correction:" can introduce relevant prose, and
+                # the asked-for name or identifier may be the value, not the label.
+                if key or not (i < end or self.ids & _terms(line) or _BOUNDARY.search(line.lower())):
                     continue
             low = line.lower()
             if not any(w in low for w in self.needles) and not (i == start < end and label):

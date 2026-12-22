@@ -92,6 +92,18 @@ def test_correction_prefix_is_not_an_unrelated_field():
     assert correction in out and len(out) <= 600
 
 
+@pytest.mark.parametrize(('query', 'line'), [
+    ('Which ship did Dana Mason captain?', '- Northern Star: Dana Mason, 1931'),
+    ('What does code 136m cover?', 'Entry 15: 136m, indemnities'),
+])
+def test_labelled_line_is_checked_as_list_and_identifier_when_label_does_not_match(query, line):
+    page = CAREER + '\n\n## Register\n- Blue Whale: Alex North, 1929\n' + line + '\n- Red Kite: Alice Birch, 1933'
+    plan = SearchFocus.for_query(query)
+    assert line in '\n'.join(block for _, block in plan._hits(page, ''))
+    unrelated = SearchFocus.for_query('Where was Pat Lee buried?')
+    assert not list(unrelated._hits(page, ''))
+
+
 @pytest.mark.parametrize('wrap', [' ', '\n'])
 def test_pdf_section_identifier_beats_title_echo_and_keeps_page_marker(wrap):
     plan = SearchFocus.for_query('What is the section title for 136m in "Federal Insecticide Act.pdf"?')
