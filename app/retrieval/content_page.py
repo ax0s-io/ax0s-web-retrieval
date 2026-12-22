@@ -319,6 +319,7 @@ def _unwrap_chrome_wrappers(
     for wrapper in anchor.iterancestors("nav", "aside", "footer"):
         if has_main or _prose_stats(wrapper)[1] >= 400:
             wrapper.tag = "div"
+            wrapper.attrib.pop("role", None)  # a landmark role would still get it stripped
 
 
 def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:

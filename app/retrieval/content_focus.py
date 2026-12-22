@@ -10,7 +10,7 @@ from .content_chunks import (
     _series_context, _series_header_end, _stem, chunks, tokens,
 )
 from .content_tables import (
-    SEP, URL_REQUEST, VINTAGE, YEAR, _definition, _pack, _scoped, _strip_targets, _structure, _vintage,
+    SEP, URL_REQUEST, VINTAGE, YEAR, _definition, _narrow_rows, _pack, _scoped, _strip_targets, _structure, _vintage,
     set_intent,
 )
 
@@ -42,6 +42,13 @@ class _FocusRank:
         return heading + "\n" + piece if heading and not piece.startswith("#") else piece
 
 
+def compact(text: str, objective: str) -> str:
+    """Spend an excerpt's budget on text: keep only links the objective may want followed."""
+    if URL_REQUEST.search(objective):
+        return text
+    return _narrow_rows(_strip_targets(text, frozenset(tokens(objective))))
+
+
 def focus_with_coverage(
     text: str,
     objective: str,
@@ -57,6 +64,8 @@ def focus_with_coverage(
     if enum:
         # Compact only the excerpt view, never the export or cached document.
         text = _structure(_strip_targets(text))
+    elif len(text) > budget:
+        text = compact(text, objective)
     rank = _rank(text, objective)
     if not rank:
         if enum and "|" in text:
