@@ -181,6 +181,11 @@ def test_only_a_redirect_status_makes_location_a_redirect(web, svc):
         assert "elsewhere" in s.get(web.add(f"/{status}", b"", status=status, location="/else"), fresh=True)["content"]
 
 
+def test_redirect_to_an_absolute_address_with_a_space(web, svc):
+    web.add("/a%20b", page("<p>moved here</p>"))
+    assert "moved here" in svc().get(web.add("/old", b"", status=301, location=SITE + "/a b"))["content"]
+
+
 @pytest.mark.parametrize("tool", ["read", "extract"])
 def test_rendered_pages_waiting_for_the_parser_keep_their_browser_place(web, svc, monkeypatch, tool):
     s, rendered = svc(), []

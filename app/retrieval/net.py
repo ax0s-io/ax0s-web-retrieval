@@ -450,7 +450,8 @@ class Fetcher:
             body=body.buffer.getvalue(),
             headers=headers,
             seconds=time.monotonic() - start,
-            redirect=r.redirect_url if r.status_code in REDIRECT_STATUS else "",
+            # curl encodes a relative address but leaves a space in an absolute one, then refuses it.
+            redirect=r.redirect_url.replace(" ", "%20") if r.status_code in REDIRECT_STATUS else "",
             cookies=cookies,
             held=body,
         )

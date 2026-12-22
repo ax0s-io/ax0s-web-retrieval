@@ -523,6 +523,8 @@ def extract_html(
             why = f"article extraction kept {a} of {p} text chars"
         elif links >= 0.70 or (has_main and links >= hub_link_share):
             why = f"a list or hub page: {links:.0%} of its text is links"
+        elif links < 0.5 and p > 1.5 * a and link_share(article) >= 0.5:
+            why = "article extraction picked a menu"
         else:
             why = _lost_structure(article, page, a, p, has_main, is_article_meta)
             if not why and has_main and a < article_keep_ratio * p:
