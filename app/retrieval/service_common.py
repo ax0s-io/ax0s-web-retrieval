@@ -6,7 +6,7 @@ import time
 from collections import deque
 from datetime import date, datetime, timezone
 from typing import NamedTuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from . import content
 from .net import FetchError
@@ -117,6 +117,9 @@ def _ascii_host(host: str) -> str:
 
 _EMBEDDED_HTTP_RE = re.compile(r"https?:/+[^\s\"'<>]+", re.I)
 _WAYBACK_PATH_RE = re.compile(r"^/web/[^/]+/(.+)$", re.I)
+_REDIRECT_RE = re.compile(r"(?:wsrv\.nl|images\.weserv\.nl)/|google\.[a-z.]+/url$", re.I)
+# "other.net&src=google.com" is a host and a parameter, not a host under google.com.
+_HOST_PARAMS_RE = re.compile(r"^((?:https?://)?[^\\/?#&]+)&.*$", re.I | re.S)
 _PROXY_URL_PARAMS = ("url", "u", "q", "target")
 
 
@@ -124,7 +127,8 @@ def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64,
                        bare_params: bool = True) -> list[str]:
     """Return `url` plus any proxy-wrapped target URLs (e.g. r.jina.ai, wsrv.nl, web.archive.org,
     Google viewer) up to `max_hops` deep so domain exclusion cannot be bypassed via URL proxies.
-    `bare_params` also reads schemeless values such as `?u=example.org`; any dotted search text matches."""
+    `bare_params` also reads schemeless values such as `?u=example.org`; any dotted search text matches.
+    Query values are read one by one, so a neighbouring parameter can't pass as part of a host."""
     seen: set[str] = set()
     queue: deque[tuple[str, int]] = deque([(url, 0)])
     out: list[str] = []
@@ -155,19 +159,22 @@ def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64,
                 if parts.query:
                     inner = f"{inner}?{parts.query}"
                 candidates.append(inner)
-        if parts.query and bare_params:
-            qs = parse_qs(parts.query, keep_blank_values=False)
-            for key in _PROXY_URL_PARAMS:
-                for val in qs.get(key, ()):
-                    val = unquote(val).strip()
-                    if val:
-                        candidates.append(val)
-        for m in _EMBEDDED_HTTP_RE.finditer(unquote(cur[len(parts.scheme) + 3:] if parts.scheme else cur)):
-            candidates.append(m.group(0))
+        params = parse_qsl(parts.query, keep_blank_values=True)
+        # These always read the value as an address; elsewhere q=asyncio.Task is just search text.
+        redirects = bare_params or _REDIRECT_RE.match(f"{host}{parts.path}")
+        for key, val in params:
+            val = unquote(val).strip()
+            if val.startswith(("//", "\\\\")):
+                candidates.append(val.lstrip("/\\"))
+            elif val and redirects and key in _PROXY_URL_PARAMS:
+                candidates.append(val)
+        for text in (f"{parts.path}#{parts.fragment}", *(t for pair in params for t in pair)):
+            candidates += _EMBEDDED_HTTP_RE.findall(unquote(text))
         for cand in candidates:
             if len(seen) + len(queue) >= max_candidates * 2:
                 break
             fixed = re.sub(r"^(https?):/+", r"\1://", cand.strip(), flags=re.I)
+            fixed = _HOST_PARAMS_RE.sub(r"\1", fixed)
             if not re.match(r"^https?://", fixed, re.I):
                 if "." in fixed.split("/", 1)[0] and not fixed.startswith("/"):
                     fixed = "https://" + fixed

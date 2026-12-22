@@ -290,6 +290,21 @@ def test_dotted_search_text_stays_inside_the_allowed_set(url, dropped):
     assert _excluded_source({"url": url}, SourcePolicy(allow=("python.org",))) is dropped
 
 
+@pytest.mark.parametrize("url,allow,dropped", [
+    ("https://www.google.com/url?q=https%3A%2F%2Fother.net&src=www.google.com", "google.com", True),
+    ("https://www.google.com/url?q=other.net&sa=t", "google.com", True),
+    ("https://www.google.com/url?q=https%3A%2F%2Fdocs.google.com&sa=t", "google.com", False),
+    ("https://www.google.com/url?q=%2F%2Fother.net%2Fa", "google.com", True),
+    ("https://google.com/url?q=https%253A%252F%252Fother.net%2526x%253Dgoogle.com", "google.com", True),
+    ("https://wsrv.nl/?url=other.net/images/a.jpg&w=200", "wsrv.nl", True),
+    ("https://google.com/search?q=asyncio.Task&hl=en", "google.com", False),
+])
+def test_redirect_parameters_are_read_one_by_one(url, allow, dropped):
+    assert _excluded_source({"url": url}, SourcePolicy(allow=(allow,))) is dropped
+    if dropped:
+        assert _excluded_source({"url": url}, SourcePolicy(deny=("other.net",)))
+
+
 @pytest.mark.parametrize("spelling", ["ads.münchen.de", "ads.xn--mnchen-3ya.de"])
 def test_exclusion_overrides_inclusion_for_international_hosts(spelling):
     policy = SourcePolicy.parse(["münchen.de"], [spelling], None, None, None)
