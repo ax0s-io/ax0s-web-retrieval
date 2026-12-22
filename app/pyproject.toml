@@ -15,6 +15,9 @@ dependencies = [
   "fastmcp==4.1.0",
   "pypdfium2==5.14.0",
   "html-to-markdown==3.18.1",
+  "certifi==2026.7.22",
+  "cryptography==50.0.2",
+  "websockets==17.2",
 ]
 
 [tool.uv]

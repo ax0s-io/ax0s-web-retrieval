@@ -3,7 +3,7 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **Offline (Dec 21, 2026):** 1,178 app tests and 21 Track 3 harness tests passed. All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
+- **Offline (Dec 21, 2026):** 1,330 app tests and 21 Track 3 harness tests passed. All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
 - **Live (Dec 21, 2026):** The running stack passed 42/42 checks in `scripts/validate.py` and 7/7 in `scripts/check-jail.sh`. These checks predate the extraction and search fixes above.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
 
@@ -18,16 +18,16 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | Smokescreen v0.1.0 | active | Every SSRF case below is refused at the proxy, including after redirects and DNS rebinding. |
 | Trafilatura 2.3.1 | active | The gateway selected it on 180 of 181 Scrapinghub articles. Trafilatura alone scored 0.9598 F1 with comments disabled. |
 | html-to-markdown 3.18.1 | active | Fills the gaps article extraction drops on hub pages, code blocks, and pricing cards (see "Article vs page"). |
-| pdfium | active | arXiv 1706.03762 yields 39,739 chars with `[page N]` markers. Scanned PDFs are flagged `incomplete`. |
+| pdfium | active | arXiv 1706.03762 yields 39,739 chars with `[page N]` markers. Scanned PDFs go through local OCR. |
 | Scrapling (base parser) | active | Fields and tables come from cached HTML with no refetch. A miss stays empty, with a warning. |
 | Wikipedia MediaWiki + scholarly lane | active | Parallel zero-key MediaWiki API plus OpenAlex, CrossRef, and NIH PMC for encyclopedic and scholarly cues. |
 | DDGS 9.16.0 | active, news only | Text backends proved unreliable from server IPs, so text was dropped. News backends (`duckduckgo`, `bing`) are set explicitly and checked at startup; used when SearXNG news fails, returns undated items, or returns fewer than 4 results. |
 | StackExchange API / GitHub raw | active | StackOverflow returns 403 to plain fetches; the API returns the question and answers. |
 | Keenable adapter | **installed, disabled by default** | Off by default (`KEENABLE_ENABLED=false`) so the stack runs 100% self-hosted at $0 API fees. Opt in via `KEENABLE_ENABLED=true` in `.env`. |
-| Crawl4AI 0.9.5 | **installed, disabled by default** | On a 30-URL comparison of rendering off vs on, rendering changed the outcome of one page (StackOverflow), which the StackExchange API now covers. It is an 8.2 GB image that would run idle. Pages that need a browser are flagged `incomplete` or `needs_browser` for a browser tool instead. One command turns it on (see `README.md`). |
+| headless-shell (Chromium 160) | **optional, disabled by default** | Replaced Crawl4AI on December 21, 2026. On 189 benchmark URLs that plain HTTP could not read, 32 qualified for the browser and 24 became readable. The two peaked at 524 MB (this) and 2,418 MB (Crawl4AI) of memory, 39% and 142% of a core on average; the image is 833 MB instead of 8.18 GB. Crawl4AI in the shipped setup read almost nothing: it pinned IPv6 addresses the container could not reach. |
 | mcp-searxng 2.6.0 | **evaluated, not adopted** | See "Comparison with mcp-searxng" below. |
 
-## Offline unit and fixture tests: 1,178 app tests
+## Offline unit and fixture tests: 1,330 app tests
 
 These run in `app/tests` against a local mock server plus 10 frozen real pages (`tests/fixtures/html`), requiring no internet access:
 
@@ -224,7 +224,7 @@ During evaluation, `mcp-searxng` 2.6.0 (0 npm audit advisories) was tested on 12
 - Office documents
 
 **Not tested:**
-- the Crawl4AI path in continuous use, since it is off by default (it was jailed and tested before being disabled)
+- the browser path in continuous use, since it is off by default
 - authenticated or per-user pages (deliberately unsupported: there are no cookies or credentials)
 
 **Exposure:** MCP and HTTP bind to `127.0.0.1:8890` by default with no auth token. Put the service behind a private network or reverse proxy if exposing it off localhost, and keep `ALLOWED_HOSTS` restricted. Host and Origin checks block browser-based cross-site calls.

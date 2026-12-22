@@ -102,7 +102,7 @@ All three tools are exposed on both HTTP (`/v1/search`, `/v1/read`, `/v1/extract
 | Endpoint / MCP tool | Purpose | Key options |
 |---|---|---|
 | `POST /v1/search` (`web_search`) | Self-hosted SearXNG metasearch, parallel Wikipedia MediaWiki API + OpenAlex/CrossRef/NIH PMC scholarly lane, optional multi-query `fuse`, cleaned query-focused excerpts, and optional third-party Keenable backend (with deterministic multi-hop follow-ups) when `KEENABLE_ENABLED=true` | `queries`, `objective`, `mode` (`general` or `news`), `max_results`, `time_range`, `region`, `excerpts`, `excerpt_chars`, `exclude_domains`, `fuse`, `fresh` |
-| `POST /v1/read` (`web_read`) | Fetch up to 20 URLs concurrently as clean Markdown, preserving articles, hub/list pages, native Markdown, JSON, CSV/TSV, PDFs, GitHub raw files, arXiv HTML, and StackExchange answers | `urls`, `objective` (BM25 passage focus), `section`, `max_chars`, `offset`, `format` (`auto`, `article`, `page`), `render`, `fresh` |
+| `POST /v1/read` (`web_read`) | Fetch up to 20 URLs concurrently as clean Markdown, preserving articles, hub/list pages, native Markdown, JSON, CSV/TSV, PDFs (scans through local OCR), Office documents, EPUB, notebooks, GitHub files and listings, arXiv HTML, PubMed and PubMed Central, and StackExchange answers | `urls`, `objective` (BM25 passage focus), `section`, `max_chars`, `offset`, `format` (`auto`, `article`, `page`), `render`, `fresh` |
 | `POST /v1/extract` (`web_extract`) | Extract exact CSS (`::text`, `::attr(name)`) or XPath fields and HTML tables via Scrapling, reusing cached HTML when present | `url`, `fields`, `tables`, `fresh` |
 
 Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
@@ -113,7 +113,8 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 - **Host and Origin checks.** The HTTP middleware rejects unrecognized `Host` headers (HTTP 421) and cross-origin browser requests (HTTP 403) to block DNS rebinding.
 - **Credential guard.** Search queries matching common API keys, JWTs, or private key headers are rejected locally (`sensitive_query`) before leaving the host.
 - **Deterministic routing.** No LLM runs inside the gateway. Every fallback, retry, cache hit, and extraction decision follows the fixed decision table in [`ROUTING.md`](ROUTING.md). Agent usage guidelines live in [`RESEARCH.md`](RESEARCH.md).
-- **Optional browser rendering.** Headless Chromium via Crawl4AI plus CoreDNS is disabled by default. To enable it for JS-only sites, set `COMPOSE_PROFILES=render`, `CRAWL4AI_URL=http://crawl4ai:11235`, and `CRAWL4AI_API_TOKEN` in `.env`, then run `docker compose up -d`.
+- **Optional browser rendering.** Off by default. For pages that build their content with JavaScript, set `COMPOSE_PROFILES=render` and `BROWSER_URL=http://chrome:9222` in `.env`, then run `docker compose up -d`. Headless Chromium runs in the same jail with a throwaway profile per page, no stealth patches and no simulated input. Pages that refuse the plain request are never sent to it.
+- **Optional archive fallback.** Off by default. With `ARCHIVE_FALLBACK=true`, a page that is gone, or whose host is down, comes back as the Internet Archive's latest copy, labelled with its capture date. This tells archive.org which dead URLs were read; URLs with a query string are never sent, and refused pages never use it.
 - **Optional third-party Keenable backend.** Disabled by default (`KEENABLE_ENABLED=false`). Setting `KEENABLE_ENABLED=true` (keyless public endpoint or with `KEENABLE_API_KEY`) sends general search queries to `api.keenable.ai`; see [`ROUTING.md`](ROUTING.md) for `auto` routing, hedging, rescue, multi-hop follow-ups, and SearXNG fallback behavior.
 
 ## Testing and verification
