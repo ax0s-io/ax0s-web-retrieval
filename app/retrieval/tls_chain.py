@@ -6,6 +6,7 @@ expired, self-signed, mismatched or untrusted certificate acceptable."""
 
 import asyncio
 import base64
+import hashlib
 import os
 import ssl
 import tempfile
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import AuthorityInformationAccessOID
 from cryptography.x509.verification import PolicyBuilder, Store
 
+MAX_BUNDLES = 64  # about 250 KB each, on a memory-backed /tmp
 MISSING_ISSUER = "unable to get local issuer certificate"
 
 
@@ -55,9 +57,16 @@ def _verified_bundle(host: str, leaf: x509.Certificate, chain: list[x509.Certifi
     verifier = PolicyBuilder().store(Store(x509.load_pem_x509_certificates(roots))).time(
         datetime.now(timezone.utc)).build_server_verifier(x509.DNSName(host))
     trusted = verifier.verify(leaf, chain)  # raises VerificationError
-    fd, path = tempfile.mkstemp(suffix=".pem", dir=folder)
-    with os.fdopen(fd, "wb") as f:
-        f.write(roots + b"\n" + b"".join(c.public_bytes(Encoding.PEM) for c in trusted[1:-1]))
+    extra = b"".join(c.public_bytes(Encoding.PEM) for c in trusted[1:-1])
+    # Named by content: hosts with the same issuer share a file, and none is removed while a request may use it.
+    path = os.path.join(folder, hashlib.sha256(extra).hexdigest() + ".pem")
+    if not os.path.exists(path):
+        if len(os.listdir(folder)) >= MAX_BUNDLES:
+            raise ValueError("too many certificate bundles")
+        fd, new = tempfile.mkstemp(dir=folder)
+        with os.fdopen(fd, "wb") as f:
+            f.write(roots + b"\n" + extra)
+        os.replace(new, path)
     return path
 
 

@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 
-from . import content, extract, feeds, sources
+from . import content, extract, feeds, public_apis, sources
 from .net import FetchError, Response, retry_after_seconds
 from .documents import KINDS as DOCUMENT_KINDS, LARGE_PDF_SECONDS, OCR_PAGES, OCR_SECONDS, SECONDS, DocumentFailure, has_ocr
 from .render import RenderError
@@ -123,6 +123,10 @@ STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
 ARTICLE_KEY = "#article"
 
 
+def _waf_challenge(resp: Response) -> bool:
+    return resp.status == 202 and ("x-amzn-waf-action" in resp.headers or len(resp.body) < 4096)
+
+
 class ReadMixin:
     async def _in_thread(self, size: int, fn, *args, **kwargs):
         """asyncio.to_thread for work on text that is already here, one large text at a time."""
@@ -177,6 +181,8 @@ class ReadMixin:
         return resp
 
     async def _render(self, canon: str, route: list, reason: str) -> dict:
+        if public_apis.interval(canon):  # the browser wouldn't send our name or keep the API's pace
+            raise RenderError("this is a data API, not a page", kind="unsupported")
         t = time.monotonic()
         _release_large()
         try:
@@ -557,9 +563,7 @@ class ReadMixin:
                 break
             if resp is not None:
                 parse_start = time.monotonic()
-                waf_challenge = resp.status == 202 and (
-                    "x-amzn-waf-action" in resp.headers or len(resp.body) < 4096
-                )
+                waf_challenge = _waf_challenge(resp)
                 if resp.status >= 400 or waf_challenge:
                     challenge = waf_challenge or (kind == "html" and content.looks_blocked(resp.body, self.s.thin_chars))
                     if not (challenge or resp.status in (401, 403)):
@@ -585,7 +589,10 @@ class ReadMixin:
                         async with self.documents.lane():
                             doc = await self.documents.parse(kind, resp.body)
                     except DocumentFailure as e:
+                        if kind == "notebook" and e.kind == "malformed_content":  # JSON that only mentions notebook fields
+                            return self._doc(content.json_doc(resp.body, resp.headers.get("content-type", "")), resp, "native-json")
                         raise Failure(e.kind, f"the {kind} file could not be read: {e}") from None
+                    del doc["read"], doc["stopped"]  # page counts, for PDFs
                     route.append({"step": kind, "ms": ms(parse_start), "chars": len(doc["content"])})
                     if not doc["content"].strip():
                         doc.update(incomplete=True, warning=f"the {kind} file has no text")
@@ -612,7 +619,7 @@ class ReadMixin:
                         ch = plea and content.is_challenge(resp.body, self.s.thin_chars)
                         d, st = self._html(html, resp.final_url, want=want)
                         n_chars = content.text_len(d.get("content") or "")
-                        js_shell = False if ch else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
+                        js_shell = not ch and n_chars < self.s.thin_chars and (plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars))
                         d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 
@@ -823,7 +830,7 @@ class ReadMixin:
             raise Failure.of(e) from None
         await _claim_large(len(resp.body))
         kind = content.kind_of(resp.content_type, resp.body, resp.final_url)
-        challenge = kind == "html" and content.is_challenge(resp.body, self.s.thin_chars)
+        challenge = _waf_challenge(resp) or (kind == "html" and content.is_challenge(resp.body, self.s.thin_chars))
         if challenge or resp.status >= 400:
             if challenge or resp.status in (401, 403):
                 raise self._refused(resp, challenge)

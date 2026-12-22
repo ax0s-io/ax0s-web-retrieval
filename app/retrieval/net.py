@@ -4,7 +4,6 @@ retry, Retry-After handling, a size cap, no cookie jar, and robots.txt checks.""
 
 import asyncio
 import email.utils
-import os
 import random
 import re
 import socket
@@ -345,9 +344,7 @@ class Fetcher:
             async def download(issuer: str) -> bytes:
                 return (await self._once(issuer, 5, 64 * 1024, headers={"Accept": "*/*"})).body
 
-            if len(self.bundles) >= 32:  # each bundle is about 250 KB on a memory-backed /tmp
-                for path in filter(None, self.bundles.values()):
-                    os.unlink(path)
+            if len(self.bundles) >= 5000:
                 self.bundles.clear()
             self.bundles[host] = await tls_chain.complete(url, self.s.egress_proxy, download, self.bundle_dir.name)
         return bool(self.bundles.get(host))

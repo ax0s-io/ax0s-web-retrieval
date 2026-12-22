@@ -24,6 +24,9 @@ REFUSED = [
     "https://pypi.org/search/?q=x", "https://pypi.org/simple/requests/", "https://dblp.org/search?q=x",
     "https://api.dblp.org/v1/lookup", "https://evil.example/https://pypi.org/pypi/requests/json",
     "https://pypi.org.evil.example/pypi/requests/json",
+    "https://zenodo.org/api/records/../users", "https://zenodo.org/api/records/%2e%2e/users",
+    "https://zenodo.org/api/records/1/%66iles-archive", "https://api.dblp.org/v1/rec/../lookup",
+    "https://api.dblp.org/v1/search/publ/api/other",
 ]
 
 
@@ -62,6 +65,8 @@ def test_api_calls_use_our_name_and_pace_and_take_no_for_an_answer(status):
     ("https://dblp.org/rec/conf/semweb/AuerBKLCI07.bib", "https://api.dblp.org/v1/rec/conf/semweb/AuerBKLCI07.bib?app=ax0s-web-retrieval_0.2.1"),
     ("https://api.dblp.org/v1/pid/g/JimGray.xml", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=ax0s-web-retrieval_0.2.1"),
     ("https://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1", None),
+    ("https://dblp.org/search/publ/api?q=a&app=mine_1", "https://api.dblp.org/v1/search/publ/api?q=a&app=mine_1"),
+    ("http://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1"),
     ("https://dblp.org/rec/conf/semweb/AuerBKLCI07.html", None),
     ("https://dblp.org/pid/g/JimGray", None),
 ])

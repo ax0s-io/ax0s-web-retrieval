@@ -16,7 +16,7 @@ import pypdfium2 as pdfium
 from retrieval import content, documents, service_read, sources, tls_chain
 from retrieval.config import Settings
 from retrieval.net import FetchError, Response, RobotsRules
-from retrieval.render import Chrome, RenderError
+from retrieval.render import Chrome, RenderError, flatten_shadow
 from retrieval.service import Service
 
 URL = "https://example.com/doc"
@@ -615,3 +615,55 @@ def test_missing_intermediate_is_fetched_and_verified(tmp_path, monkeypatch, ove
     assert bool(path) is completes
     if path:
         assert open(path).read().count("BEGIN CERTIFICATE") == 2
+        assert asyncio.run(go()) == path  # same issuer, same file, never replaced under a running request
+
+
+def test_flattened_shadow_roots_do_not_unbalance_ordinary_templates():
+    page = ("<html><body><script>var t = '<template>';</script><my-el><template shadowrootmode=\"open\"><p>shadow</p>"
+            "<template id=x>hidden</template></template></my-el><template>row</template><p>after</p></body></html>")
+    out = flatten_shadow(page)
+    assert "<my-el><div><p>shadow</p><template id=x>hidden</template></div></my-el>" in out
+    assert "<template>row</template><p>after</p>" in out and "'<template>'" in out
+    assert flatten_shadow("<template>row</template>") == "<template>row</template>"
+
+
+def test_a_recovered_page_with_a_javascript_plea_is_complete(make, monkeypatch):
+    svc = make()
+    calls = browser(svc)
+    text = "".join(f"<p>Paragraph {i} explains how the river gauge is read and why the figure matters.</p>" for i in range(12))
+    page = f"<html><body><noscript>Please enable JavaScript to continue.</noscript><article><h1>Gauge</h1>{text}</article></body></html>"
+    monkeypatch.setattr("retrieval.content.looks_blocked", lambda *a: True)
+    serve(svc, monkeypatch, {URL: page.encode()})
+    doc = read(svc)
+    assert doc["outcome"] == "ok" and "Paragraph 11" in doc["content"] and calls == []
+
+
+def test_extract_never_sends_a_waf_challenge_to_the_browser(make, monkeypatch):
+    svc = make()
+    calls = browser(svc)
+    serve(svc, monkeypatch, {URL: (202, "text/html", "<html><script src=challenge.js></script></html>")})
+    out = asyncio.run(svc.extract(URL, fields={"h": "h1::text"}, fresh=True))
+    assert out["error"]["kind"] == "needs_browser" and calls == []
+
+
+def test_a_public_api_never_goes_to_the_browser(make, monkeypatch):
+    svc = make()
+    calls = browser(svc)
+    doc = asyncio.run(svc.read(["https://pypi.org/pypi/requests/json"], render="always"))["results"][0]
+    assert doc["error"]["kind"] == "render_failed" and calls == []
+
+
+def test_json_that_only_mentions_notebook_fields_stays_json(make, monkeypatch):
+    svc = make()
+    body = b'{"type": "notebook", "content": {"cells": [], "nbformat": 4}}'
+    serve(svc, monkeypatch, {URL: (200, "application/json", body)})
+    doc = read(svc)
+    assert doc["outcome"] == "ok" and doc["backend"] == "native-json" and '"nbformat": 4' in doc["content"]
+
+
+def test_document_page_counts_stay_internal(make, monkeypatch):
+    svc = make()
+    body = b'{"cells": [{"cell_type": "markdown", "source": ["Hello notebook"]}], "nbformat": 4, "metadata": {}}'
+    serve(svc, monkeypatch, {URL: (200, "application/json", body)})
+    doc = read(svc)
+    assert "Hello notebook" in doc["content"] and not {"read", "stopped"} & set(doc)

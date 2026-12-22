@@ -11,7 +11,7 @@ HEADERS = {"User-Agent": "ax0s-web-retrieval/0.2.1 (mailto:open@ax0s.io)", "Acce
 APIS = (
     (re.compile(r"https?://(?:export\.)?arxiv\.org/api/query\?", re.I), 3.0),
     (re.compile(r"https://zenodo\.org/api/records(?:[/?](?!.*files-archive)|$)", re.I), 2.0),
-    (re.compile(r"https://api\.dblp\.org/v1/(?:search/(?:publ|author|venue|inst)/api|(?:rec|pid|streams|inst)/)", re.I), 1.0),
+    (re.compile(r"https://api\.dblp\.org/v1/(?:search/(?:publ|author|venue|inst)/api(?=[?#]|$)|(?:rec|pid|streams|inst)/)", re.I), 1.0),
     (re.compile(r"https://pypi\.org/pypi/[^/?#]+(?:/[^/?#]+)?/json(?:[?#]|$)", re.I), 1.0),
 )
 DBLP = re.compile(r"https?://(?:www\.)?(?:api\.dblp\.org/v1|dblp\.org)/((?:search/(?:publ|author|venue|inst)/api\b|(?:rec|pid|streams|inst)/[^?#]+\.(?:xml|rdf|nt|ttl|bib|ris|rss)(?=[?#]|$))[^#]*)", re.I)
@@ -19,11 +19,17 @@ DBLP = re.compile(r"https?://(?:www\.)?(?:api\.dblp\.org/v1|dblp\.org)/((?:searc
 
 def interval(url: str) -> float | None:
     """Seconds to leave between requests to this API, or None when the URL isn't one of them."""
+    path = urlsplit(url).path
+    if "%" in path or "/." in path:  # an escape or dot segment could reach another endpoint
+        return None
     return next((gap for pattern, gap in APIS if pattern.match(url)), None)
 
 
 def dblp_url(url: str) -> str | None:
     """dblp moved programs to api.dblp.org in December 2026 and asks them to name themselves."""
-    if not (m := DBLP.match(url)) or "app" in parse_qs(urlsplit(url).query):
+    if not (m := DBLP.match(url)):
         return None
-    return f"https://api.dblp.org/v1/{m[1]}{'&' if '?' in m[1] else '?'}app=ax0s-web-retrieval_0.2.1"
+    target = f"https://api.dblp.org/v1/{m[1]}"
+    if "app" not in parse_qs(urlsplit(url).query):
+        target += f"{'&' if '?' in m[1] else '?'}app=ax0s-web-retrieval_0.2.1"
+    return None if target == url else target
