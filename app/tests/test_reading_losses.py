@@ -3,6 +3,7 @@
 import pytest
 
 from retrieval import content
+from retrieval.content_tables import set_intent
 
 URL = "https://example.org/x"
 PROSE = "<p>" + "The survey office publishes a yearly review of coastal stations and their crews. " * 4 + "</p>"
@@ -86,3 +87,17 @@ def test_url_requests_and_short_pages_keep_every_link():
 )
 def test_ordinary_list_questions_are_set_requests(query, wanted):
     assert content.set_intent(query) is wanted
+
+
+@pytest.mark.parametrize("query", [
+    "What gets installed with Python?", "What causes red eyes?", "Which HBO series premiered in 2011?",
+    "Are they on the delegates list?", "What is a sanctions list?", "How to sort a numbers list?",
+])
+def test_questions_that_only_look_like_list_requests(query):
+    assert not set_intent(query)
+
+
+@pytest.mark.parametrize("query", ["wait_for timeout", '"wait_for"'])
+def test_escaped_identifier_late_in_an_oversized_line_is_kept(query):
+    line = "filler words " * 300 + "wait\\_for raises TimeoutError " + "other words " * 300
+    assert "wait_for raises" in content.focus(line, query, 600)[0]

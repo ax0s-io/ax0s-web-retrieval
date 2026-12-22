@@ -15,9 +15,10 @@ ENUM = re.compile(
     r"|\b(?:names?|roster|set|list)\s+of\s+(?:all|every)\b"
     r"|\b(?:which|what)\s+(?:[a-z-]+\s+){0,2}?(?:[a-z-]{2,}(?<!s)s|people|children)\s+(?:are|were|have|do|did|can|qualify|meet|include|belong)\b"
     r"|\b(?:which|what)\s+(?:are|were)\s+(?:the\s+)?(?:[\w.'/-]+\s+){0,4}?" + PLURAL + r"\b"
-    r"|\b(?:which|what)\s+(?:[\w.-]+\s+){0,2}?" + PLURAL + r"\s+(?:[a-z]+ed|support|use|contain|exist)\b"
+    # Not "What causes red eyes?" (a verb) or "Which HBO series premiered?" (one of them).
+    r"|\b(?:which|what)\s+(?!(?:causes|gets|happens|keeps|makes)\b)(?:[\w.-]+\s+){0,2}?(?!series\b)" + PLURAL + r"\s+(?:[a-z]{2,}ed|support|use|contain|exist)\b"
     r"|^(?:(?:a|the|full|complete)\s+)*list\s+of\s+(?:[\w.'/-]+\s+){0,5}?" + PLURAL + r"\b"
-    r"|" + PLURAL + r"\s+list\s*\??$",
+    r"|^(?!(?:are|were|what|which|who|how|can|could|should|do|has|have|will)\b)[^?\n]*" + PLURAL + r"\s+list\s*\??$",
     re.IGNORECASE,
 )
 SINGULAR = re.compile(

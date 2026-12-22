@@ -177,7 +177,7 @@ def _rank(text: str, objective: str) -> _FocusRank | None:
             if t not in d and (tf := stems.get(t)):
                 s += w * tf * (k1 + 1) / (tf + norm)
         if s > 0 and (q_bigrams or q_phrases):
-            low = passage.lower()
+            low = passage.lower().replace("\\_", "_")
             s += 1.2 * sum(1 for bg in q_bigrams if bg in low)
             if q_phrases:
                 exact = [ph for ph in q_phrases if ph.search(low)]
