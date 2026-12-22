@@ -235,12 +235,37 @@ def _is_catalog(tree, main, og_type: str) -> bool:
             and main.find(".//*[@id='comments']//article") is None)
 
 
+CELL_WRAPPERS = ("ul", "ol", "dl", "li", "dt", "dd", "div", "section", "center", "label", "time")
+
+
+def _inline_cells(table: lxml.html.HtmlElement) -> None:
+    """Trafilatura blanks lists, linked blocks and dates inside cells. Keep their text inline."""
+    wrappers = list(table.iter(*CELL_WRAPPERS))
+    if not wrappers:
+        return
+    lxml.etree.strip_elements(table, "style", with_tail=False)
+    size = len(" ".join(table.text_content().split()))
+    linked = sum(len(" ".join(a.text_content().split())) for a in table.iter("a")) / max(size, 1)
+    if (linked > 0.75 or table.xpath(".//pre|.//form|.//blockquote|.//h1|.//h2|.//h3")
+            or any(len(cell.text_content()) > 1500 for cell in table.iter("td", "th"))):
+        return  # navigation or page layout
+    if linked > 0.4:
+        # It deletes any table that is mostly links. Prefer the facts to their targets.
+        for a in {a for node in wrappers for a in node.iter("a")}:
+            a.drop_tag()
+    for node in wrappers:
+        node.text = " " + (node.text or "")
+        node.tail = " " + (node.tail or "")
+        node.drop_tag()
+
+
 def _prepare_article_tables(tree: lxml.html.HtmlElement) -> None:
     # Trafilatura emits a delimiter row per header (including captions),
     # but none at all for td-only grids. Match the page converter's first row.
     for table in tree.iter("table"):
         if table.get("role") == "presentation" or table.find(".//table") is not None:
             continue
+        _inline_cells(table)
         row = table.find(".//tr")
         if row is None or len(row) < 2:
             continue
