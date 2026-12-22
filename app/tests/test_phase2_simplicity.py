@@ -245,10 +245,10 @@ def test_retry_pacing_and_optional_headers_follow_host_policy(exclusive):
 
         fetcher._once = once
         await fetcher.get(url, exclusive_host=exclusive, paced=False, retries=1, headers={})
-        assert calls == [(exclusive, {"headers": {}})] * 2
+        assert calls == [(exclusive, {"headers": {}, "arriving": 60.0})] * 2
         assert ("example.org" in fetcher.host_next) == exclusive
         await fetcher.get(url, exclusive_host=False)
-        assert calls[-1] == (False, {})
+        assert calls[-1] == (False, {"arriving": 60.0})
         with pytest.raises(FetchError, match="^fetch failed$"):
             await fetcher.get(url, retries=-1)
         assert fetcher.pending == 0
