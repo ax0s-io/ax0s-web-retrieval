@@ -94,10 +94,11 @@ export default function (pi) {
 }
 """
 
-# Dataset hosts, their mirrors, and pages whose URL names one of the benchmarks.
+# Dataset hosts, their mirrors, pages whose URL names one of the benchmarks, and Keenable's own AI-written pages,
+# some of which work out the answer to a benchmark question.
 LEAK_URL = re.compile(
     r"huggingface|\bhf[-.]|kaggle\.com|browse[-_]?comp|deep[-_]?search[-_]?qa|frames[-_]?benchmark"
-    r"|google/frames|web-search-api-benchmark|simple-evals", re.I)
+    r"|google/frames|web-search-api-benchmark|simple-evals|cards\.keenable\.ai", re.I)
 LEAK_RUN = 15  # consecutive question words; an excerpt can cut a copied question short
 
 
@@ -188,7 +189,7 @@ def is_leak(row: dict, question: str) -> bool:
 
 def gateway_search(base: str, exclude: list[str]):
     def search(query: str) -> dict:
-        res, _ = track3.live_search(base, query, exclude, 2200)
+        res, _ = track3.live_search(base, query, exclude, None)  # None: the gateway's default length
         if res["outcome"] not in track3.SEARCH_OUTCOMES:
             raise RuntimeError(f"outcome {res['outcome']}: {(res.get('error') or {}).get('kind')}")
         return res
@@ -196,11 +197,12 @@ def gateway_search(base: str, exclude: list[str]):
 
 
 def keenable_search(exclude: list[str]):
-    """The published Keenable request. A reference arm: harness and date change, the API does not."""
+    """The published Keenable request without its AI-written pages. A reference arm in the same harness."""
     def search(query: str) -> dict:
         req = urllib.request.Request(
             "https://api.keenable.ai/v1/search",
-            data=json.dumps({"query": query, "max_results": MAX_RESULTS, "exclude_domains": exclude}).encode(),
+            data=json.dumps({"query": query, "max_results": MAX_RESULTS, "exclude_domains": exclude,
+                             "disable_cards": True}).encode(),
             headers={"Content-Type": "application/json", "X-API-Key": os.environ["KEENABLE_API_KEY"], "User-Agent": "ax0s-web-retrieval-bench"},
         )
         with urllib.request.urlopen(req, timeout=45) as r:

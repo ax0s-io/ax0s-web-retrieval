@@ -148,6 +148,8 @@ FreshQA false-premise split: `ax0s-web-retrieval` ranks **#1 of 11** on both `ne
 
 Paired exact McNemar significance (`--support-check`): `ax0s-web-retrieval` posts statistically significant wins across all three datasets over Firecrawl (`p < 0.01`), Tavily (`p < 0.03`), and SerpApi (`p < 10^-19`); beats You.com on SimpleQA (`p = 0.032`); and beats Keenable on FreshQA (`p = 0.0013`).
 
+**Rerun on Dec 22, 2026** (commit `b98febb`, self-hosted, same 2,182 questions): 63.6% correct and supported overall, 92.1% on SimpleQA, 83.2% on FreshQA and 20.4% on FRAMES, with 93.8% precision when it answered. Every difference from the table above is small. Scores are in `results/track3_b98febb.jsonl`.
+
 ### Search latency (self-hosted Track 3)
 
 From `results/track3_full_2182.jsonl`:
@@ -177,50 +179,59 @@ Search failures and invalid grades go to `track3_fresh.errors.jsonl` and stop th
 
 Set `ANTHROPIC_API_KEY` when using `--llm anthropic` (or pass `--llm claude` to call the Claude CLI).
 
-## Agent track: up to 10 searches per question (Dec 21, 2026, commit `a13ba6b`)
+## Agent track: up to 10 searches per question (Dec 22, 2026, commit `61ceb85`)
 
-`run_agent.py` rebuilds upstream's `runs/agent-2026-11`: a Haiku 5.5 agent with one `search` tool answers FRAMES, DeepSearchQA and BrowseComp questions with up to 10 searches. An answer scores only if it is correct and the results state it. DeepSearchQA scores are F1.
+`run_agent.py` rebuilds upstream's `runs/agent-2026-11`: a Haiku 5.5 agent with one `search` tool answers FRAMES, DeepSearchQA and BrowseComp questions with up to 10 searches. "Correct and supported" means the answer is right and the search results state it. DeepSearchQA scores are F1.
 
-150 fixed questions from the 948 that need search (57 FRAMES, 48 DeepSearchQA, 45 BrowseComp), balanced by published difficulty. Published rows cover the same questions. The gateway arms ran back to back on a private stack.
+All 948 questions that need search: 360 FRAMES, 308 DeepSearchQA, 280 BrowseComp. The gateway (`KEENABLE_ENABLED=true`) and the bare Keenable API ran in the same harness from one queue, both arms of a question next to each other and in alternating order. Published rows cover the same questions but come from upstream's own harness in November.
 
-| | Parity (100 = mean of Exa and Parallel) | Correct and supported (95% range) | Correct | FRAMES | DeepSearchQA | BrowseComp | Searches | Search p50 / p90 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Gateway, `KEENABLE_ENABLED=true`** | 112 | **71.2** (65.6-76.9) | 74.6 | 68.4 | 78.8 | 66.7 | 4.5 | 0.4 / 0.8 s |
-| Parallel, published | 108 | 68.6 (63.8-73.2) | 76.6 | 70.2 | 72.6 | 62.2 | 4.8 | 2.7 / 3.8 s |
-| Keenable API, our harness | 108 | 68.2 (62.9-73.6) | 71.6 | 61.4 | 79.9 | 64.4 | 4.6 | 0.4 / 0.7 s |
-| Keenable, published | 99 | 62.8 (57.6-68.2) | 70.8 | 70.2 | 62.9 | 53.3 | 4.5 | 0.3 / 0.7 s |
-| Exa, published | 92 | 58.0 (52.2-64.1) | 67.3 | 64.9 | 56.3 | 51.1 | 4.9 | 0.5 / 1.3 s |
-| Brave, published | 73 | 46.2 (40.9-51.7) | 53.5 | 75.4 | 15.3 | 42.2 | 6.4 | 1.3 / 1.6 s |
-| **Gateway, `KEENABLE_ENABLED=false`** | 63 | **40.0** (34.4-45.6) | 43.3 | 70.2 | 29.1 | 13.3 | 7.0 | 1.5 / 2.1 s |
+| | Correct and supported (95% range) | Correct | FRAMES | DeepSearchQA | BrowseComp | Searches | Search p50 / p90 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Gateway, our harness** | **67.8** (65.5-70.2) | **71.8** | 66.4 | 74.3 | 62.5 | 4.9 | 0.32 / 0.59 s |
+| Keenable API, our harness | 67.3 (64.8-69.8) | 70.8 | 68.3 | 73.9 | 58.6 | 4.7 | 0.39 / 0.51 s |
+| Parallel, published | 64.6 (62.5-66.7) | 71.5 | 68.6 | 63.1 | 61.1 | 4.8 | 2.70 / 3.84 s |
+| Keenable, published | 63.0 (60.7-65.3) | 71.2 | 70.0 | 65.4 | 51.4 | 4.5 | 0.30 / 0.81 s |
+| Exa, published | 57.9 (55.5-60.4) | 68.0 | 67.2 | 57.4 | 46.4 | 4.8 | 0.53 / 1.25 s |
+| Perplexity, published | 57.0 (54.9-59.2) | 66.6 | 68.9 | 53.6 | 45.4 | 4.8 | 0.26 / 0.31 s |
+| cloro, published | 45.6 (43.3-47.8) | 51.0 | 68.3 | 33.2 | 30.0 | 6.0 | 14.16 / 30.50 s |
+| Brave, published | 44.5 (42.5-46.7) | 51.1 | 65.3 | 25.0 | 39.3 | 6.5 | 1.33 / 1.57 s |
 
-- **Keenable on against off:** +31.2 points (95% range +23.7 to +38.6), 57 wins and 8 losses.
-- **On against Parallel:** +2.6 (-4.0 to +9.5). This sample cannot rank them.
-- **On against the bare Keenable API in the same harness:** +3.0 (-2.8 to +9.0), and -0.1 (-6.4 to +6.0) against a second API run that excluded `cards.keenable.ai` (below). The gateway adds no measurable accuracy to Keenable here.
-- **Harness check:** the Keenable API scored 5.4 points above its published row (-0.9 to +11.7) with the same number of searches and latency. That run and the one without `cards.keenable.ai` disagreed by half a point or more on 21 of 150 questions, 10 of them in DeepSearchQA, where those pages appear.
+The set columns show correct and supported. Tavily, Firecrawl, You.com, SerpApi and two further variants scored 24.6 to 38.6.
 
-Scores without question text are in `results/agent_a13ba6b/`; `run_agent.py report` prints every pair.
+- **The gateway adds no measurable accuracy to Keenable.** It scored +0.6 against the bare API (95% range -2.0 to +3.1; 88 wins, 88 losses), and +1.1 (-1.2 to +3.4) on correctness alone. No question set differs measurably either. This was the main comparison, fixed before any score was seen.
+- **We do not claim to beat Parallel.** The gateway is level with it on correctness: +0.3 (-2.1 to +2.9). It is +3.2 (+0.5 to +6.0) on correct and supported, but our support check is more lenient: the Keenable API scored 4.2 points above its own published row on that measure and 0.4 below it on correctness.
+- **Exa and Perplexity:** the gateway is ahead on correctness by 3.9 (+1.0 to +6.8) and 5.3 (+2.5 to +8.1). Harness and date still differ.
+- **Speed and size:** against the bare API, the gateway's median search was faster and its slowest searches were slower (p95 0.92 against 0.60 s). The API client opened a new connection for every search, which accounts for some of its time. The agent read 4% less text per question.
+- **Without Keenable,** the self-hosted gateway scored 40.0 (34.4-45.6) on a fixed 150-question sample at commit `a13ba6b`. With Keenable at `61ceb85`, the same questions scored 71.8: +31.8 (+24.3 to +39.4).
+
+**AI-written pages are left out.** Keenable's index includes pages it writes itself (`cards.keenable.ai`), and some work out the answer to a specific benchmark question. We don't know how that came about. The gateway now asks Keenable to omit them, as did the API arm here, and the harness would drop any that got through. None did, in 4,597 gateway and 4,482 API searches. An earlier gateway run that included them scored 1.3 points higher overall (within noise) and 5.1 higher on DeepSearchQA (0.9 to 9.5). Published rows may include such pages.
+
+**What this does not show:**
+
+- How the other providers would score in our harness. Only Keenable was run in it.
+- Anything about page reading, extraction or rendering. The agent only searches.
+- Small differences. The main comparison could miss a gap of 2 to 3 points. It is one run per arm, and the ranges for other comparisons are not corrected for multiple tests.
 
 **Differences from upstream.** Upstream publishes neither its agent harness nor the raw responses, so a published score cannot be replayed.
 
 - **Agent:** the prompt is verbatim, but the agent runs in Pi rather than `claude -p`. Pi adds short model and working-directory sections to the prompt. The tool description is ours. Thinking is `medium`, Claude Code's default.
 - **List grader:** upstream's prompt is not public. Ours came within 0.05 of the published score on 93% of 576 published DeepSearchQA answers (mean 45.6 against 43.0).
 - **FRAMES grader:** upstream's template. It agreed on 95.5% of 684 published answers and was stricter (70.0 against 73.4).
-- **Support check:** Track 3's prompt over all text the agent saw. It rejected 4 to 8% of correct answers; upstream's rejected 10 to 17%. Our scores are therefore a few points generous, so compare "Correct" too.
-- **Leak filter:** also drops results with 15 consecutive question words, mirrors of Hugging Face, and this benchmark's own repository.
-- **Dates:** the published rows are from November.
+- **Support check:** Track 3's prompt over all text the agent saw. It rejected 5 to 6% of the correct score; upstream's rejected 10 to 15% for its top four.
+- **Leak filter:** also drops results with 15 consecutive question words, mirrors of Hugging Face, this benchmark's own repository and `cards.keenable.ai`.
 
-The Keenable index also returns AI-written topic pages (`cards.keenable.ai`) on 20 of 48 DeepSearchQA questions, some of them close to the question's topic. Excluding them moved the API's total from 68.2 to 71.4, within noise, and DeepSearchQA from 79.9 to 70.9.
-
-BrowseComp questions and answers must not be published in plain text. Scored rows leave them out, but `<out>.traces/` holds them.
+Scores without question text are in `results/agent_61ceb85/`. The self-hosted scores are in `results/agent_a13ba6b/`. BrowseComp questions and answers must not be published in plain text. Scored rows leave them out, but `<out>.traces/` holds them.
 
 ```sh
 curl -o /private/path/browse_comp_test_set.csv \
   https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv
-python3 benchmarks/run_agent.py run --dataset-dir benchmarks/repos/web-search-api-benchmark \
+python3 benchmarks/run_agent.py run --dataset-dir benchmarks/repos/web-search-api-benchmark --n 948 \
   --browsecomp /private/path/browse_comp_test_set.csv --base http://127.0.0.1:8890 \
-  --arm "$(git rev-parse --short HEAD) keenable=false" --out /private/path/agent.jsonl
-python3 benchmarks/run_agent.py report --dataset-dir benchmarks/repos/web-search-api-benchmark \
-  benchmarks/results/agent_a13ba6b/*.jsonl
+  --arm "$(git rev-parse --short HEAD) keenable=true" --out /private/path/gateway.jsonl
+python3 benchmarks/run_agent.py run --dataset-dir benchmarks/repos/web-search-api-benchmark --n 948 \
+  --browsecomp /private/path/browse_comp_test_set.csv --provider keenable --out /private/path/api.jsonl
+python3 benchmarks/run_agent.py report --dataset-dir benchmarks/repos/web-search-api-benchmark --n 948 \
+  benchmarks/results/agent_61ceb85/*.jsonl
 ```
 
-A run makes about 700 to 1,050 searches and takes 8 to 16 minutes with 6 agents. It needs `pi` with an Anthropic subscription login.
+These commands run one arm after the other; our interleaving script is not included. Each arm makes about 4,500 searches and takes about 50 minutes with 6 agents. It needs `pi` with an Anthropic subscription login, and the API arm needs `KEENABLE_API_KEY`. Leave out `--n 948` for the 150-question sample.
