@@ -121,7 +121,7 @@ def parse(body: bytes, url: str) -> dict | None:
     doc = {"title": title}
     for index, item in enumerate(islice(items, MAX_ITEMS + 1)):
         if index == MAX_ITEMS:
-            doc["warning"] = f"Showing the first {MAX_ITEMS} feed entries."
+            doc["cut"] = f"Showing the first {MAX_ITEMS} feed entries."
             break
         heading = _clean(item.find(ns + "title"), 512) or "Untitled"
         link = _link(item, ns, _base(base, item))

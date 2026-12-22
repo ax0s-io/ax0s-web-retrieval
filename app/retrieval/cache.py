@@ -88,6 +88,13 @@ class Cache:
         except sqlite3.Error as e:  # a full or read-only disk costs the cache, not the answer
             log.warning("cache write failed: %s", e)
 
+    def delete(self, ns: str, *keys: str) -> None:
+        try:
+            with self.lock:
+                self.db.executemany("delete from kv where k = ?", [(f"{self.version}:{ns}:{key}",) for key in keys])
+        except sqlite3.Error as e:
+            log.warning("cache delete failed: %s", e)
+
     def _reclaim(self, *, full: bool = False) -> None:
         # Drain the cursor: SQLite returns one row per reclaimed page. Don't wait
         # for external readers to release WAL snapshots while holding our lock.

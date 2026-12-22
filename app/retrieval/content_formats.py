@@ -79,7 +79,7 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
             text = body.decode("utf-8")
         except UnicodeDecodeError:
             return "binary"
-        if head[:1] in (b"{", b"["):
+        if head[:1] in (b"{", b"[") and len(text) <= JSON_MAX:
             try:
                 json.loads(text)
                 return "json"
@@ -340,20 +340,30 @@ def markdown_doc(body: bytes, content_type: str = "") -> dict:
     return {"title": title, "content": _clean_native_markdown(raw)}
 
 
+# Indenting can multiply a deeply nested file's size by 26, and parsing it costs as much again. Past
+# either limit, in characters, the JSON is shown as it came.
+JSON_MAX = 1_000_000
+INDENTED_MAX = 4_000_000
+INDENT = ["\n" + " " * depth for depth in range(51)]
 JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*+"|[{}\[\],:]|[^\s{}\[\],:"]++')
 
 
 def _indent_json(text: str) -> str:
     """Indent valid JSON without re-serializing it, which would drop duplicate keys and turn 1.10 into 1.1."""
-    out, depth, last = [], 0, ""
+    if len(text) > JSON_MAX:
+        raise ValueError("too long to indent")
+    json.loads(text)
+    out, depth, last, size = [], 0, "", 0
     for m in JSON_TOKEN.finditer(text):
         token = m[0]
         if token in "}]":
             depth -= 1
             if last not in "{[":
-                out.append("\n" + " " * min(depth, 50))
+                out.append(INDENT[min(depth, 50)])
+                size += len(out[-1])
         elif last and last in "{[,":
-            out.append("\n" + " " * min(depth, 50))
+            out.append(INDENT[min(depth, 50)])
+            size += len(out[-1])
         if token in "{[":
             depth += 1
         elif token == ":":
@@ -363,15 +373,17 @@ def _indent_json(text: str) -> str:
             token = token if re.search("[\ud800-\udfff]", readable) else readable
         out.append(token)
         last = token
+        size += len(token)
+        if size > INDENTED_MAX:
+            raise ValueError("too long when indented")
     return "".join(out)
 
 
 def json_doc(body: bytes, content_type: str = "") -> dict:
     text = decode_text(body, content_type)
     try:
-        json.loads(text)
         text = _indent_json(text)
-    except (ValueError, RecursionError):  # not JSON, or nested too deeply: show it as it came
+    except (ValueError, RecursionError):  # not JSON, too long, or nested too deeply: show it as it came
         pass
     return {"title": None, "content": f"```json\n{text.strip()}\n```"}
 

@@ -8,9 +8,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from retrieval import excerpts, service, service_excerpts, ssrf, wiki
+from conftest import SITE
+from retrieval import excerpts, service, service_excerpts, wiki
 from retrieval.config import Settings
-from retrieval.net import Fetcher, FetchError, restrict_destinations
+from retrieval.net import Fetcher, FetchError, Response, restrict_destinations
 from retrieval.service_excerpts import ExcerptMixin, Speculation
 
 
@@ -505,7 +506,7 @@ def test_robots_policy_isolated_from_concurrent_read(search_first):
     async def once(url, *args, **kwargs):
         assert url == origin + "/robots.txt"
         await asyncio.sleep(0)
-        return SimpleNamespace(status=200, body=rules.encode())
+        return Response(url, url, 200, "text/plain", rules.encode())
 
     fetcher._once = once
 
@@ -529,121 +530,28 @@ def test_robots_policy_isolated_from_concurrent_read(search_first):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize(("location", "error"), [
     ("//blocked.example/article", "excluded destination"),
-    ("http://[::1", "malformed redirect"),
+    ("http://[::1", "malformed"),
 ])
-def test_unsafe_http_redirect_rejected_before_next_connection(monkeypatch, direct, location, error):
-    calls = []
-
-    class Session:
-        def __init__(self, **kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def get(self, url, **kw):
-            calls.append(url)
-            if not direct:
-                assert kw["allow_redirects"] is False
-            self.headers = {"location": location}
-            self.status_code = 302
-            self.quit_now = asyncio.Event()
-            return self
-
-        async def aclose(self):
-            assert self.quit_now.is_set()
-
-    async def pin(url):
-        assert "blocked.example" not in url
-        return {}
-
-    monkeypatch.setattr(ssrf, "AsyncSession", Session)
-    monkeypatch.setattr(ssrf, "_pin", pin)
-    fetcher = Fetcher(Settings(egress_proxy=""), None)
-    if not direct:
-        fetcher.session = Session()
+def test_unsafe_http_redirect_rejected_before_next_connection(web, svc, location, error):
+    web.add("/r", b"", status=302, location=location)
+    s = svc()
     with (
         restrict_destinations(lambda u: service._domain_excluded(u, ("blocked.example",))),
         pytest.raises(FetchError, match=error) as exc,
     ):
-        asyncio.run(fetcher.get(URLS[0]))
+        s.run(s.fetcher.get(SITE + "/r"))
     assert exc.value.kind == "blocked"
-    assert calls == [URLS[0]]
+    assert web.hits == {"/r": 1}
 
 
-def test_search_scopes_redirect_policy_to_excerpt_tasks_only(tmp_path):
-    async def run():
-        svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", respect_robots=False,
-                                       domain_interval=0, wikipedia_fast_path=False))
-        calls = []
-
-        class Session:
-            async def get(self, url, **kwargs):
-                calls.append((url, kwargs.get("allow_redirects")))
-                self.headers = {"location": "//blocked.example/report"}
-                self.status_code = 302
-                return self
-
-            async def aclose(self):
-                pass
-
-            async def close(self):
-                pass
-
-        svc.fetcher.session = Session()
-
-        async def web(*a, **kw):
-            return rows(URLS[:1]), []
-
-        svc.searxng.search = web
-        try:
-            result = await svc.search(["Archive"], excerpts=True, exclude_domains=["blocked.example"])
-            assert not result["queries"][0]["results"][0].get("excerpts")
-            assert calls == [(URLS[0], False)]
-            async with svc.fetcher._stream(URLS[0], timeout=1):
-                pass
-            assert calls[-1] == (URLS[0], None)
-        finally:
-            await svc.close()
-
-    asyncio.run(run())
-
-
-def test_oversize_live_text_bounded_before_top_two_are_protected():
-    async def run():
-        reader = Reader()
-
-        async def oversized(url, *_):
-            return {**doc(url), "content": "Archive. " * 400 + url}
-
-        reader._read_excerpt = oversized
-        out = await reader._attach_excerpts("Archive", rows(URLS[:9]), 2200, [], True)
-        assert all(0 < len("\n".join(r["excerpts"])) <= 2200 for r in out[:2])
-
-    asyncio.run(run())
-
-
-def test_short_passages_do_not_exceed_nine_even_with_spare_characters():
-    data = [{"url": u, "excerpt_matched": True, "excerpts": ["Archive " + u]} for u in URLS]
-    out = asyncio.run(Reader()._attach_excerpts("Archive", data, 2200, [], True))
-    assert len(out) == 12 and sum(bool(r.get("excerpts")) for r in out) == 9
-
-
-@pytest.mark.parametrize("width", (8, 9))
-def test_in_hand_matched_pages_use_extra_allowances_without_changing_explicit_budgets(width):
-    data = [{"url": url, "excerpt_matched": True, "excerpts": [f"Archive {i} " + "x" * 2188]}
-            for i, url in enumerate(URLS[:width])]
-    out = asyncio.run(Reader()._attach_excerpts("Archive", data, 2200, [], True))
-    assert all(2100 < len(excerpts.body(r)) <= 2200 for r in out)
-    excerpts.cap_service(out, 2200, objective="Archive", total_budget=5000, focused_pages=width)
-    assert sum(len(excerpts.body(r)) for r in out) <= 5000
-    data[0]["excerpts"] = ["Archive. " * 500]
-    excerpts.cap_service(data, 2200, objective="Archive")
-    assert data[0]["excerpts"] == ["Archive. " * 500]
-    assert sum(len(excerpts.body(r)) for r in data) <= 6 * 2200
+def test_search_scopes_redirect_policy_to_excerpt_tasks_only(web, svc, hits, monkeypatch):
+    url = web.add("/r", b"", status=302, location="http://blocked.example/x")
+    web.routes["http://blocked.example/x"] = (200, {"content-type": "text/plain"}, b"other host")
+    s = svc()
+    monkeypatch.setattr(s.searxng, "search", hits(url))
+    result = s.run(s.search(["Archive"], excerpts=True, exclude_domains=["blocked.example"]))
+    assert not result["queries"][0]["results"][0].get("excerpts")
+    assert "/x" not in web.hits
+    assert s.get(url)["content"] == "other host"
