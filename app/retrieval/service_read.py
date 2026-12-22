@@ -17,7 +17,7 @@ from .documents import KINDS as DOCUMENT_KINDS, LARGE_PDF_SECONDS, OCR_PAGES, OC
 from .render import RenderError
 from .urls import URLRejected, host_of, normalize, origin_of
 from .service_common import (
-    BROWSER_HINT, BadRequest, check_length, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
+    BROWSER_HINT, BadRequest, check_length, encodable, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
     now_iso,
 )
 
@@ -779,7 +779,7 @@ class ReadMixin:
     @staticmethod
     def _doc(doc: dict, resp: Response, backend: str) -> dict:
         return {
-            **doc,
+            **encodable(doc),
             "final_url": resp.final_url,
             "http_status": resp.status,
             "content_type": resp.content_type or None,

@@ -88,9 +88,20 @@ def test_keyless_query_is_not_rewritten():
     assert urls.normalize("http://a.example/file?raw") == "http://a.example/file?raw"
 
 
+PAGE_WITH_META = ('<html><head><title>T</title><script type="application/ld+json">%s</script></head><body><article><p>'
+                  + "Enough plain words for an article. " * 20 + "</p></article></body></html>")
+
+
 @pytest.mark.parametrize("body", [b'{"emoji": "\\ud83d"}', b"[" * 100_000 + b"]" * 100_000], ids=["lone-surrogate", "deep"])
 def test_odd_json_is_still_readable(web, svc, body):
     assert svc().get(web.add("/j", body, "application/json"))["outcome"] == "ok"
+
+
+def test_half_an_emoji_in_metadata_can_be_encoded(web, svc):
+    page = PAGE_WITH_META % r'{"@type": "Article", "author": {"name": "Ann \ud83d"}, "datePublished": "2024-01-01"}'
+    out = svc().get(web.add("/a", page.encode()))
+    json.dumps(out, ensure_ascii=False).encode()
+    assert out["author"] == "Ann ?"
 
 
 def test_json_values_are_not_changed(web, svc):

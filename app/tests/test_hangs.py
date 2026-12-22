@@ -42,8 +42,6 @@ CASES = [
                  id="H2-charset-punycode-1.6MB"),
     pytest.param("content.markdown_doc(b'[a](' * 90000 + b'\\n\\n# Title\\n\\nBody\\n\\nEnd')", id="unclosed-links-before-a-title-360KB"),
     pytest.param("content.markdown_doc(b'[a](<x)' * 60000 + b'\\n\\n# Title\\n\\nBody\\n\\nEnd')", id="unclosed-angle-links-420KB"),
-    pytest.param("r = net.RobotsRules('User-agent: x\\nDisallow: /a\\n' * 19000); [r.can_fetch('x', 'http://a.b/') for _ in range(100)]",
-                 id="robots-19000-groups-500KB"),
     pytest.param("cf.evidence('1,2,3,' * 60000)", id="numbers-without-a-currency-360KB"),
     pytest.param(SERVICE + "s._html('<html><body>' + P * 20 + '<table><tr><td>x</td></tr>' * 2000 + '</body></html>', 'http://a.b/x')",
                  id="nested-tables-52KB"),

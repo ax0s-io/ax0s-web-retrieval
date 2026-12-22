@@ -16,6 +16,7 @@ from ddgs.exceptions import RatelimitException, TimeoutException
 
 from . import content
 from .config import Settings
+from .service_common import encodable
 from .urls import URLRejected, host_of, normalize
 
 TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
@@ -878,7 +879,7 @@ class SearXNG:
         if r.status_code != 200:
             raise SearchError(f"searxng HTTP {r.status_code}", "backend_down" if r.status_code >= 500 else "backend_error")
         try:
-            data = r.json()
+            data = encodable(r.json())
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                 raise ValueError("missing results list")
         except ValueError:

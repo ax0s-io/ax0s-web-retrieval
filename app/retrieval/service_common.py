@@ -326,6 +326,20 @@ class BadRequest(ValueError):
 
 
 # Several times the longest seen in 14 days of agent use: query 312, objective 384, section 70, URL 292, selector 182.
+def encodable(value):
+    """JSON may hold half an emoji ("\\ud83d", cut by a length limit). Encoding it would fail the whole reply."""
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return value.encode("utf-8", "replace").decode()
+    elif isinstance(value, dict):
+        return {k: encodable(v) for k, v in value.items()}
+    elif isinstance(value, list):
+        return [encodable(v) for v in value]
+    return value
+
+
 MAX_CHARS = {"query": 2000, "objective": 4000, "section": 1000, "URL": 8192, "selector": 2000, "field name": 200, "domain": 300}
 
 
