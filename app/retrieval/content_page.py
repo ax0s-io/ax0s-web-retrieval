@@ -354,6 +354,9 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
     if root is None:
         root = tree
     _trim_edge_nav(root)
+    # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic.
+    for value in root.xpath(".//@*[contains(., '<!--')]"):
+        del value.getparent().attrib[value.attrname]
     page = lxml.html.tostring(root, encoding="unicode")
     md = html_to_markdown.convert(page).content
     return _trim_leading_link_bars(BLANKS.sub("\n\n", md).strip())

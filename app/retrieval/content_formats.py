@@ -1,5 +1,6 @@
 """Content sniffing, native formats, Markdown structure and serialized PDF parsing."""
 
+import codecs
 import csv
 import json
 import re
@@ -85,6 +86,27 @@ def decode(body: bytes) -> str:
         return body.decode("latin-1")
 
 
+# The Python codec for each encoding the web uses. As in browsers, Latin-1 and ASCII labels mean
+# windows-1252, and labels for anything else (punycode, base64, undefined) are ignored: Python's
+# other codecs can be quadratic or raise their own errors.
+WEB_CODECS = {
+    "utf-8": "utf-8", "utf-16": "utf-16", "utf-16-le": "utf-16-le", "utf-16-be": "utf-16-be",
+    "ascii": "cp1252", "iso8859-1": "cp1252", "iso8859-9": "cp1254", "iso8859-11": "cp874", "tis-620": "cp874",
+    "gb2312": "gb18030", "gbk": "gb18030", "gb18030": "gb18030", "hz": "hz", "big5": "big5hkscs", "big5hkscs": "big5hkscs",
+    "shift_jis": "cp932", "cp932": "cp932", "euc_jp": "euc_jp", "iso2022_jp": "iso2022_jp", "euc_kr": "cp949", "cp949": "cp949",
+    "koi8-r": "koi8-r", "koi8-u": "koi8-u", "cp866": "cp866", "cp874": "cp874", "mac-roman": "mac-roman", "mac-cyrillic": "mac-cyrillic",
+    **{f"iso8859-{n}": f"iso8859-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 10, 13, 14, 15, 16)},
+    **{f"cp125{n}": f"cp125{n}" for n in range(9)},
+}
+
+
+def web_codec(label: str) -> str | None:
+    try:
+        return WEB_CODECS.get(codecs.lookup(label).name)
+    except (LookupError, UnicodeError, ValueError):
+        return None
+
+
 def decode_html(body: bytes | str, content_type: str = "") -> str:
     """Honor the HTTP charset; otherwise detect from the document/bytes."""
     if isinstance(body, str):
@@ -93,46 +115,69 @@ def decode_html(body: bytes | str, content_type: str = "") -> str:
         return trafilatura.utils.decode_file(body)
     header = Message()
     header["content-type"] = content_type
-    if encoding := header.get_content_charset():
+    if codec := web_codec(header.get_content_charset() or ""):
         try:
-            return body.decode(encoding)
-        except (LookupError, UnicodeDecodeError):
+            return body.decode(codec)
+        except UnicodeError:
             pass
     return trafilatura.utils.decode_file(body)
 
 
-FENCE = re.compile(r"^\s*```", re.M)
-TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$", re.M)
-MONEY = re.compile(r"[$€£¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP)\b")
+FENCE = re.compile(r"^[^\S\n]*```", re.M)
+TABLE_ROW = re.compile(r"^[^\S\n]*\|.*\|[^\S\n]*$", re.M)
+# Takes a whole run of digits even when no currency follows: "1,2,3,…" is quadratic if each digit retries.
+MONEY = re.compile(r"([$€£¥]\s?\d)|\b\d[\d,.]*+(\s?(?:USD|EUR|GBP)\b)?")
 LINK_TARGET = re.compile(r"\]\([^)]*\)")
 BLANKS = re.compile(r"\n{3,}")
 
 
-PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\((?!#)[^)]*\)")
+# Consumes a bracket pair even when no link follows, so the next `[` never rescans the same text.
+PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*+)(?:\](\((?!#)[^)]*+\))?)?")
 
 
 def link_share(md: str) -> float:
     """Fraction of the readable text that is link text. Articles sit near 0.0-0.2 (Wikipedia
     0.21); front pages, release lists and link hubs at 0.35-0.8, where the links are the content."""
-    return sum(map(len, PAGE_LINK.findall(md))) / max(1, text_len(md))
+    return sum(len(m[1]) for m in PAGE_LINK.finditer(_closed(md)) if m[2]) / max(1, text_len(md))
 
 
 def evidence(md: str) -> dict[str, int]:
     """Countable structure an agent may need verbatim: code blocks, table rows and prices."""
-    return {"code blocks": len(FENCE.findall(md)) // 2, "table rows": len(TABLE_ROW.findall(md)), "prices": len(MONEY.findall(md))}
+    return {"code blocks": len(FENCE.findall(md)) // 2, "table rows": len(TABLE_ROW.findall(md)), "prices": count_prices(md)}
+
+
+def count_prices(text: str) -> int:
+    return sum(1 for m in MONEY.finditer(text) if m.lastindex)
 
 
 def text_len(md: str) -> int:
     """Characters of readable text, not counting link targets or table pipes."""
-    return len(re.sub(r"[|\-\s]+", " ", LINK_TARGET.sub("]", md)))
+    return len(re.sub(r"[|\-\s]+", " ", drop_targets(md)))
 
 
-FRONTMATTER = re.compile(r"\A(?:<!--[\s\S]*?-->\s*)*---\r?\n[\s\S]*?\r?\n---\r?\n*")
+def _closed(md: str) -> str:
+    """`md` up to the first `](` that no `)` follows. Looking for that `)` from every later one is quadratic."""
+    unclosed = md.find("](", md.rfind(")") + 1)
+    return md if unclosed < 0 else md[:unclosed + 1]
+
+
+def drop_targets(md: str) -> str:
+    head = _closed(md)
+    return LINK_TARGET.sub("]", head) + md[len(head):]
+
+
+def _drop_nav_links(md: str) -> str:
+    head = _closed(md)
+    return MD_NAV_LINK.sub("", head) + MD_NAV_LABEL.sub("", md[len(head):])
+
+
+FRONTMATTER = re.compile(r"\A(?>(?:<!--[\s\S]*?-->\s*+)*+)---\r?\n[\s\S]*?\r?\n---\r?\n*")
 SCHEMA_JSON_BLOCK = re.compile(
     r"\n*```json\s*\n\s*[\{\[][\s\S]*?(?:schema\.org|\"@context\"|\"@type\")[\s\S]*?\n```\s*",
     re.I,
 )
 MD_NAV_LINK = re.compile(r"!?\[[^\]]{0,160}\](?:\((?:<[^>]*>|[^)]*)\))?")
+MD_NAV_LABEL = re.compile(r"!?\[[^\]]{0,160}\]")
 MD_COOKIE = re.compile(
     r"(?:\bcookies?\b.*\b(?:accept|reject|essential|optional|consent|policy|preferences)\b"
     r"|\b(?:essential|optional|accept|reject|manage)\b.*\bcookies?\b)",
@@ -146,7 +191,7 @@ def _is_prose_block(block: str) -> bool:
     s = block.strip()
     if len(s) < 100 or s.startswith(("#", "```")):
         return False
-    plain_txt = re.sub(r"\s+", " ", MD_NAV_LINK.sub("", s)).strip()
+    plain_txt = re.sub(r"\s+", " ", _drop_nav_links(s)).strip()
     return len(plain_txt) >= 100
 
 
@@ -154,7 +199,7 @@ def _is_link_only_block(block: str) -> bool:
     s = block.strip()
     if not s or s.startswith("#") or len(s) > 2500 or "[" not in s:
         return False
-    stripped = MD_NAV_LINK.sub("", s)
+    stripped = _drop_nav_links(s)
     non_link = re.sub(r"[\s|•·\-*>:/#.,‹›«»()\\]+", "", stripped)
     if len(non_link) <= 12:
         return True
@@ -198,7 +243,7 @@ def _trim_md_head_before_h1(blocks: list[str]) -> list[str]:
     long_prose = sum(
         1 for b in preamble
         if not b.startswith((">", "-", "*", "#"))
-        and len(re.sub(r"\s+", " ", MD_NAV_LINK.sub("", b)).strip()) >= 260
+        and len(re.sub(r"\s+", " ", _drop_nav_links(b)).strip()) >= 260
     )
     if long_prose == 0 and (link_blocks >= 2 or total_links >= 6):
         return blocks[h1_idx:]
@@ -267,7 +312,7 @@ def json_doc(body: bytes) -> dict:
     return {"title": None, "content": f"```json\n{text.strip()}\n```"}
 
 
-HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$", re.M)
+HEADING = re.compile(r"^(#{1,6})[^\S\n]++(\S(?:.*?\S)??)(?:[^\S\n]++#++)?[^\S\n]*+$", re.M)
 
 
 def _heading_matches(text: str):
@@ -294,7 +339,7 @@ def headings(text: str, limit: int = 80) -> list[dict]:
 
 def plain(md: str) -> str:
     """Heading text without link targets or permalink marks: "[Task groups](https://…)¶" -> "Task groups"."""
-    return LINK_TARGET.sub("]", md).replace("[", "").replace("]", "").rstrip("¶ ").strip()
+    return drop_targets(md).replace("[", "").replace("]", "").rstrip("¶ ").strip()
 
 
 def section(text: str, name: str) -> str | None:

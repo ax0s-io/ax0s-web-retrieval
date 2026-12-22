@@ -46,9 +46,9 @@ class RobotsRules:
     longest-match Allow/Disallow precedence (which Python's stdlib RobotFileParser lacks)."""
 
     def __init__(self, text: str):
-        self.groups: list[tuple[list[str], list[tuple[bool, int, re.Pattern]]]] = []
+        self.groups: list[tuple[list[str], list[tuple[bool, str]]]] = []
         agents: list[str] = []
-        rules: list[tuple[bool, int, re.Pattern]] = []
+        rules: list[tuple[bool, str]] = []
         saw_rule = False
         for raw in text.splitlines():
             line = raw.split("#", 1)[0].strip()
@@ -66,30 +66,41 @@ class RobotsRules:
                 saw_rule = True
                 if not v:
                     continue
-                allow = kl == "allow"
-                end = v.endswith("$")
-                body = v[:-1] if end else v
-                pat = "^" + ".*".join(re.escape(part) for part in body.split("*")) + ("$" if end else "")
-                rules.append((allow, len(v), re.compile(pat)))
+                rules.append((kl == "allow", v))
         if agents:
             self.groups.append((agents, rules))
 
+    @staticmethod
+    def _matches(rule: str, target: str) -> bool:
+        """Take each `*`-separated part at its earliest place. Unlike a regex, this never backtracks."""
+        first, *parts = rule.removesuffix("$").split("*")
+        last = (parts.pop() if parts else None) if rule.endswith("$") else ""
+        if last is None:
+            return target == first
+        if not target.startswith(first):
+            return False
+        at = len(first)
+        for part in parts:
+            if (at := target.find(part, at)) < 0:
+                return False
+            at += len(part)
+        return target.endswith(last) and len(target) - len(last) >= at
+
     def can_fetch(self, token: str, url: str) -> bool:
         tok = token.lower()
-        specific, wildcard = [], []
+        named, everyone = None, []  # a group for us applies even when it has no rules
         for agents, rules in self.groups:
-            if any(a != "*" and (a == tok or a in tok) for a in agents):
-                specific.extend(rules)
+            if tok in agents:
+                named = (named or []) + rules
             elif "*" in agents:
-                wildcard.extend(rules)
-        active = specific or wildcard
-        if not active:
-            return True
+                everyone += rules
+        active = everyone if named is None else named
         p = urlsplit(url)
         target = (p.path or "/") + (f"?{p.query}" if p.query else "")
         best_len, best_allow = -1, True
-        for allow, length, pat in active:
-            if pat.match(target):
+        for allow, rule in active:
+            length = len(rule)
+            if self._matches(rule, target):
                 if length > best_len or (length == best_len and allow):
                     best_len, best_allow = length, allow
         return best_allow
@@ -118,7 +129,7 @@ def retry_after_seconds(value: str | None) -> float | None:
     if not value:
         return None
     value = value.strip()
-    if value.isdigit():
+    if re.fullmatch(r"\d{1,9}", value, re.A):
         return float(value)
     try:
         return max(0.0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
