@@ -6,6 +6,7 @@ CPU work to a worker thread, while looks_blocked uses cheap text scans inline.""
 import copy
 import re
 import threading
+from collections import Counter
 
 import lxml.html
 import trafilatura
@@ -100,6 +101,30 @@ def _text_lengths(tree: lxml.html.HtmlElement, tag: str) -> dict:
                 unstarted.pop()
         add(el.tail)
     return lengths
+
+
+HEADINGS = ("h1", "h2", "h3", "h4")
+
+
+def _keep_headings(tree: lxml.html.HtmlElement, url: str, article: str) -> str:
+    """Without a container it knows, Trafilatura keeps only <p>, so plain documents (sqlite.org, man pages,
+    older manuals) lost their headings, lists and code. Name the block holding them and ask again."""
+    if HEADING.search(article):
+        return article
+    counts = Counter(h.getparent() for h in tree.iter(*HEADINGS) if h.getparent() is not None)
+    for block, n in counts.most_common(1):
+        if n < 2 or sum(1 for c in block if c.tag in ("p", "pre")) < 3:
+            break
+        root, wrapped = lxml.html.Element("html"), lxml.html.Element("article")
+        block = copy.deepcopy(block)
+        wrapped.text = block.text
+        wrapped.extend(list(block))
+        root.append(wrapped)
+        retry = _trafilatura_text(root, url, fast=True)
+        # Far more text than before is a link farm or a directory, not the missing lists.
+        if HEADING.search(retry) and 1 <= text_len(retry) / max(text_len(article), 1) <= 2.5:
+            return retry
+    return article
 
 
 def _normalize_article_tree(tree: lxml.html.HtmlElement) -> lxml.html.HtmlElement | None:
@@ -454,6 +479,7 @@ def extract_html(
         body = _normalize_article_tree(tree)
         strict = og_article or (og_type != "website" and prose_ps >= 3 and (len(articles) == 1 or body is not None))
         article = _prose_article(tree, url, strict, body, prose_chars)
+        article = _keep_headings(tree, url, article)
     else:
         article = _trafilatura_text(cleaned, url)
 

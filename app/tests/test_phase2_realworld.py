@@ -252,7 +252,8 @@ def test_access_wall_prefilter_matches_original():
 
 
 def test_native_markdown_frozen_parity():
-    # SHA-256 of the ordered per-body digests from 95de564, plus indentation kept in code blocks. The optional external
+    # SHA-256 of the ordered per-body digests from 95de564, plus indentation kept in code blocks
+    # and headings kept on pages without a container. The optional external
     # public panel uses the benchmark's key order; it contains no Track 1 inputs.
     root = Path(__file__).parent / "fixtures" / "html"
     urls = json.loads((root / "urls.json").read_text())
@@ -266,7 +267,7 @@ def test_native_markdown_frozen_parity():
             hashes.update(hashlib.sha256(cleaned.encode()).digest())
         return hashes.hexdigest()
 
-    assert fingerprint(frozen) == "b19dc09d4177935910cd95b313ccd7ec0f2479d9b6673696e2a2a1cc8be31b57"
+    assert fingerprint(frozen) == "8a2f12e1e0c57d573ea01abd8c55b44fdf5e92be539033e94974127e93152aa8"
     if panel := os.getenv("RETRIEVAL_REAL_PANEL"):
         paths = {f"{group}/{p.stem}": p for group in ("w2_real_extraction", "w3_clean_focus")
                  for p in (Path(panel) / group / "public").glob("*.html") if not p.stem.endswith("-robots")}

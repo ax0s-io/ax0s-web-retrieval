@@ -667,3 +667,10 @@ def test_scholarly_search_keeps_finished_providers_and_drains_stalled_one():
         assert stopped.is_set()
 
     asyncio.run(run())
+
+
+def test_plain_document_keeps_its_headings_and_lists():
+    prose = "<p>" + "Readers do not block writers and a writer does not block readers. " * 4 + "</p>"
+    html = f"<html><body><div>Menu</div><h1>Overview</h1>{prose}<ol><li>Faster in most cases.</li></ol><h1>How it works</h1>{prose * 3}</body></html>"
+    text = content.extract_html(html, "https://example.org/wal.html")[0]["content"]
+    assert "# Overview" in text and "# How it works" in text and "Faster in most cases." in text
