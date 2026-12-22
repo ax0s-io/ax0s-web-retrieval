@@ -58,6 +58,8 @@ services:
       BROWSER_URL: ${BROWSER_URL:-}
       CRAWL4AI_URL: ${CRAWL4AI_URL:-}  # no longer used; the app warns when it is still set
       RESPECT_ROBOTS: ${RESPECT_ROBOTS:-true}
+      DOMAIN_INTERVAL: ${DOMAIN_INTERVAL:-1.0}
+      HOST_CONCURRENCY: ${HOST_CONCURRENCY:-1}
       ARCHIVE_FALLBACK: ${ARCHIVE_FALLBACK:-false}
       KEENABLE_ENABLED: ${KEENABLE_ENABLED:-false}
       KEENABLE_API_KEY: ${KEENABLE_API_KEY:-}
