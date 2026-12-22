@@ -8,7 +8,6 @@ import asyncio
 import ipaddress
 import itertools
 import json
-import re
 import socket
 from urllib.parse import urlsplit
 
@@ -22,37 +21,26 @@ SETTLE = 0.75  # seconds the visible text must stay unchanged before the page co
 QUIET = 4.0  # seconds to keep waiting for a page that still shows almost nothing
 SKIP_TYPES = ("Image", "Media", "Font")
 TEXT_LEN = "document.readyState + ' ' + (document.body ? document.body.innerText.length : 0)"
-# Open shadow roots are part of what a visitor reads but not of outerHTML.
+# Open shadow roots are part of what a visitor reads but not of outerHTML. A page that has any is copied
+# into a document that runs no scripts, with each root as an ordinary <div>.
 SERIALIZE = """(() => {
-  const roots = [];
-  const walk = n => { for (const e of n.querySelectorAll('*')) if (e.shadowRoot instanceof ShadowRoot) { roots.push(e.shadowRoot); walk(e.shadowRoot); } };
-  walk(document);
-  let html = document.documentElement.outerHTML;
-  try {
-    if (roots.length && document.documentElement.getHTML) html = '<html>' + document.documentElement.getHTML({shadowRoots: roots}) + '</html>';
-  } catch {}
+  const inert = document.implementation.createHTMLDocument('');
+  let shadows = 0;
+  const copy = n => {
+    const c = inert.importNode(n, false);
+    if (n.shadowRoot instanceof ShadowRoot) {
+      shadows++;
+      c.append(inert.createElement('div'));
+      for (const k of n.shadowRoot.childNodes) c.firstChild.append(copy(k));
+    }
+    for (const k of n.childNodes) c.append(copy(k));
+    return c;
+  };
+  let html;
+  try { html = copy(document.documentElement).outerHTML; } catch {}
+  if (!shadows || !html) html = document.documentElement.outerHTML;
   return JSON.stringify({html, url: location.href, title: document.title});
 })()"""
-
-
-TEMPLATE = re.compile(r"<(script|style)\b.*?</\1\s*>|<(/?)template\b([^>]*)>", re.S | re.I)
-
-
-def flatten_shadow(html: str) -> str:
-    """Show serialized shadow roots as ordinary blocks. Other <template> elements stay hidden, as in a browser."""
-    if "shadowrootmode" not in html:
-        return html
-    shadows = []
-
-    def swap(m):
-        if m[1]:
-            return m[0]
-        if m[2]:
-            return "</div>" if shadows and shadows.pop() else m[0]
-        shadows.append("shadowrootmode" in m[3])
-        return "<div>" if shadows[-1] else m[0]
-
-    return TEMPLATE.sub(swap, html)
 
 
 class RenderError(Exception):
@@ -172,4 +160,4 @@ class Chrome:
             raise RenderError("the browser returned no page")
         if not out["url"].startswith(("http://", "https://")):
             raise RenderError("the page did not load", kind="network")
-        return {"final_url": out["url"], "status": page.status or 200, "html": await asyncio.to_thread(flatten_shadow, out["html"]), "title": out["title"]}
+        return {"final_url": out["url"], "status": page.status or 200, "html": out["html"], "title": out["title"]}
