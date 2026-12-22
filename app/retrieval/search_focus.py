@@ -190,17 +190,18 @@ class SearchFocus:
         return SEP.join([*stock, *extra])
 
     def page(self, text, budget, *, include_lead=False):
-        # Keep the targets when they hold the only match, as in "[Download](/acme-2024.pdf)".
-        if len(text) > budget and not set(tokens(self.query)).isdisjoint(tokens(short := compact(text, self.query))):
-            text = short
         if '\n\n' not in text and content._series_header_end(text.split('\n', 4)) is not None:
             return content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
+        if len(text) > budget:
+            raw, text = text, compact(text, self.query)
+            rank = content._rank(text, self.query)
+            if not rank and text != raw:  # a link target can hold the only match
+                text, rank = raw, content._rank(raw, self.query)
+            if not rank:
+                return raw[:budget], False, 0.0
         if len(text) <= budget:
             stock, matched, cov = content.focus_with_coverage(text, self.query, budget, include_lead=include_lead)
             return self._append(text, stock, budget), matched, cov
-        rank = content._rank(text, self.query)
-        if not rank:
-            return text[:budget], False, 0.0
         stock, matched, cov = content._stock_focus(text, rank, budget, include_lead)
         return self._append(text, stock, budget, rank), matched, cov
 

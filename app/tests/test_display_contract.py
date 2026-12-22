@@ -131,3 +131,18 @@ def test_total_cap_ignores_site_terms_of_fused_queries(monkeypatch):
          "results": [{"excerpts": ["Acme pay. " * 400]}]}
     bounded({"notice": "x", "queries": [q]}, 1000)
     assert seen == {"acme pay acme ceo"}
+
+
+def test_excerpt_cap_ignores_site_terms_of_fused_queries(tmp_path, monkeypatch):
+    seen = set()
+    monkeypatch.setattr("retrieval.service.cap_passages", lambda row, chars, goal: seen.add(goal))
+
+    async def run():
+        svc = make(tmp_path)
+        try:
+            await svc.search(["blue whale site:example.org", "whale length"], excerpts=True, excerpt_chars=500, fuse=True)
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+    assert seen == {"blue whale whale length"}

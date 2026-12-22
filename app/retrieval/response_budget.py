@@ -26,6 +26,11 @@ def _fits(data, budget):
     return True
 
 
+def focus_of(q, objective):
+    """What a result's passages should be about; a fused result answers several queries."""
+    return (objective or "").strip() or " ".join(site_query(sub)[1] for sub in q.get("queries") or [q["query"]])
+
+
 def cap_passages(row, chars, objective):
     """Limit the joined passages, reserving whole explicit notes ahead of prose."""
     text = "\n".join(row.get("excerpts") or ())
@@ -68,10 +73,7 @@ def _search(data, limit, chars, objective=None, *, refocus=False):
                 row.update(excerpts=[text[:chars]], excerpt_truncated=True)
         return row
 
-    def focus_of(q):
-        return (objective or "").strip() or " ".join(site_query(sub)[1] for sub in q.get("queries") or [q["query"]])
-
-    return [dict(q, results=[trim(r, focus_of(q)) for r in q["results"][:limit]]) for q in data["queries"]]
+    return [dict(q, results=[trim(r, focus_of(q, objective)) for r in q["results"][:limit]]) for q in data["queries"]]
 
 
 def _page(doc, chars):

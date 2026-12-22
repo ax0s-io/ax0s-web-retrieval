@@ -200,3 +200,9 @@ def test_a_match_that_exists_only_in_a_link_target_is_kept():
     text = "\n\n".join(["Plain filler sentence about nothing much. " * 6] * 12 + ["[Download PDF](https://example.org/zyxcorp-filing.pdf)"])
     out, matched, _ = SearchFocus.for_query("zyxcorp").page(text, 900)
     assert matched and "zyxcorp-filing.pdf" in out
+
+
+def test_link_targets_are_still_stripped_when_the_query_matches_by_stem():
+    text = "\n\n".join(f"A kestrel was seen in [area {i}](https://example.org/wiki/a_long_target_path_{i}) on day {i}." for i in range(40))
+    out, matched, _ = SearchFocus.for_query("How many kestrels?").page(text, 900)
+    assert matched and "target_path" not in out

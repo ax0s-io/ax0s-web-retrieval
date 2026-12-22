@@ -24,7 +24,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .render import Crawl4AI, RenderError
-from .response_budget import cap_passages
+from .response_budget import cap_passages, focus_of
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
     backfill_publication, merge_rrf, result, scoped, site_query as _site_query,
@@ -285,7 +285,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         if explicit_cap:
             def cap():
                 for query in out:
-                    focus = obj or _site_query(query["query"])[1]
+                    focus = focus_of(query, obj)
                     for row in query["results"]:
                         cap_passages(row, excerpt_chars, focus)
 
