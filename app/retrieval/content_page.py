@@ -76,13 +76,15 @@ def _script_json(raw: str):
 ARTICLE_TYPE = re.compile(r"Article\b|BlogPosting\b|Report\b")
 
 
-def _utc_day(text: str | None) -> str | None:
-    """The day a page gives, in UTC when it gives a time with an offset: date filters compare UTC days."""
+def _page_date(text: str | None) -> str | None:
+    """The day a page gives. When that's another day in UTC, which date filters use, keep its time and offset."""
     if not (m := DATE_ISO.search(text or "")):
         return None
     if stamp := DATE_TIME.match(text, m.start()):
         try:
-            return datetime.fromisoformat(stamp[0].upper()).astimezone(timezone.utc).date().isoformat()
+            at = datetime.fromisoformat(stamp[0].upper())
+            if at.astimezone(timezone.utc).date() != at.date():
+                return at.isoformat()
         except (ValueError, OverflowError):
             pass
     return m[1]
@@ -109,7 +111,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     desc = metas.get("description") or metas.get("og:description") or metas.get("twitter:description")
 
     for k in META_DATE_KEYS:
-        if date := _utc_day(metas.get(k)):
+        if date := _page_date(metas.get(k)):
             break
 
     if not date or not author:
@@ -126,7 +128,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
         for obj in sorted((n for n in nodes if isinstance(n, dict)), key=lambda n: not ARTICLE_TYPE.search(str(n.get("@type")))):
             if not date:
                 for dk in ("datePublished", "dateCreated", "uploadDate"):
-                    if isinstance(obj.get(dk), str) and (date := _utc_day(obj[dk])):
+                    if isinstance(obj.get(dk), str) and (date := _page_date(obj[dk])):
                         break
             if not author and "author" in obj:
                 a = obj["author"]
@@ -141,7 +143,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
         # An inline date can describe a historical event rather than publication.
         header_date = None
         for t in tree.xpath(".//time[@datetime] | .//relative-time[@datetime]"):
-            if not (day := _utc_day(t.get("datetime"))):
+            if not (day := _page_date(t.get("datetime"))):
                 continue
             key = (t.get("itemprop") or t.get("property") or "").lower()
             if "pubdate" in t.attrib or key in META_DATE_KEYS:
