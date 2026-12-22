@@ -461,6 +461,10 @@ def extract_html(
         p = text_len(page)
         links = link_share(page)
 
+    # All the prose counted above can sit in an app's <noscript> copy, which both passes drop.
+    if has_prose and not force_article and max(a, p) < thin_chars and not looks_blocked(cleaned, thin_chars):
+        embedded = _noscript_body(parse_tree(cleaned), url, thin_chars)
+
     # On shells, Trafilatura may itself return a JSON-LD description. Keep
     # additional structured facts only when the whole description survives.
     if (embedded and text_len(embedded) >= thin_chars
