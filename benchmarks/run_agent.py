@@ -185,24 +185,26 @@ def is_leak(row: dict, question: str) -> bool:
     return any(f" {' '.join(q[i : i + size])} " in text for i in range(len(q) - size + 1))
 
 
-def gateway_search(base: str):
+def gateway_search(base: str, exclude: list[str]):
     def search(query: str) -> dict:
-        res, _ = track3.live_search(base, query, track3.DEFAULT_EXCLUDE_DOMAINS, 2200)
+        res, _ = track3.live_search(base, query, exclude, 2200)
         if res["outcome"] not in track3.SEARCH_OUTCOMES:
             raise RuntimeError(f"outcome {res['outcome']}: {(res.get('error') or {}).get('kind')}")
         return res
     return search
 
 
-def keenable_search(query: str) -> dict:
+def keenable_search(exclude: list[str]):
     """The published Keenable request. A reference arm: harness and date change, the API does not."""
-    req = urllib.request.Request(
-        "https://api.keenable.ai/v1/search",
-        data=json.dumps({"query": query, "max_results": MAX_RESULTS, "exclude_domains": track3.DEFAULT_EXCLUDE_DOMAINS}).encode(),
-        headers={"Content-Type": "application/json", "X-API-Key": os.environ["KEENABLE_API_KEY"], "User-Agent": "ax0s-web-retrieval-bench"},
-    )
-    with urllib.request.urlopen(req, timeout=45) as r:
-        return {"outcome": "ok", **json.loads(r.read())}
+    def search(query: str) -> dict:
+        req = urllib.request.Request(
+            "https://api.keenable.ai/v1/search",
+            data=json.dumps({"query": query, "max_results": MAX_RESULTS, "exclude_domains": exclude}).encode(),
+            headers={"Content-Type": "application/json", "X-API-Key": os.environ["KEENABLE_API_KEY"], "User-Agent": "ax0s-web-retrieval-bench"},
+        )
+        with urllib.request.urlopen(req, timeout=45) as r:
+            return {"outcome": "ok", **json.loads(r.read())}
+    return search
 
 
 class Session:
@@ -486,8 +488,9 @@ def cmd_run(args) -> None:
     sample = pick_sample(published, args.n, args.seed)
     cases = load_cases(published, sample, args.browsecomp)
     template = track3.load_grader_template(args.dataset_dir)
+    exclude = [d.strip().lower() for d in args.exclude_domains.split(",") if d.strip()]
     config = {"runner": hashlib.sha256(Path(__file__).read_bytes() + Path(track3.__file__).read_bytes()).hexdigest(),
-              "grader": template, "provider": args.provider, "arm": args.arm, "base": args.base, "sample": sample}
+              "grader": template, "provider": args.provider, "arm": args.arm, "base": args.base, "exclude": exclude, "sample": sample}
     run_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:16]
     rows = read_rows(args.out)
     if rows and not args.resume:
@@ -499,7 +502,7 @@ def cmd_run(args) -> None:
 
     done = {r["id"] for r in rows}
     pending = [c for c in cases if c["id"] not in done]
-    search = keenable_search if args.provider == "keenable" else gateway_search(args.base)
+    search = keenable_search(exclude) if args.provider == "keenable" else gateway_search(args.base, exclude)
     traces = args.out.with_suffix(".traces")
     traces.mkdir(parents=True, exist_ok=True)
     slots, server, start = threading.Semaphore(args.search_workers), ToolServer(), time.monotonic()
@@ -575,6 +578,7 @@ def main() -> None:
             p.add_argument("--provider", choices=("gateway", "keenable"), default="gateway")
             p.add_argument("--base", default="http://127.0.0.1:8890")
             p.add_argument("--arm", default="", help="label bound to the checkpoint, such as the commit and flags of the gateway")
+            p.add_argument("--exclude-domains", default=",".join(track3.DEFAULT_EXCLUDE_DOMAINS))
             p.add_argument("--search-workers", type=int, default=2)
             p.add_argument("--resume", action="store_true")
     args = ap.parse_args()
