@@ -1,6 +1,7 @@
 """Read and extract routes, sharing the same fetch policies and document cache."""
 
 import asyncio
+import ctypes
 import functools
 import hashlib
 import os
@@ -87,10 +88,24 @@ def _release_large() -> None:
         slot.release()
 
 
+try:
+    _malloc_trim = ctypes.CDLL(None).malloc_trim
+except AttributeError:  # not glibc
+    def _malloc_trim(_pad): pass
+
+
 async def _in_thread(fn, *args, **kwargs):
     """asyncio.to_thread, but if the caller is cancelled the slot stays taken until the thread ends."""
-    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
-    if slot := _large_slot.get():
+    slot = _large_slot.get()
+
+    def run():
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if slot and slot.held:  # glibc would keep the hundreds of MB just freed
+                _malloc_trim(0)
+    work = asyncio.ensure_future(asyncio.to_thread(run))
+    if slot:
         slot.work = work
     return await asyncio.shield(work)
 

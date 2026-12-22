@@ -180,6 +180,16 @@ def test_robots_is_checked_again_after_an_http_redirect(web, svc):
     assert svc().get(SITE + "/go")["outcome"] == "failed"
 
 
+def test_an_oversized_request_is_read_to_its_end_before_the_refusal(client):
+    sent = []
+
+    def body():
+        for i in range(20):
+            sent.append(i)
+            yield b"x" * 100_000
+    assert client.post("/v1/read", content=body()).status_code == 413 and len(sent) == 20
+
+
 def test_a_chunked_body_has_the_same_limit(client):
     r = client.post("/v1/read", content=(b"x" * 100_000 for _ in range(20)), headers={"content-type": "application/json"})
     assert r.status_code == 413

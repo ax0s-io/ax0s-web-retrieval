@@ -325,6 +325,15 @@ def _unwrap_chrome_wrappers(
 
 
 def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
+    return _html_markdown(_page_html(tree, url))
+
+
+def _html_markdown(page: str) -> str:
+    return _trim_leading_link_bars(BLANKS.sub("\n\n", html_to_markdown.convert(page).content).strip())
+
+
+def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
+    """The page's content region as HTML, without navigation and other chrome. Changes `tree`."""
     _restore_math(tree, page=True)
     # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
     for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
@@ -360,9 +369,7 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
     # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic.
     for value in root.xpath(".//@*[contains(., '<!--')]"):
         del value.getparent().attrib[value.attrname]
-    page = lxml.html.tostring(root, encoding="unicode")
-    md = html_to_markdown.convert(page).content
-    return _trim_leading_link_bars(BLANKS.sub("\n\n", md).strip())
+    return lxml.html.tostring(root, encoding="unicode")
 
 
 BAR_LINK = re.compile(r"\[([^\]\n]{1,30})\]\([^#)\n]+\)")

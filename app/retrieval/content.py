@@ -39,7 +39,7 @@ from .content_formats import (
 from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
     CHROME_TOKENS, CHROME_TOKEN_RE, parse_tree, extract_meta, _trim_edge_nav, _prose_stats,
-    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _restore_math,
+    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _page_html, _html_markdown, _restore_math,
     _unwrap_chrome_wrappers, BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars,
     page_markdown,
 )
@@ -378,7 +378,9 @@ def extract_html(
     tree = parse_tree(cleaned)
     meta = _metadata(tree, cleaned, url)
     if tree is not None and _too_large_for_article(tree, len(cleaned)):
-        page = _page_markdown_tree(tree, url)
+        source = _page_html(tree, url)
+        del tree  # hundreds of MB, and the converter needs as much again
+        page = _html_markdown(source)
         doc = {**meta, "variants": {"page": page}, "content": page, "backend": "page-markdown"}
         return doc, {"step": "html", "article_chars": None, "page_chars": len(page), "picked": "page",
                      "why": "too large for article extraction"}

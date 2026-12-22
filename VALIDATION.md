@@ -47,6 +47,8 @@ They cover:
 **HTTP behavior**
 - 403 and challenge pages; 404 is cached briefly (`error_ttl = 300`).
 - `Retry-After`, with at most one retry and no retry on timeouts.
+- Request limits: 1 MB body (413); 8 queries of 2,000 characters, 4,000 for `objective`, 8,192 per URL, 50 fields (400).
+- One body over 2 MB is parsed at a time, and pages over 30,000 elements or 6 MB skip the article pass.
 - The 15 MB byte cap, `robots.txt`, per-host pacing, and the `max_pending = 128` `busy` queue limit.
 - Concurrent identical reads share one request, and a continued read sees one snapshot (`page_ttl = 900`).
 - `no-store` is not cached and cookies are discarded.

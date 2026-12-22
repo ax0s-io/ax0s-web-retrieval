@@ -177,7 +177,8 @@ async def guard(request: Request, call_next):
 
 
 class BodyLimit:
-    """Read the whole request body first, and refuse it past MAX_BODY."""
+    """Read the whole request first, and refuse it past MAX_BODY. Closing early would reset the
+    connection while the client is still sending, and it would never see why."""
     MAX_BODY = 1_000_000
 
     def __init__(self, app):
@@ -188,12 +189,14 @@ class BodyLimit:
             return await self.app(scope, receive, send)
         messages, size, more = [], 0, True
         while more:
-            messages.append(message := await receive())
+            message = await receive()
             size += len(message.get("body") or b"")
             more = message.get("more_body", False)
-            if size > self.MAX_BODY:
-                refusal = JSONResponse({"error": f"the request body is over {self.MAX_BODY:,} bytes"}, status_code=413)
-                return await refusal(scope, receive, send)
+            if size <= self.MAX_BODY:
+                messages.append(message)
+        if size > self.MAX_BODY:
+            refusal = JSONResponse({"error": f"the request body is over {self.MAX_BODY:,} bytes"}, status_code=413)
+            return await refusal(scope, receive, send)
 
         async def replay():
             return messages.pop(0) if messages else await receive()
