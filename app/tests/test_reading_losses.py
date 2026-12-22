@@ -30,3 +30,8 @@ def test_table_cell_wrappers_keep_their_text(cell):
 def test_navigation_table_is_not_rescued():
     links = "".join(f"<li><a href='/n{i}'>Station archive number {i}</a></li>" for i in range(12))
     assert "archive number 7" not in article(f"<table><tr><th>Browse</th></tr><tr><td><ul>{links}</ul></td></tr></table>")
+
+
+def test_escaped_citations_are_stripped():
+    md = "Carved from 1927 to 1941.<sup>[\\[11\\]](https://example.org/x#cite_note-11)</sup> It shows four faces."
+    assert content._strip_targets(md) == "Carved from 1927 to 1941.[11] It shows four faces."

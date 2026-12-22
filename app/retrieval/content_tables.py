@@ -45,8 +45,9 @@ def set_intent(query: str) -> bool:
 
 # Bounded labels; support parentheses in Wiki targets and quoted titles.
 LINK = re.compile(
-    r"(!?)\[(\[[\w.-]+\]|[^\[\]\n]{0,500})\]\((?:https?://|#|/|\.\.?/)(?:[^()\n]++|\((?:[^()\n]++|\([^()\n]*+\))*+\))*+\)"
+    r"(!?)\[(\\?\[[\w.-]+\\?\]|[^\[\]\n]{0,500})\]\((?:https?://|#|/|\.\.?/)(?:[^()\n]++|\((?:[^()\n]++|\([^()\n]*+\))*+\))*+\)"
 )
+CITE = re.compile(r"<sup>(\[[\w.-]+\])</sup>")
 ROW = re.compile(r"^(?:\||[-*+] |\d+[.)] )")
 SCOPE = re.compile(
     r"^(?:\[truncated|\[omitted|\[\^?[\w.-]+\]:|[†‡]\s*|(?:\*{0,2})(?:notes?|exceptions?|scope|correction|continuation|next(?: page)?|warning)s?\s*:\s*|(?:page|entries|rows)\s+\d+)"
@@ -57,10 +58,15 @@ SEP = "\n\n…\n\n"
 
 
 def _label(m: re.Match) -> str:
-    s = m[2]
+    # Trafilatura escapes the brackets of a citation label.
+    s = m[2].replace("\\[", "[").replace("\\]", "]")
     if m[1] and not s:
         return ""
     return "[" + s + "]" if s.isdigit() or len(s) == 1 else s
+
+
+def _strip_links(text: str) -> str:
+    return CITE.sub(r"\1", LINK.sub(_label, text))
 
 
 def _strip_targets(text: str) -> str:
@@ -71,13 +77,13 @@ def _strip_targets(text: str) -> str:
         if len(re.findall(r"(?m)^\s*(?:\x60{3}|~~~)", text)) % 2:
             return text
         return "".join(
-            s if i % 2 else LINK.sub(_label, s)
+            s if i % 2 else _strip_links(s)
             for i, s in enumerate(
                 re.split(r"(?ms)(^(?:\x60{3}|~~~).*?^(?:\x60{3}|~~~)[^\n]*$)", text)
             )
         )
-    out = LINK.sub(_label, text)
-    return LINK.sub(_label, out) if "[!" in text else out
+    out = _strip_links(text)
+    return _strip_links(out) if "[!" in text else out
 
 
 def _definition(text: str, limit: int, requested: bool, objective: str) -> str:
