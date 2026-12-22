@@ -65,11 +65,17 @@ def _label(m: re.Match) -> str:
     return "[" + s + "]" if s.isdigit() or len(s) == 1 else s
 
 
-def _strip_links(text: str) -> str:
-    return CITE.sub(r"\1", LINK.sub(_label, text))
+def _strip_targets(text: str, keep: frozenset[str] = frozenset()) -> str:
+    """Drop link targets, except links whose label shares a word with `keep`."""
 
+    def label(m):
+        if keep and not m[1] and "\\[" not in m[2] and keep.intersection(tokens(m[2])):
+            return m[0]
+        return _label(m)
 
-def _strip_targets(text: str) -> str:
+    def strip(s):
+        return CITE.sub(r"\1", LINK.sub(label, s))
+
     if "](" not in text:
         return text
     # Literal examples, unlike navigation, may need the precise Markdown.
@@ -77,13 +83,13 @@ def _strip_targets(text: str) -> str:
         if len(re.findall(r"(?m)^\s*(?:\x60{3}|~~~)", text)) % 2:
             return text
         return "".join(
-            s if i % 2 else _strip_links(s)
+            s if i % 2 else strip(s)
             for i, s in enumerate(
                 re.split(r"(?ms)(^(?:\x60{3}|~~~).*?^(?:\x60{3}|~~~)[^\n]*$)", text)
             )
         )
-    out = _strip_links(text)
-    return _strip_links(out) if "[!" in text else out
+    out = strip(text)
+    return strip(out) if "[!" in text else out
 
 
 def _definition(text: str, limit: int, requested: bool, objective: str) -> str:
@@ -137,8 +143,12 @@ def _structure(text: str) -> str:
                     break
                 lines[k] = "| " + lines[k].strip(" |") + " |"
         text = "\n".join(lines)
+    return _narrow_rows(text)
 
-    # Width padding and alignment dashes need not consume the row budget.
+
+def _narrow_rows(text: str) -> str:
+    """Width padding and alignment dashes need not consume the row budget."""
+
     def narrow(m):
         s = re.sub(" {2,}", " ", m[0])
         return re.sub("-{4,}", "---", s) if re.fullmatch(r"[-|: ]+", s) else s
