@@ -132,6 +132,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         self.started = time.time()
         self.cache = Cache(os.path.join(s.data_dir, "cache.sqlite3"), s.cache_max_mb, code_version())
         self.flight = SingleFlight()
+        self.large = asyncio.Lock()  # one body over LARGE_BODY is parsed at a time
         self.fetcher = Fetcher(s, self.cache)
         self.internal = httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=32))
         self.searxng = SearXNG(s, self.internal)
