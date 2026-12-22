@@ -42,3 +42,9 @@ def test_escaped_identifier_matches_its_plain_spelling():
     rows = "\n\n".join(f"asyncio.other\\_{i}: unrelated helper number {i} for running tasks." for i in range(80))
     doc = rows + "\n\nasyncio.wait\\_for: raises TimeoutError.\n\n" + rows
     assert "TimeoutError" in content.focus(doc, "wait_for meaning", 300)[0]
+
+
+@pytest.mark.parametrize("tag,role", [("nav", "navigation"), ("footer", "contentinfo")])
+def test_unclosed_landmark_with_a_role_keeps_the_page(tag, role):
+    page = f"<html><body><{tag} role='{role}'><a href='/'>Home</a><main><h1>Stations</h1>{PROSE}</main></body></html>"
+    assert "coastal stations" in content.page_markdown(page, URL)
