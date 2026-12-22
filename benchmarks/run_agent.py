@@ -49,6 +49,7 @@ BROWSECOMP_SHA256 = "7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d14
 MAX_SEARCHES = 10
 MAX_RESULTS = 10
 SEARCH_TRIES = 3
+RETRY_PAUSE_S = 5.0
 MODEL = "claude-haiku-5-5"
 THINKING = "medium"  # Claude Code's default effort for Haiku 5.5, which upstream did not override in print
 JUDGE_SYSTEM = "You follow the instructions exactly."  # upstream benchmark.py
@@ -210,30 +211,38 @@ def keenable_search(exclude: list[str]):
 class Session:
     """The searches of one question. Serial, capped, leak-filtered and fully recorded."""
 
-    def __init__(self, question: str, search, slots: threading.Semaphore, pause: float = 5.0):
-        self.question, self.search, self.slots, self.pause = question, search, slots, pause
+    def __init__(self, question: str, search, slots: threading.Semaphore):
+        self.question, self.search, self.slots = question, search, slots
         self.lock = threading.Lock()
         self.calls: list[dict] = []
         self.refused = 0
-        self.closed = False
+        self.closed = threading.Event()
+
+    def close(self) -> None:
+        """Refuse new searches, stop retries and wait for one in flight, so `calls` no longer changes."""
+        self.closed.set()
+        with self.lock:
+            pass
 
     def run(self, query: str) -> str:
         with self.lock:
-            if self.closed or len(self.calls) >= MAX_SEARCHES:
+            if self.closed.is_set() or len(self.calls) >= MAX_SEARCHES:
                 self.refused += 1
                 return f"Search limit reached ({MAX_SEARCHES} searches). Reply now with the JSON answer."
-            call = {"query": query, "errors": []}
+            call = {"query": query, "errors": [], "latency_s": 0.0}
             self.calls.append(call)
+            response = None
             for attempt in range(SEARCH_TRIES):
-                if attempt:
-                    time.sleep(self.pause * attempt)
+                if attempt and self.closed.wait(RETRY_PAUSE_S * attempt):
+                    break
                 with self.slots:
+                    if self.closed.is_set():
+                        break
                     start = time.perf_counter()
                     try:
                         response = self.search(query)
                     except Exception as exc:
                         call["errors"].append(f"{type(exc).__name__}: {exc}"[:200])
-                        response = None
                     call["latency_s"] = round(time.perf_counter() - start, 3)
                 if response is not None:
                     break
@@ -263,6 +272,9 @@ class ToolServer(ThreadingHTTPServer):
         token = secrets.token_urlsafe(16)
         self.sessions["/" + token] = session
         return f"http://127.0.0.1:{self.server_port}/{token}"
+
+    def remove(self, url: str) -> None:
+        self.sessions.pop("/" + url.rsplit("/", 1)[1], None)
 
 
 class _ToolHandler(BaseHTTPRequestHandler):
@@ -372,25 +384,26 @@ def is_supported(question: str, answer: str, contexts: list[str], llm) -> bool:
     return verdict == "SUPPORTED"
 
 
-def retry(fn, tries: int = 3, pause: float = 5.0):
+def retry(fn, tries: int = 3):
     for attempt in range(tries):
         try:
             return fn()
         except Exception:
             if attempt == tries - 1:
                 raise
-            time.sleep(pause * (attempt + 1))
+            time.sleep(RETRY_PAUSE_S * (attempt + 1))
 
 
 def run_case(case: dict, search, slots, server: ToolServer, workdir: Path, template: str, traces: Path) -> dict:
     session = Session(case["question"], search, slots)
     trace = {"case": case, "calls": session.calls}
     row = {k: case[k] for k in ("id", "set", "stratum")}
+    url = server.add(session)
     start = time.perf_counter()
     stage = "agent"
     try:
-        agent = run_agent(case["question"], server.add(session), workdir)
-        session.closed = True
+        agent = run_agent(case["question"], url, workdir)
+        session.close()
         trace["agent"] = agent
         answer, trace["sources"], parsed = parse_answer(agent["reply"])
         row.update(agent_s=round(time.perf_counter() - start, 1), answer_json=parsed, refused_searches=session.refused,
@@ -415,7 +428,8 @@ def run_case(case: dict, search, slots, server: ToolServer, workdir: Path, templ
     except Exception as exc:
         row.update(stage=stage, error=f"{type(exc).__name__}: {exc}"[:300])
     finally:
-        session.closed = True
+        server.remove(url)
+        session.close()
         trace["row"] = row
         (traces / f"{case['id']}.json").write_text(json.dumps(trace, ensure_ascii=False), encoding="utf-8")
     return row
@@ -439,8 +453,16 @@ def sign_test(wins: int, losses: int) -> float:
     return min(1.0, 2 * sum(math.comb(m, k) for k in range(min(wins, losses) + 1)) / 2**m) if m else 1.0
 
 
+def _mean(values) -> float:
+    values = list(values)
+    return statistics.mean(values) if values else math.nan
+
+
 def print_report(runs: dict[str, dict[str, dict]], published: dict, sample: dict[str, str]) -> None:
     """A question without a scored row counts 0, as upstream does."""
+    if clash := runs.keys() & published.keys():
+        raise ValueError(f"local runs named like published APIs: {sorted(clash)}")
+    runs = {name: {i: r for i, r in rows.items() if i in sample} for name, rows in runs.items()}
     sets = {i: next(iter(published.values()))[i]["set"] for i in sample}
     score = {n: {i: (rows.get(i) or {}).get("supported") or 0.0 for i in sample} for n, rows in {**runs, **published}.items()}
     correct = {n: {i: (rows.get(i) or {}).get("correct") or 0.0 for i in sample} for n, rows in {**runs, **published}.items()}
@@ -448,23 +470,25 @@ def print_report(runs: dict[str, dict[str, dict]], published: dict, sample: dict
     print(f"{len(sample)} questions: " + ", ".join(f"{s} {sum(v == s for v in sets.values())}" for s in SETS))
     print(f"\n{'':22}parity  supported (95% range)   correct  " + "  ".join(f"{s:>12}" for s in SETS) + "   searches  p50/p90 s")
     for name in sorted(score, key=lambda n: -sum(score[n].values())):
-        rows = [r for r in ((runs.get(name) or published.get(name))[i] for i in sample if i in (runs.get(name) or published[name]))]
-        lat = sorted(t for r in rows for t in r.get("search_latency_s") or [])
+        rows = [r for i, r in (runs if name in runs else published)[name].items() if i in sample]
+        lat = sorted(t for r in rows for t in r.get("search_latency_s") or []) or [math.nan]
         lo, hi = interval(score[name], sample)
         mean = statistics.mean(score[name].values())
-        per_set = "  ".join(f"{100 * statistics.mean(v for i, v in score[name].items() if sets[i] == s):12.1f}" for s in SETS)
-        print(f"{'* ' if name in runs else '  '}{name:20}{100 * mean / base:6.1f}  {100 * mean:5.1f} ({100 * lo:5.1f}-{100 * hi:5.1f})  "
-              f"{100 * statistics.mean(correct[name].values()):7.1f}  {per_set}  {statistics.mean(r['searches'] for r in rows):8.2f}  "
+        per_set = "  ".join(f"{_mean(100 * v for i, v in score[name].items() if sets[i] == s):12.1f}" for s in SETS)
+        print(f"{'* ' if name in runs else '  '}{name:20}{100 * mean / base if base else math.nan:6.1f}  {100 * mean:5.1f} ({100 * lo:5.1f}-{100 * hi:5.1f})  "
+              f"{100 * statistics.mean(correct[name].values()):7.1f}  {per_set}  {_mean(r['searches'] for r in rows):8.2f}  "
               f"{lat[len(lat) // 2]:.1f}/{lat[int(.9 * len(lat))]:.1f}")
     for name, rows in runs.items():
         missing = [i for i in sample if i not in rows]
         got = list(rows.values())
         chars = [c for r in got for c in r["context_chars"]]
         print(f"\n{name}: {len(got)} scored, {len(missing)} missing and scored 0{': ' + ', '.join(missing) if missing else ''}")
+        if not got:
+            continue
         print(f"  NOT FOUND {sum(r['not_found'] for r in got)}, 10 searches {sum(r['searches'] >= MAX_SEARCHES for r in got)}, "
               f"leaks removed {sum(r['leaks_removed'] for r in got)}, search retries {sum(r['search_retries'] for r in got)}, "
               f"degraded searches {sum(r['outcomes'].count('degraded') for r in got)}")
-        print(f"  text per search: median {statistics.median(chars):.0f} chars; peak model context: median "
+        print(f"  text per search: median {statistics.median(chars or [0]):.0f} chars; peak model context: median "
               f"{statistics.median(r['peak_context_tokens'] for r in got):.0f}, max {max(r['peak_context_tokens'] for r in got)} tokens; "
               f"agent time: median {statistics.median(r['agent_s'] for r in got):.0f} s")
         for other in sorted((n for n in score if n != name), key=lambda n: -sum(score[n].values())):
@@ -527,9 +551,19 @@ def cmd_run(args) -> None:
         raise SystemExit(f"incomplete: {failed} errors; run again with --resume")
 
 
+def load_runs(paths: list[Path], published: dict) -> dict[str, dict[str, dict]]:
+    runs = {}
+    for p in paths:
+        name = p.stem
+        while name in published or name in runs:
+            name = f"local {name}" if name in published else f"{p.resolve().parent.name}/{name}"
+        runs[name] = {r["id"]: r for r in read_rows(p)}
+    return runs
+
+
 def cmd_report(args) -> None:
     published = load_published(args.dataset_dir)
-    runs = {p.stem: {r["id"]: r for r in read_rows(p)} for p in args.runs}
+    runs = load_runs(args.runs, published)
     print_report(runs, published, pick_sample(published, args.n, args.seed))
 
 

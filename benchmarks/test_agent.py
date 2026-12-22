@@ -8,8 +8,13 @@ import pytest
 import run_agent as agent
 
 
-def session(search, question="q", **kw):
-    return agent.Session(question, search, threading.Semaphore(2), pause=0, **kw)
+@pytest.fixture(autouse=True)
+def no_pauses(monkeypatch):
+    monkeypatch.setattr(agent, "RETRY_PAUSE_S", 0)
+
+
+def session(search, question="q"):
+    return agent.Session(question, search, threading.Semaphore(2))
 
 
 def ok(*rows):
@@ -112,13 +117,12 @@ def test_malformed_list_grade_is_not_a_score(grade):
 
 @pytest.fixture
 def run_case(tmp_path, monkeypatch):
-    def run(kind="frames", search=lambda q: ok({"title": "t", "url": "https://a.example"}), verdict="SUPPORTED"):
+    def run(kind="frames", search=lambda q: ok({"title": "t", "url": "https://a.example"}), verdict="SUPPORTED", fake=None):
         def fake_agent(question, url, workdir):
             urllib.request.urlopen(url, data=b'{"query": "secret query"}').read()
             return {"reply": '{"answer": "secret answer"}', "turns": 2, "peak_context_tokens": 1, "input_tokens": 1, "output_tokens": 1}
-        monkeypatch.setattr(agent, "run_agent", fake_agent)
+        monkeypatch.setattr(agent, "run_agent", fake or fake_agent)
         monkeypatch.setattr(agent, "judge", lambda p: verdict if p.startswith("You check") else "Same.\nA")
-        monkeypatch.setattr(agent.time, "sleep", lambda s: None)
         case = {"id": "x1", "set": kind, "stratum": f"{kind}/easy", "question": "secret question", "gold": "secret gold"}
         return agent.run_case(case, search, threading.Semaphore(1), agent.ToolServer(), tmp_path, "{question}", tmp_path)
     return run
@@ -156,9 +160,7 @@ def test_sample_is_fixed_balanced_and_needs_search():
 def test_report_scores_missing_questions_zero(capsys):
     pub = published()
     sample = agent.pick_sample(pub, 9, "s")
-    row = {"supported": 1.0, "correct": 1.0, "searches": 1, "search_latency_s": [.5], "context_chars": [10], "not_found": False,
-           "leaks_removed": 0, "search_retries": 0, "outcomes": ["ok"], "peak_context_tokens": 5, "agent_s": 1.0}
-    agent.print_report({"ours": {i: row for i in list(sample)[:3]}}, pub, sample)
+    agent.print_report({"ours": {i: REPORT_ROW for i in list(sample)[:3]}}, pub, sample)
     out = capsys.readouterr().out
     assert "3 scored, 6 missing and scored 0" in out and " 33.3 (" in out
 
@@ -174,3 +176,58 @@ def test_no_api_key_reaches_pi(monkeypatch):
     monkeypatch.setattr(agent.subprocess, "run", run)
     assert agent.judge("grade") == "A"
     assert not [k for k in seen if "KEY" in k] and "--no-tools" in seen["args"]
+
+
+REPORT_ROW = {"supported": 1.0, "correct": 1.0, "searches": 1, "search_latency_s": [.5], "context_chars": [10], "not_found": False,
+              "leaks_removed": 0, "search_retries": 0, "outcomes": ["ok"], "peak_context_tokens": 5, "agent_s": 1.0}
+
+
+def test_local_runs_keep_their_own_names_and_rows(tmp_path):
+    pub = published()
+    paths = [tmp_path / d / f for d, f in (("a", "exa.jsonl"), ("b", "exa.jsonl"), ("a", "arm.jsonl"), ("b", "arm.jsonl"))]
+    for n, p in enumerate(paths):
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(json.dumps({"id": f"q{n}"}) + "\n")
+    runs = agent.load_runs(paths, pub)
+    assert [list(r) for r in runs.values()] == [["q0"], ["q1"], ["q2"], ["q3"]] and not runs.keys() & pub.keys()
+    with pytest.raises(ValueError, match="exa"):
+        agent.print_report({"exa": {}}, pub, agent.pick_sample(pub, 9, "s"))
+
+
+@pytest.mark.parametrize("n", [1, 9])
+def test_report_uses_only_sampled_rows_and_survives_empty_slices(capsys, n):
+    pub = published()
+    sample = agent.pick_sample(pub, n, "s")
+    outside = {f"other-{k}": {**REPORT_ROW, "leaks_removed": 99} for k in range(3)}
+    no_search = {i: {**REPORT_ROW, "searches": 0, "search_latency_s": [], "context_chars": [], "outcomes": []} for i in sample}
+    agent.print_report({"empty": {}, "outside": outside, "quiet": {**no_search, **outside}}, pub, sample)
+    out = capsys.readouterr().out
+    assert out.count(f"0 scored, {n} missing") == 2 and f"{n} scored, 0 missing" in out and "leaks removed 99" not in out
+
+
+def test_late_search_cannot_change_a_closed_question(run_case, tmp_path, monkeypatch):
+    started, release, threads = threading.Event(), threading.Event(), []
+
+    def slow(_):
+        started.set()
+        release.wait(5)
+        raise TimeoutError("late")
+
+    def timed_out_agent(question, url, workdir):
+        def call():
+            urllib.request.urlopen(url, data=b'{"query": "late"}').read()
+        threads.append(threading.Thread(target=call))
+        threads[0].start()
+        started.wait(5)
+        threading.Timer(.1, release.set).start()
+        raise RuntimeError("agent timed out")
+
+    servers = []
+    original = agent.ToolServer
+    monkeypatch.setattr(agent, "ToolServer", lambda: servers.append(original()) or servers[-1])
+    row = run_case(search=slow, fake=timed_out_agent)
+    threads[0].join(5)
+    call, = json.loads((tmp_path / "x1.json").read_text())["calls"]
+    assert "agent timed out" in row["error"]
+    assert call["failed"] and call["errors"] == ["TimeoutError: late"]  # finished, and not tried again
+    assert servers[0].sessions == {}
