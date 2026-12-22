@@ -258,7 +258,7 @@ class _Followup:
             try:
                 return await self.service.keenable.search(
                     q, mode="realtime", objective=self.plan.target_predicate or self.focus, max_results=6,
-                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False,
+                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True,
                 )
             except Exception as exc:
                 return [], [type(exc).__name__]

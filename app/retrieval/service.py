@@ -203,6 +203,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             "uptime_s": int(time.time() - self.started),
             "tools": {k[5:]: v for k, v in self.counts.items() if k.startswith("tool.")},
             "backends": backends,
+            "keenable_requests": self.keenable.request_stats(),
             "cache": self.cache.stats(),
             "http": {"requests": self.fetcher.requests, "retries": self.fetcher.retries, "pending": self.fetcher.pending,
                      "hosts_tracked": len(self.fetcher.host_next)},

@@ -9,6 +9,7 @@ uninterrupted fallback.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
@@ -309,6 +310,23 @@ def _dedup_key(canon_url: str) -> tuple[str, str, str]:
     return (host, path, p.query)
 
 
+def _quota_reset(raw: str | None) -> str | None:
+    """Normalize only known timestamps/deltas. Never expose an arbitrary response header."""
+    if not raw:
+        return None
+    try:
+        try:
+            value = float(raw)
+            reset = datetime.fromtimestamp(value if value > 1_700_000_000 else time.time() + value, timezone.utc)
+        except ValueError:
+            reset = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if reset.tzinfo is None:
+                return None
+        return reset.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _reset_delay_seconds(reset_hdr: str | None, default_s: float = 120.0) -> float:
     if not reset_hdr:
         return default_s
@@ -359,6 +377,16 @@ class KeenableSearch:
         self.cooldown_until: float = 0.0
         self.last_remaining: int | None = None
         self.consecutive_errors: int = 0
+        self.reset_at: str | None = None
+        self.dispatches = Counter()
+        self.statuses = Counter()
+
+    def request_stats(self) -> dict:
+        sent = self.dispatches.total()
+        return {"dispatched": sent, "in_flight": sent - self.statuses.total(),
+                "by_purpose": dict(self.dispatches), "by_status": dict(self.statuses),
+                "quota_remaining": self.last_remaining, "quota_reset_at": self.reset_at,
+                "cooldown_s": max(0, math.ceil(self.cooldown_until - time.monotonic()))}
 
     async def close(self):
         await self.client.aclose()
@@ -376,6 +404,7 @@ class KeenableSearch:
         api_key: str,
         timeout: float,
         dispatched: asyncio.Event | None = None,
+        purpose: str = "primary",
     ) -> tuple[httpx.Response | None, list[str]]:
         rate_rps = 9.0 if api_key else 7.0
         burst_cap = 4.0 if api_key else 2.0
@@ -398,17 +427,27 @@ class KeenableSearch:
                     return None, ["keenable: cooling down"]
                 if dispatched is not None:
                     dispatched.set()
+                self.dispatches["retry" if attempt else purpose] += 1
+                status = "error"
                 try:
                     r = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
+                    status = str(r.status_code)
+                except asyncio.CancelledError:
+                    status = "cancelled"
+                    raise
                 except httpx.HTTPError as e:
+                    status = "timeout" if isinstance(e, httpx.TimeoutException) else "http_error"
                     self.consecutive_errors += 1
                     if self.consecutive_errors >= (3 if isinstance(e, httpx.TimeoutException) else 5):
                         self.cooldown_until = max(self.cooldown_until, time.monotonic() + 30.0)
                     return None, [f"keenable: {type(e).__name__}"]
+                finally:
+                    self.statuses[status] += 1
 
             rem_hdr = r.headers.get("x-ratelimit-remaining")
             reset_hdr = r.headers.get("x-ratelimit-reset")
             retry_hdr = r.headers.get("retry-after")
+            self.reset_at = _quota_reset(reset_hdr)
             try:
                 self.last_remaining = int(rem_hdr) if rem_hdr else None
             except ValueError:
@@ -427,9 +466,10 @@ class KeenableSearch:
                 if error.get("retryable") is False or error.get("code") == "public_domain_requires_api_key":
                     return None, ["keenable: HTTP 429 non-retryable"]
                 limit = error.get("limit")
-                if isinstance(limit, dict) and limit.get("window") == "hour":
+                if isinstance(limit, dict):
                     reset_hdr = reset_hdr or str(limit.get("resets_at") or "")
-                    depleted = True
+                    self.reset_at = _quota_reset(reset_hdr)
+                    depleted |= limit.get("window") == "hour"
                 retry = str(retry_hdr or error.get("retry_after_seconds") or "")
                 try:
                     wait = float(retry)
@@ -441,6 +481,11 @@ class KeenableSearch:
                     delay = max(wait, _reset_delay_seconds(reset_hdr, 180) if depleted else 0)
                     self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
                     return None, [f"keenable: HTTP 429 quota exhausted (cooldown {delay:.0f}s)"]
+                # One quick retry handles a transient burst. A second unexplained
+                # refusal should not start a three-POST storm on every new query.
+                if attempt and not (retry_hdr or error.get("retry_after_seconds") or rem_hdr or reset_hdr):
+                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + 60)
+                    return None, ["keenable: repeated HTTP 429 (cooldown 60s)"]
                 if attempt < 2:
                     await asyncio.sleep(max(0.25, wait))
                     continue
@@ -543,6 +588,7 @@ class KeenableSearch:
         allow_rescue: bool = True,
         allow_hedge: bool = True,
         policy: SourcePolicy | None = None,
+        followup: bool = False,
     ) -> tuple[list[dict], list[str]]:
         """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
@@ -597,22 +643,25 @@ class KeenableSearch:
             except (ValueError, TypeError, AttributeError, RecursionError):
                 return None
 
+        def post(body, purpose, seconds=timeout, dispatched=None):
+            try:
+                return self._post_once(url, body, headers, api_key=api_key, timeout=seconds,
+                                       dispatched=dispatched, purpose=purpose)
+            except TypeError as e:
+                # Legacy overrides have no pacing or dispatch hooks.
+                if "unexpected keyword argument" not in str(e):
+                    raise
+                if dispatched is not None:
+                    dispatched.set()
+                return self._post_once(url, body, headers, api_key=api_key, timeout=seconds)
+
         # Start the upstream timer after local pacing. Keep an absolute deadline for a stalled queue.
+        primary = "followup" if followup else "primary"
         hedged_realtime = False
         parsed = None
         if allow_hedge and self.s.keenable_hedge_enabled and api_key and eff_mode == "pro":
             dispatched = asyncio.Event()
-            try:
-                request = self._post_once(
-                    url, payload, headers, api_key=api_key, timeout=timeout, dispatched=dispatched,
-                )
-            except TypeError as e:
-                # Legacy _post_once overrides have no pacing hook. Start their clock at invocation.
-                if "unexpected keyword argument 'dispatched'" not in str(e):
-                    raise
-                dispatched.set()
-                request = self._post_once(url, payload, headers, api_key=api_key, timeout=timeout)
-            pro = asyncio.create_task(request)
+            pro = asyncio.create_task(post(payload, primary, dispatched=dispatched))
             pending = {pro, asyncio.create_task(_hedge_delay(dispatched))}
             try:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -620,7 +669,7 @@ class KeenableSearch:
                     r, errs = pro.result()
                 else:
                     rt_payload = {**payload, "mode": "realtime"}
-                    realtime = self._post_once(url, rt_payload, headers, api_key=api_key, timeout=timeout)
+                    realtime = post(rt_payload, "hedge")
                     realtime_task = asyncio.create_task(realtime)
                     pending.add(realtime_task)
                     r, errs = None, []
@@ -651,7 +700,7 @@ class KeenableSearch:
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
         else:
-            r, errs = await self._post_once(url, payload, headers, api_key=api_key, timeout=timeout)
+            r, errs = await post(payload, primary)
 
         if errs and r is None:
             return [], errs
@@ -677,7 +726,7 @@ class KeenableSearch:
         # misses salient entities/numbers, escalate once to `pro` and keep the richer pool.
         if routed_realtime and routing.needs_pro_escalation(query, out, visible_results=vis_n):
             pro_payload = {**payload, "mode": "pro", "max_results": 15}
-            pr, _ = await self._post_once(url, pro_payload, headers, api_key=api_key, timeout=min(timeout, 2.5))
+            pr, _ = await post(pro_payload, "escalation", min(timeout, 2.5))
             if pr is not None and pr.status_code == 200:
                 try:
                     pdata = pr.json()
@@ -698,7 +747,7 @@ class KeenableSearch:
             return out, []
 
         comp_payload = {**payload, "query": policy.hint(plan.query) if policy else plan.query, "mode": plan.mode, "max_results": 6}
-        cr, _ = await self._post_once(url, comp_payload, headers, api_key=api_key, timeout=min(timeout, 2.0))
+        cr, _ = await post(comp_payload, "rescue", min(timeout, 2.0))
         if cr is not None and cr.status_code == 200:
             try:
                 comp_items = cr.json().get("results") or []
