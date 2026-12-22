@@ -181,6 +181,8 @@ class ReadMixin:
             raise Failure("invalid_url", str(e)) from None
 
     async def _robots(self, url: str, route: list, *, timeout: float | None = None, **step):
+        if not self.s.respect_robots:
+            return
         _release_large()
         t = time.monotonic()
         try:
@@ -230,16 +232,13 @@ class ReadMixin:
         t = time.monotonic()
         _release_large()
         try:
-            out = await self.renderer.render(canon)
+            out = await self.renderer.render(canon, _claim_large)  # it asks robots.txt before every page it goes to
         except (RenderError, Failure) as e:  # Failure: the page led somewhere we don't go
             self.note("browser", ms(t), False)
             route.append({"step": "browser", "reason": reason, "ms": ms(t), "error": e.kind, "detail": str(e)})
             raise
         self.note("browser", ms(t), True)
         route.append({"step": "browser", "reason": reason, "ms": ms(t), "status": out["status"], "html_bytes": len(out["html"])})
-        if out["final_url"] != canon:  # a script or redirect moved the browser on
-            await self._robots(out["final_url"], route)
-        await _claim_large(len(out["html"]))
         challenge = content.is_challenge(out["html"], self.s.thin_chars)
         resp = Response(canon, out["final_url"], out["status"], "text/html", out["html"].encode())
         if challenge or resp.status in (401, 403):
@@ -724,6 +723,8 @@ class ReadMixin:
                         raise self._refused(resp, True)  # the DOI registry has more to say than this page
                     why = "an anti-bot challenge" if challenge else "a page that builds its content with JavaScript"
                     http_doc["incomplete"] = True
+                    if challenge:
+                        http_doc["cache_control"] = ""  # it was sent with the challenge, not with the page
                     http_doc["warning"] = f"{why}: {chars} chars of text came back over HTTP; {BROWSER_HINT}"
                     if challenge or not self._can_render(render):
                         return http_doc
@@ -840,7 +841,8 @@ class ReadMixin:
         sha = hashlib.sha256(body).hexdigest()[:16]
         is_blocked = content.looks_blocked(body, self.s.thin_chars) if blocked is None else blocked
         if "no-store" in cache_control.lower():
-            self._forget(canon)
+            if not is_blocked:
+                self._forget(canon)
         elif len(body) > RAW_CACHE_MAX:
             self.cache.delete("raw", f"{canon}|{int(rendered)}")
         elif not is_blocked:
@@ -883,7 +885,8 @@ class ReadMixin:
                             out["warning"] = "nothing matched; check the selectors against the page, or the content may need a browser"
                         return self._extract_done(url, out, route, start, client)
             reason = "render=always" if render == "always" else "nothing matched in the HTTP page"
-            html, final_url, cached_at = await self._raw(canon, True, fresh, route, render, reason)
+            store = not any(step.get("stored") is False for step in route)  # an HTTP no-store binds the rendered copy too
+            html, final_url, cached_at = await self._raw(canon, True, fresh, route, render, reason, store)
             t = time.monotonic()
             out = await self._run_extract(html, final_url, fields, tables, adaptive)
             out["backend"] = "browser+scrapling"
@@ -896,7 +899,7 @@ class ReadMixin:
             log.exception("extract %s", url)
             return self._extract_done(url, {"error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}, route, start, client)
 
-    async def _raw(self, canon, rendered: bool, fresh: bool, route: list, render: str, reason: str = ""):
+    async def _raw(self, canon, rendered: bool, fresh: bool, route: list, render: str, reason: str = "", store: bool = True):
         """Raw HTML for extraction, from cache or network. Returns (html, final_url, when it was cached)."""
         key = f"{canon}|{int(rendered)}"
         if not fresh and (hit := self.cache.get("raw", key)):
@@ -908,13 +911,15 @@ class ReadMixin:
         async def fetch():
             steps = []
             try:
-                return await self._fetch_raw(canon, rendered, steps, render, reason), steps
+                return await self._fetch_raw(canon, rendered, steps, reason, store), steps
             except Failure as exc:
+                if exc.kind == "not_found":  # 404 or 410
+                    await asyncio.to_thread(self._forget, canon)
                 exc.route = steps
                 raise
 
         try:
-            result, steps = await self._shared(("raw", key, fresh, render, reason), fetch)
+            result, steps = await self._shared(("raw", key, fresh, render, reason, store), fetch)
         except Failure as exc:
             route.extend(exc.route)
             raise
@@ -922,14 +927,15 @@ class ReadMixin:
         return result
 
     @one_large_body
-    async def _fetch_raw(self, canon, rendered, route, render, reason):
+    async def _fetch_raw(self, canon, rendered, route, reason, store):
         await self._robots(canon, route)
         if rendered:
             try:
                 r = await self._render(canon, route, reason)
             except RenderError as e:
                 raise Failure("render_failed", str(e)) from None
-            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(), r.get("cache_control", ""))
+            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(),
+                             r.get("cache_control", "") if store else "no-store")
             return r["html"], r["final_url"], None
         try:
             resp = await self._http(canon, route)
@@ -941,9 +947,10 @@ class ReadMixin:
         if challenge or resp.status >= 400:
             if challenge or resp.status in (401, 403):
                 raise self._refused(resp, challenge)
-            if resp.status in (404, 410):
-                await asyncio.to_thread(self._forget, canon)
             raise self._status_failure(resp)
+        if "no-store" in resp.headers.get("cache-control", "").lower():
+            route.append({"step": "cache", "stored": False, "why": "the site sent Cache-Control: no-store"})
+            await asyncio.to_thread(self._forget, canon)
         if kind != "html":
             raise Failure("unsupported_content", f"web_extract needs HTML; got {resp.content_type or kind}")
         html = await _in_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))

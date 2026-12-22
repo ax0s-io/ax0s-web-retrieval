@@ -297,7 +297,7 @@ def _excluded_source(row: dict, excluded: tuple[str, ...] | SourcePolicy) -> boo
     return any(
         _domain_excluded(url, excluded)
         for item in (row, *(row.get("route") or ()))
-        for key in ("url", "canonical_url", "final_url", "to")
+        for key in ("url", "canonical_url", "final_url", "to", "redirect")
         if (url := item.get(key)) and (key == "url" or url != item.get("url"))
     )
 

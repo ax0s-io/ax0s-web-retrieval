@@ -498,12 +498,12 @@ def test_a_repo_with_only_pull_requests_in_view_is_not_said_to_have_no_issues(mo
 # ---- the browser -----------------------------------------------------------------------------------
 
 
-def browser(svc, html=ARTICLE, status=200, final=None):
+def browser(svc, html=ARTICLE, status=200):
     calls = []
 
-    async def render(url):
+    async def render(url, admit):
         calls.append(url)
-        return {"html": html, "title": "T", "status": status, "final_url": final or url}
+        return {"html": html, "title": "T", "status": status, "final_url": url}
 
     svc.renderer = SimpleNamespace(render=render)
     return calls
@@ -538,23 +538,11 @@ def test_a_plea_for_javascript_is_not_a_refusal(make, monkeypatch):
         assert read(svc, fresh=True)["outcome"] == "incomplete" and calls == []
 
 
-def test_browser_redirect_target_is_checked_against_robots(make, monkeypatch):
-    svc = make(respect_robots=True)
-
-    async def allows(url, **kw):
-        return "private" not in url
-
-    monkeypatch.setattr(svc.fetcher, "robots_allows", allows)
-    browser(svc, final="https://example.com/private")
-    serve(svc, monkeypatch, {URL: SHELL.encode()})
-    assert read(svc)["error"]["kind"] == "robots_disallowed"
-
-
 def test_a_rendered_page_marked_no_store_is_kept_nowhere(make, monkeypatch):
     svc = make()
     calls = []
 
-    async def render(url):
+    async def render(url, admit):
         calls.append(url)
         return {"html": ARTICLE, "title": "T", "status": 200, "final_url": url, "cache_control": "no-store"}
 
@@ -594,7 +582,7 @@ def devtools_browser(script, refuse=""):
             client = SimpleNamespace(get=lambda *a, **k: asyncio.sleep(0, SimpleNamespace(json=lambda: {"webSocketDebuggerUrl": f"ws://x:{port}/devtools/browser/1"})))
             chrome = Chrome(Settings(browser_url=f"http://127.0.0.1:{port}"), client, SimpleNamespace(robots_allows=allows))
             try:
-                return await chrome.render(URL)
+                return await chrome.render(URL, lambda size: asyncio.sleep(0))
             except (RenderError, Failure) as e:
                 return e
 

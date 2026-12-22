@@ -59,7 +59,7 @@ def test_rss_route_and_timings(tmp_path):
         "# Today & tomorrow", "https://example.org/", "Daily news", "## Morning",
         "Fri, 16 Oct 2026 04:08:11 GMT", "https://example.org/1", "Some news More",
     ]
-    assert [s["step"] for s in doc["route"]] == ["robots", "http", "feed"]
+    assert [s["step"] for s in doc["route"]] == ["http", "feed"]
     assert all(s["ms"] >= 0 for s in doc["route"])
 
 

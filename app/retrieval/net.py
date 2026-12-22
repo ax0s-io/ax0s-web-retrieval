@@ -30,6 +30,7 @@ from .ssrf import pin
 from .urls import URLRejected, host_of, normalize, origin_of
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
+REDIRECT_STATUS = {301, 302, 303, 307, 308}  # curl resolves a Location header on any other answer too
 MAX_REDIRECTS = 8
 # Ask for native Markdown first (publishers that support it, such as Cloudflare's Markdown for
 # Agents, answer with text/markdown); everyone else ignores it and sends HTML as usual.
@@ -449,7 +450,7 @@ class Fetcher:
             body=body.buffer.getvalue(),
             headers=headers,
             seconds=time.monotonic() - start,
-            redirect=r.redirect_url,
+            redirect=r.redirect_url if r.status_code in REDIRECT_STATUS else "",
             cookies=cookies,
             held=body,
         )

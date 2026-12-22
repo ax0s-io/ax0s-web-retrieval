@@ -212,9 +212,10 @@ class Chrome:
         v = (await self.client.get(f"http://{base}/json/version", timeout=5)).json()
         return f"ws://{base}{urlsplit(v['webSocketDebuggerUrl']).path}"
 
-    async def render(self, url: str) -> dict:
+    async def render(self, url: str, admit) -> dict:
         """{final_url, status, cache_control, html, title} after the page's scripts have run. Raises Failure
-        if the page led somewhere the gateway doesn't go."""
+        if the page led somewhere the gateway doesn't go. `await admit(size)` returns once the caller may parse
+        the page. Until then it keeps its place here, so finished pages can't pile up in memory."""
         async with self.sem:
             try:
                 async with asyncio.timeout(self.s.render_timeout):
@@ -222,13 +223,15 @@ class Chrome:
                     async with connect(ws_url, max_size=self.s.max_bytes * 2, proxy=None, open_timeout=5, close_timeout=1) as ws:
                         page = Page(ws, self.check)
                         try:
-                            return await self._load(page, url)
+                            out = await self._load(page, url)
                         finally:
                             page.close()
             except TimeoutError:
                 raise RenderError("the browser timed out", kind="timeout") from None
             except (httpx.HTTPError, OSError, ValueError, KeyError, WebSocketException) as e:
                 raise RenderError(f"browser unavailable: {type(e).__name__}: {str(e)[:120]}", kind="unavailable") from None
+            await admit(len(out["html"]))
+            return out
 
     async def _load(self, page: Page, url: str) -> dict:
         # Closing the connection disposes of the context and everything the page stored.
