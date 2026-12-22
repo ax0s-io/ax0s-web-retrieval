@@ -286,3 +286,53 @@ def test_free_yahoo_replaces_an_engine_that_fails_mid_search(ready):
         assert "duckduckgo web: parsing error" in errors
 
     asyncio.run(exercise())
+
+
+def test_searches_that_fail_together_do_not_queue_for_yahoo():
+    async def exercise():
+        client = search.SearXNG(Settings(search_interval=0, searxng_text_engines="duckduckgo web,yandex,yahoo"), None)
+        for engine in client.engines:
+            client._judge(engine, {"ok": True})
+        release = asyncio.Event()
+        calls = []
+
+        async def reply(query, *, engines, **kwargs):
+            engine = engines[0]
+            calls.append(engine)
+            if engine == "duckduckgo web":
+                return [], ["duckduckgo web: parsing error"]
+            if engine == "yahoo":
+                await release.wait()
+            return [search.result(f"https://{engine}.example/{i}", "Forest trails", "forest trails", "searxng", [engine], None)
+                    for i in range(3)], []  # too few to start the straggler cutoff
+
+        client._search = reply
+        opts = {"news": False, "time_range": None, "language": None}
+        tasks = [asyncio.create_task(client.search(f"forest trails {i}", **opts)) for i in range(4)]
+        done, waiting = await asyncio.wait(tasks, timeout=0.3)
+        assert len(done) == 3 and calls.count("yahoo") == 1
+        # Still in flight after its pacing interval: later searches don't wait for it either.
+        client._judge("duckduckgo web", {"ok": True})
+        await asyncio.wait_for(client.search("forest trails again", **opts), 0.3)
+        release.set()
+        await asyncio.gather(*waiting)
+
+    asyncio.run(exercise())
+
+
+def test_failed_standby_does_not_hide_an_untried_engine():
+    async def exercise():
+        client = search.SearXNG(Settings(search_interval=0, searxng_text_engines="duckduckgo web,yandex,brave,yahoo"), None)
+        for engine in client.engines:
+            client._judge(engine, {"ok": True})
+        calls = []
+
+        async def reply(query, *, engines, **kwargs):
+            calls.append(engines[0])
+            return [], [f"{engines[0]}: parsing error"]
+
+        client._search = reply
+        await client.search("forest trails", news=False, time_range=None, language=None)
+        assert set(calls) == {"duckduckgo web", "yandex", "brave", "yahoo"}
+
+    asyncio.run(exercise())
