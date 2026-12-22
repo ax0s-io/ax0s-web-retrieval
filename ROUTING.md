@@ -59,7 +59,9 @@ These rules apply to each URL. A batch never fails because one URL did.
 | 3a | GitHub `/tree/<ref>/<dir>`, `/issues` and `/pulls` without a query; PubMed Central articles; PubMed records | GitHub REST API; NCBI E-utilities | Same |
 | 3b | YouTube watch page | Title, channel, date and description from the page. Captions are disallowed by robots.txt, so there is no transcript | `ok` with a warning |
 | 4 | `github.com/<owner>/<repo>/blob/<ref>/<path>`, or public Google Docs / Slides / Sheets / Drive share URLs | Rewritten to raw file or public HTML/download export | |
+| 4a | dblp search API or record export on `dblp.org` | Rewritten to `api.dblp.org`, dblp's server for programs | |
 | 5 | `robots.txt` disallows us (token `web-retrieval`) | Not fetched | `robots_disallowed` |
+| 5a | arXiv `/api/query`, Zenodo `/api/records`, dblp's API, PyPI `/pypi/<name>/json` | Exempt from row 5: these APIs are published for programs. Called under our own name, one request at a time, at least 3 / 2 / 1 / 1 s apart | |
 | 6 | Fetch goes through Smokescreen. Sends `Accept: text/markdown` first, no cookies, follows at most 8 redirects, checks every hop | | |
 | 6a | Destination resolves to a non-public address (directly, after a redirect, or after DNS rebinding) | Refused by Smokescreen | `blocked` |
 | 6b | Server omits its intermediate certificate | Fetched from the address in the certificate, verified for this host against the public roots, then retried. Any other certificate error stays an error | `ok` / `tls` |

@@ -19,7 +19,7 @@ from urllib.parse import urljoin, urlsplit
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests import exceptions as cx
 
-from . import tls_chain
+from . import public_apis, tls_chain
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .ssrf import direct_get
@@ -253,14 +253,14 @@ class Fetcher:
             except Exception:
                 pass
 
-    async def pace(self, host: str):
+    async def pace(self, host: str, gap: float = 0.0):
         """At most one request start per host per domain_interval, across all clients."""
         async with self.host_locks[host]:
             now = time.monotonic()
             wait = self.host_next.get(host, 0.0) - now
             if wait > 0:
                 await asyncio.sleep(wait)
-            self.host_next[host] = max(now, self.host_next.get(host, 0.0)) + self.s.domain_interval
+            self.host_next[host] = max(now, self.host_next.get(host, 0.0)) + max(gap, self.s.domain_interval)
         if len(self.host_next) > 5000:
             cutoff = time.monotonic() - 60
             for h in [h for h, t in self.host_next.items() if t < cutoff]:
@@ -283,6 +283,8 @@ class Fetcher:
             raise FetchError("excluded destination", kind="blocked")
         retries = self.s.retries if retries is None else retries
         host = host_of(url)
+        if api_gap := public_apis.interval(url) or 0.0:
+            headers, paced, exclusive_host = public_apis.HEADERS, True, True
         kwargs = {"headers": headers} if headers is not None else {}
         if self.pending >= self.s.max_pending:
             raise FetchError(f"{self.pending} fetches already queued; try again shortly", kind="busy", retry_after=5)
@@ -293,7 +295,7 @@ class Fetcher:
             try:
                 async with self.host_slots[host] if exclusive_host else nullcontext():
                     if exclusive_host and (paced or attempt):
-                        await self.pace(host)
+                        await self.pace(host, api_gap)
                     resp = await self._once(url, timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes, **kwargs)
             except FetchError as e:
                 if e.kind == "tls" and tls_chain.MISSING_ISSUER in str(e) and await self._complete_chain(url, host):
@@ -305,7 +307,7 @@ class Fetcher:
                 raise
             finally:
                 self.pending -= 1
-            if resp.status in (403, 406) and attempt == 0 and retries > 0:
+            if resp.status in (403, 406) and attempt == 0 and retries > 0 and not api_gap:
                 # Some WAFs reject non-browser `Accept: text/markdown` or newest Chrome fingerprints;
                 # retry once inside the host slot with standard HTML Accept and Chrome 136 TLS.
                 # doi.org answers 406 to Markdown for every Crossref DOI, so there the retry's
@@ -418,7 +420,7 @@ class Fetcher:
         Missing or unreadable robots.txt allows the fetch: this service reads pages an agent asked
         for, one at a time, rather than crawling.
         """
-        if not self.s.respect_robots:
+        if not self.s.respect_robots or public_apis.interval(url):
             return True
         origin = origin_of(url)
         now = time.monotonic()

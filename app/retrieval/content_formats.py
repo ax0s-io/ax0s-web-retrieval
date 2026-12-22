@@ -31,6 +31,12 @@ def _delimited_rows(lines: list[str]) -> bool:
     return False
 
 
+# Plain text formats whose registered type doesn't start with text/.
+PLAIN_TYPES = frozenset(f"application/{t}" for t in (
+    "csv", "x-bibtex", "x-research-info-systems", "n-triples", "yaml", "x-yaml", "toml", "x-tex", "sql",
+))
+
+
 def kind_of(content_type: str, body: bytes, url: str) -> str:
     """What the bytes are. Magic bytes beat the label: a PDF served as octet-stream is a PDF, and
     an error page or JSON served as application/pdf is not."""
@@ -51,7 +57,7 @@ def kind_of(content_type: str, body: bytes, url: str) -> str:
         return "notebook"
     if ct in JSON_TYPES or ct.endswith("+json"):
         return "json"
-    if ct == "application/csv":
+    if ct in PLAIN_TYPES:
         return "binary" if b"\0" in body[:8192] else "text"
     if ct == "application/vnd.ms-excel":
         # Excel labels both text exports and binary workbooks with the same MIME type.

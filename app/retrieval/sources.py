@@ -26,6 +26,7 @@ import html_to_markdown
 import lxml.etree
 import lxml.html
 
+from . import public_apis
 from .content_page import page_markdown
 from .net import Fetcher, FetchError, Response
 
@@ -74,6 +75,8 @@ def rewrite_url(url: str) -> tuple[str, str] | None:
         return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/gviz/tq?tqx=out:html{gid}", "Google Sheet -> HTML export"
     if m := GDRIVE.match(url):
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}", "Google Drive viewer -> direct download"
+    if api := public_apis.dblp_url(url):
+        return api, "dblp record or search -> dblp's API server"
     return None
 
 
