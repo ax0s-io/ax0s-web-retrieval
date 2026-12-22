@@ -80,7 +80,7 @@ async def web_search(
                                   excerpt_chars=excerpt_chars, exclude_domains=exclude_domains,
                                   include_domains=include_domains, start_date=start_date, end_date=end_date,
                                   fuse=fuse, fresh=fresh, compact=compact, client="mcp")
-    return bounded(data, max_total_chars)
+    return bounded(data, max_total_chars, objective)
 
 
 @mcp.tool
@@ -233,7 +233,7 @@ async def bad_request(_request, exc: BadRequest):
 @app.post("/v1/search")
 async def http_search(body: SearchIn, request: Request):
     data = await service().search(**body.model_dump(exclude={"max_total_chars"}), client=client_of(request))
-    return bounded(data, body.max_total_chars)
+    return bounded(data, body.max_total_chars, body.objective)
 
 
 @app.post("/v1/read")

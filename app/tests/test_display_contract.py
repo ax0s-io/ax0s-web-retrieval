@@ -96,3 +96,29 @@ def test_explicit_excerpt_cap_http_mcp_and_cached_default(tmp_path, monkeypatch,
             await svc.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", [
+    "Blue whale facts.\n\n" + "\n".join(f"* Item {i} about blue whale length" for i in range(60)),
+    "The blue whale[^1] is the largest animal. " + "Its length is about 30 metres. " * 60,
+    "| Name | Length |\n|---|---|\n" + "\n".join(f"| Whale {i}† | {i} m blue whale length |" for i in range(60)),
+    "Blue whale length is 30 metres. " * 40 + "\n\n" + "\n".join(f"[^{i}]: Reference title {i}" for i in range(60)),
+], ids=["bullets", "inline-footnote", "table-daggers", "reference-list"])
+def test_ordinary_markers_do_not_erase_the_excerpt(text):
+    row = {"excerpts": [text], "excerpt_matched": True}
+    cap_passages(row, 800, "blue whale length")
+    assert "blue whale" in row["excerpts"][0].lower() and len(row["excerpts"][0]) <= 800
+
+
+def test_note_after_a_bullet_list_is_still_kept():
+    text = "Blue whale length\n" + "\n".join(f"* Whale {i}" for i in range(80)) + "\n\n† Adults only."
+    row = {"excerpts": [text]}
+    cap_passages(row, 500, "blue whale length")
+    assert row["excerpts"][0].endswith("† Adults only.")
+
+
+def test_total_cap_focuses_on_the_objective_then_the_query_without_site():
+    text = "Acme annual report revenue details. " * 60 + "\n\nCEO compensation was 4 million.\n\n" + "Acme report. " * 80
+    data = {"notice": "x", "queries": [{"query": "Acme annual report site:acme.example", "results": [{"excerpts": [text]}]}]}
+    assert "4 million" in bounded(data, 1000, "CEO compensation")["queries"][0]["results"][0]["excerpts"][0]
+    assert "revenue" in bounded(data, 1000)["queries"][0]["results"][0]["excerpts"][0]
