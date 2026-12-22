@@ -575,9 +575,9 @@ class ExcerptMixin:
         capacity = len(new) if top_up else max(0, limit - len(running))
         reserve = deque(new[capacity:] if not is_neural_pre else ())
         started_hosts = Counter(host_of(url).removeprefix("www.") for url in prefetched)
-        # Preserve the existing route count (planned titles + live picks);
-        # physical starts, including batch requests, are bounded separately.
-        attempted = sum(map(len, wiki_batch.values()))
+        # Count titles in batches that started, plus live picks. An unsent
+        # batch cannot succeed, so it must not raise the exit thresholds.
+        attempted = sum(map(len, batches.values()))
         pages = {}
         tasks = set(batches)
         host_next = getattr(getattr(self, "fetcher", None), "host_next", {})

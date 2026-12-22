@@ -227,7 +227,7 @@ def test_ready_wiki_miss_uses_batch_or_normal_read_without_mutating_cached_passa
     assert out[0]["excerpts"] == ready["ready"]["excerpts"]
     assert out[0]["excerpts"] is not ready["ready"]["excerpts"]
     assert out[1]["excerpts"] == ["Batch read" if batching else "Normal read"]
-    assert route[0]["attempted"] == (1 if batching else 2)
+    assert route[0]["attempted"] == 1
     assert (route[0]["ok"], route[0]["matched"]) == (2, 1)
 
 
