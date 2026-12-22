@@ -4,7 +4,8 @@ import logging
 import re
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from typing import NamedTuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import content
@@ -170,20 +171,105 @@ def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64)
     return out
 
 
-def _domain_excluded(url: str, excluded: tuple[str, ...]) -> bool:
-    if not excluded:
+class SourcePolicy(NamedTuple):
+    """Immutable, hashable request policy for cache and single-flight isolation."""
+
+    deny: tuple[str, ...] = ()
+    allow: tuple[str, ...] = ()
+    start: str | None = None
+    end: str | None = None
+
+    @classmethod
+    def parse(cls, include, exclude, start, end, time_range):
+        for value in (start, end):
+            if value is not None:
+                try:
+                    if date.fromisoformat(value).isoformat() != value:
+                        raise ValueError
+                except ValueError:
+                    raise BadRequest("start_date and end_date must be calendar dates in YYYY-MM-DD format") from None
+        if start and end and start > end:
+            raise BadRequest("start_date must not be later than end_date")
+        if time_range and (start or end):
+            raise BadRequest("use time_range or exact dates, not both")
+        if include and len(include) > 50:
+            raise BadRequest("at most 50 include_domains")
+        allow = set()
+        for value in include or ():
+            try:
+                host = value.strip().lower().rstrip(".").removeprefix("www.").encode("idna").decode()
+            except UnicodeError:
+                host = ""
+            if (len(host) > 253 or "." not in host or SECRET.search(value)
+                    or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in host.split("."))):
+                raise BadRequest("include_domains requires hostnames like example.org, not paths or wildcards")
+            allow.add(host)
+        try:
+            deny = _normalize_exclude_domains(exclude)
+        except ValueError:
+            raise BadRequest("invalid exclude_domains hostname") from None
+        return cls(tuple(sorted(deny)), tuple(sorted(allow)), start, end)
+
+    @property
+    def domains(self):
+        # Keep the legacy empty tuple fast path (no URL expansion, no network guard).
+        return self if self.allow else self.deny
+
+    @property
+    def dated(self):
+        return bool(self.start or self.end)
+
+    def hint(self, query: str) -> str:
+        """Aid discovery, never rely on engines to enforce the allowed set."""
+        if not self.allow or re.search(r"\bsite:", query, re.I):
+            return query
+        scoped = query + " " + " OR ".join("site:" + domain for domain in self.allow)
+        return scoped if len(scoped) <= 400 else query
+
+    def dated_rows(self, rows, *, recover=False):
+        # Unknown dates may be filled by excerpt reads, but never displace known matches.
+        if not self.dated:
+            return rows
+        known, unknown = [], []
+        for row in rows:
+            try:
+                dt = datetime.fromisoformat(row.get("published_at") or "")
+                day = (dt.astimezone(timezone.utc) if dt.tzinfo else dt).date().isoformat()
+            except (TypeError, ValueError, OverflowError):
+                if recover and not row.get("published_at"):
+                    unknown.append(row)
+                continue
+            if (not self.start or day >= self.start) and (not self.end or day <= self.end):
+                known.append(row)
+        return known + unknown
+
+
+def _domain_excluded(url: str, excluded: tuple[str, ...] | SourcePolicy) -> bool:
+    allow = ()
+    if isinstance(excluded, SourcePolicy):
+        allow, excluded = excluded.allow, excluded.deny
+    if not excluded and not allow:
         return False
-    for candidate in _unwrap_proxy_urls(url):
+    candidates = _unwrap_proxy_urls(url)
+    if allow and not candidates:
+        return True
+    for candidate in candidates:
         try:
             host = host_of(candidate).removeprefix("www.").rstrip(".")
+            if allow:
+                host = host.encode("idna").decode()
+                if not any(host == d or host.endswith("." + d) for d in allow):
+                    return True
         except ValueError:
+            if allow:
+                return True
             continue
         if host and any(host == d or host.endswith("." + d) for d in excluded):
             return True
     return False
 
 
-def _excluded_source(row: dict, excluded: tuple[str, ...]) -> bool:
+def _excluded_source(row: dict, excluded: tuple[str, ...] | SourcePolicy) -> bool:
     """Screen original, canonical and redirected destinations, including cached routes."""
     if not excluded:
         return False

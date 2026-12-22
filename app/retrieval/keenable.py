@@ -1,8 +1,8 @@
 """Keenable Search API backend (official keyless public endpoint + optional API key).
 
 Uses Keenable's documented JSON API over persistent HTTP keep-alive connections through the
-Smokescreen egress proxy. Keyless mode uses `/v1/search/public` (1,000 req/hr free) with
-`X-Keenable-Title`; setting `KEENABLE_API_KEY` switches to `/v1/search` (100,000 req/mo free).
+Smokescreen egress proxy. Keyless mode uses `/v1/search/public` with `X-Keenable-Title`;
+setting `KEENABLE_API_KEY` switches to `/v1/search` (subject to provider billing).
 Respects `X-RateLimit-Remaining` / `429` cleanly by cooling down until reset so SearXNG serves
 uninterrupted fallback.
 """
@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
+import math
 import re
 import string
 import time
@@ -23,6 +24,8 @@ import httpx
 from . import content, routing
 from .config import Settings
 from .search import RECENCY_QUERY, SiteScope, result
+from .service_common import SourcePolicy, _excluded_source
+from .net import retry_after_seconds
 
 KEENABLE_BASE = "https://api.keenable.ai"
 KEENABLE_TITLE = "ax0s-web-retrieval/0.2.1"
@@ -314,7 +317,7 @@ def _reset_delay_seconds(reset_hdr: str | None, default_s: float = 120.0) -> flo
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         delta = (dt - datetime.now(timezone.utc)).total_seconds()
         return max(10.0, min(delta + 2.0, 3600.0))
-    except ValueError:
+    except (ValueError, TypeError):
         pass
     try:
         val = float(raw)
@@ -390,43 +393,61 @@ class KeenableSearch:
                         self._tokens = 0.0
                     else:
                         self._tokens -= 1.0
+                # Other in-flight calls can exhaust quota while we wait for a slot.
+                if not self.available:
+                    return None, ["keenable: cooling down"]
                 if dispatched is not None:
                     dispatched.set()
                 try:
                     r = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
-                except httpx.TimeoutException:
-                    return None, ["keenable: ReadTimeout"]
                 except httpx.HTTPError as e:
                     self.consecutive_errors += 1
-                    if self.consecutive_errors >= 5:
-                        self.cooldown_until = time.monotonic() + 30.0
+                    if self.consecutive_errors >= (3 if isinstance(e, httpx.TimeoutException) else 5):
+                        self.cooldown_until = max(self.cooldown_until, time.monotonic() + 30.0)
                     return None, [f"keenable: {type(e).__name__}"]
 
             rem_hdr = r.headers.get("x-ratelimit-remaining")
             reset_hdr = r.headers.get("x-ratelimit-reset")
             retry_hdr = r.headers.get("retry-after")
-            if rem_hdr is not None:
+            try:
+                self.last_remaining = int(rem_hdr) if rem_hdr else None
+            except ValueError:
+                self.last_remaining = None
+            if r.status_code in (401, 402, 403):
+                self.cooldown_until = max(self.cooldown_until, time.monotonic() + 300)
+                return None, [f"keenable: HTTP {r.status_code} (cooldown 300s)"]
+
+            depleted = self.last_remaining is not None and self.last_remaining <= 1
+            if r.status_code == 429:
                 try:
-                    self.last_remaining = int(rem_hdr)
+                    error = r.json()
+                except (ValueError, RecursionError):
+                    error = None
+                error = error if isinstance(error, dict) else {}
+                if error.get("retryable") is False or error.get("code") == "public_domain_requires_api_key":
+                    return None, ["keenable: HTTP 429 non-retryable"]
+                limit = error.get("limit")
+                if isinstance(limit, dict) and limit.get("window") == "hour":
+                    reset_hdr = reset_hdr or str(limit.get("resets_at") or "")
+                    depleted = True
+                retry = str(retry_hdr or error.get("retry_after_seconds") or "")
+                try:
+                    wait = float(retry)
                 except ValueError:
-                    pass
-            # Hourly exhaustion cools down even on success. Other 429s are short bursts.
-            if self.last_remaining is not None and self.last_remaining <= 1:
-                delay = _reset_delay_seconds(reset_hdr, default_s=180.0)
-                self.cooldown_until = time.monotonic() + delay
-                if r.status_code == 429:
-                    return None, [f"keenable: HTTP 429 quota exhausted (cooldown {int(delay)}s)"]
-            elif r.status_code == 429:
-                burst_wait = 0.35 * (attempt + 1)
-                if retry_hdr:
-                    try:
-                        burst_wait = max(0.25, min(float(retry_hdr), 2.5))
-                    except ValueError:
-                        pass
+                    wait = retry_after_seconds(retry) or 0.35 * (attempt + 1)
+                if not math.isfinite(wait):
+                    wait = 0.35 * (attempt + 1)
+                if depleted or wait > 2.5:
+                    delay = max(wait, _reset_delay_seconds(reset_hdr, 180) if depleted else 0)
+                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
+                    return None, [f"keenable: HTTP 429 quota exhausted (cooldown {delay:.0f}s)"]
                 if attempt < 2:
-                    await asyncio.sleep(burst_wait)
+                    await asyncio.sleep(max(0.25, wait))
                     continue
+                self.cooldown_until = max(self.cooldown_until, time.monotonic() + max(0.25, wait))
                 return None, ["keenable: HTTP 429 burst"]
+            if depleted:
+                self.cooldown_until = max(self.cooldown_until, time.monotonic() + _reset_delay_seconds(reset_hdr, 180))
             break
         return r, []
 
@@ -521,6 +542,7 @@ class KeenableSearch:
         timeout: float = 6.0,
         allow_rescue: bool = True,
         allow_hedge: bool = True,
+        policy: SourcePolicy | None = None,
     ) -> tuple[list[dict], list[str]]:
         """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
@@ -541,14 +563,27 @@ class KeenableSearch:
         vis_n = min(visible_results or max_results, max_results)
         req_n = 15 if eff_mode == "pro" else max(10, min(int(max_results) + 2, 15))
         payload: dict = {"query": query, "mode": eff_mode, "max_results": req_n}
+        if policy:
+            payload["query"] = policy.hint(query)
+            if policy.start:
+                payload["published_after"] = policy.start
+            if policy.end:
+                payload["published_before"] = policy.end
         if time_range and (days := TIME_RANGE_DAYS.get(time_range)):
             after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
             payload["published_after"] = after
 
-        parse_items = partial(
+        parse_pool = partial(
             self._parse_items, focus_obj=objective or query, excerpts=excerpts,
             excerpt_chars=excerpt_chars, scope=SiteScope.parse(query),
         )
+
+        def parse_items(items, **kwargs):
+            rows = parse_pool(items, **kwargs)
+            if not policy:
+                return rows
+            # An off-policy hedge must not cancel a slower, usable response.
+            return [r for r in policy.dated_rows(rows) if not _excluded_source(r, policy.domains)]
 
         def parse(response: httpx.Response) -> list[dict] | None:
             # Each contender owns its dedup state. Distinguish malformed from a valid empty pool.
@@ -623,8 +658,8 @@ class KeenableSearch:
         assert r is not None
         if r.status_code != 200:
             self.consecutive_errors += 1
-            if self.consecutive_errors >= 3 or r.status_code in (401, 403):
-                self.cooldown_until = time.monotonic() + (300.0 if r.status_code in (401, 403) else 60.0)
+            if self.consecutive_errors >= 3:
+                self.cooldown_until = max(self.cooldown_until, time.monotonic() + 60.0)
             return [], [f"keenable: HTTP {r.status_code}"]
 
         if parsed is None:
@@ -635,7 +670,7 @@ class KeenableSearch:
 
         self.consecutive_errors = 0
         out = _rank_candidates(parsed)
-        if not (allow_rescue and self.s.keenable_rescue_enabled and api_key and self._tokens >= 1.5):
+        if not (allow_rescue and self.s.keenable_rescue_enabled and api_key and self._tokens >= 1.5 and self.available):
             return out, []
 
         # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
@@ -655,14 +690,14 @@ class KeenableSearch:
                     if pro_rows:
                         complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
                         out = _rank_candidates(pro_rows, realtime=complementary)
-            if self._tokens < 1.5:
+            if self._tokens < 1.5 or not self.available:
                 return out, []
 
         plan = _rescue(_straight_quotes(query), out, vis_n, hedged_realtime=hedged_realtime)
         if not plan:
             return out, []
 
-        comp_payload = {**payload, "query": plan.query, "mode": plan.mode, "max_results": 6}
+        comp_payload = {**payload, "query": policy.hint(plan.query) if policy else plan.query, "mode": plan.mode, "max_results": 6}
         cr, _ = await self._post_once(url, comp_payload, headers, api_key=api_key, timeout=min(timeout, 2.0))
         if cr is not None and cr.status_code == 200:
             try:

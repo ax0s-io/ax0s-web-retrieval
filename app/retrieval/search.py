@@ -202,7 +202,10 @@ def iso_date(value) -> str | None:
     if not value:
         return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+        except (ValueError, OverflowError, OSError):
+            return None
     text = str(value).strip()
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat(timespec="seconds")
