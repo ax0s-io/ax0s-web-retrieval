@@ -83,6 +83,31 @@ def test_is_query_echo_spam_keeps_site_data_portals_and_catches_percent_encoded_
     )
 
 
+@pytest.mark.parametrize("key", ["s", "q", "search"])
+def test_search_parameter_requires_an_echo_or_search_path(key):
+    query = "What is the capital of France?"
+    assert not search.is_query_echo_spam(f"https://www.n2yo.com/satellite/?{key}=23225", "Catalog", query)
+    assert not search.is_query_echo_spam(f"https://example.com/item?{key}=AB-4", "Catalog", query)
+    assert search.is_query_echo_spam(f"https://example.com/?{key}=what+is+the+capital+of+france", "", query)
+    assert search.is_query_echo_spam(f"https://example.com/?{key}=capital%20france", "", query)
+    assert search.is_query_echo_spam(f"https://example.com/search?{key}=23225", "", query)
+
+
+def test_scholar_preserves_late_title_and_citation():
+    title = "A Study of Shifting Ice and Marine Currents in the Arctic Ocean"
+    question = 'What did the authors mean by "drift" ' + 'in the discussion of coastal habitats ' * 5
+    clean = scholar._clean_query(f'{question} in “{title}” by María López et al. (2019)? site:example.org')
+    assert len(clean) <= 180 and clean.startswith(title)
+    assert "María López" in clean and "2019" in clean and "example.org" not in clean
+    assert scholar._clean_query('Read "Coastal Habitats" by López') == "Read Coastal Habitats by López"
+
+
+@pytest.mark.parametrize("term", ["drift", "sea ice"])
+def test_scholar_keeps_lowercase_context_around_short_quotes(term):
+    query = f'how does "{term}" affect coastal habitats in winter? ' + "marine ecology research " * 7
+    assert scholar._clean_query(query) == query.replace('"', "")[:180]
+
+
 def test_domain_excluded_unwraps_proxy_urls():
     from retrieval.service import _domain_excluded
 

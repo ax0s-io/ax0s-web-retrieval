@@ -22,7 +22,7 @@ from .cache import Cache, SingleFlight
 from .config import Settings
 from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
-from .net import FetchError, Fetcher, Response, retry_after_seconds
+from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .render import Crawl4AI, RenderError
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
@@ -36,10 +36,11 @@ from .service_common import (
     QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
     _is_structured_doc, _phrase_text, _quoted_phrases, _phrase_hits, _can_append_wiki, _can_excerpt,
     _normalize_exclude_domains, _EMBEDDED_HTTP_RE, _WAYBACK_PATH_RE, _PROXY_URL_PARAMS,
-    _unwrap_proxy_urls, _domain_excluded, NOTICE, MODES, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
+    _unwrap_proxy_urls, _domain_excluded, _excluded_source, NOTICE, MODES, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
     REFUSAL, BROWSER_HINT, SECRET, now_iso, ms, BadRequest, Failure,
 )
-from .service_fusion import FusionMixin
+from .service_fusion import FusionMixin, wiki_hygiene
+from .search_focus import SearchFocus
 from .service_stream import StreamingMixin
 from .service_read import ReadMixin, _compact_urls
 from .service_excerpts import ExcerptMixin
@@ -233,14 +234,15 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         excerpt_chars = max(500, min(int(excerpt_chars), 12000))
         obj = (objective or "").strip() or None
         excluded = _normalize_exclude_domains(exclude_domains)
-        if fuse and len(queries) > 1:
-            options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
-            out = [await self._shared(("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options))]
-        else:
-            out = await asyncio.gather(*(
-                self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
-                for q in queries
-            ))
+        with restrict_destinations((lambda url: _domain_excluded(url, excluded)) if excluded else None):
+            if fuse and len(queries) > 1:
+                options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
+                out = [await self._shared(("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options))]
+            else:
+                out = await asyncio.gather(*(
+                    self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, excluded, obj)
+                    for q in queries
+                ))
         if compact:
             for query in out:
                 for row in query["results"]:
@@ -318,12 +320,17 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             if direct and not any(r.get("canonical_url") == direct["canonical_url"] for r in raw_results):
                 raw_results = [direct, *raw_results]
         if excluded:
-            raw_results = [r for r in raw_results if not _domain_excluded(r.get("url") or "", excluded)]
+            raw_results = [r for r in raw_results if not _excluded_source(r, excluded)]
         if objective and len(raw_results) > 1 and not any(r.get("backend") == "keenable" for r in raw_results):
             raw_results = merge_rrf(raw_results, query=query, objective=focus_obj)
+        free = not news and not any(r.get("backend") == "keenable" for r in raw_results)
+        if free:
+            raw_results = wiki_hygiene(raw_results, query)
         rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 1)]
         if excerpts and rows:
-            rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj)
+            evidence = SearchFocus.for_query(focus_obj) if free and not objective and not self._can_keenable(news, backend) else None
+            rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj,
+                                               excluded=excluded, evidence=evidence)
         res["results"] = rows
         if not rows and res["outcome"] == "ok":
             res["outcome"] = "empty"
@@ -380,7 +387,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             self.note("keenable", ms(tk), bool(krows) or not kerrs)
             clean_k = [
                 r for r in scoped(krows, scope)
-                if not (excluded and _domain_excluded(r.get("url") or "", excluded))
+                if not _excluded_source(r, excluded)
                 and not is_query_echo_spam(r.get("url") or r.get("canonical_url") or "", r.get("title") or "", query)
             ]
             step_k = {"backend": "keenable", "ms": ms(tk), "results": len(clean_k)}

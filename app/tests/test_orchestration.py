@@ -462,7 +462,7 @@ def test_wiki_lanes_share_revision_but_keep_aliases_and_optional_links(monkeypat
     monkeypatch.setattr(wiki, "_body_links", links)
     monkeypatch.setattr(content, "focus_with_coverage", focus)
     rows = asyncio.run(wiki.search_wikipedia(None, "Mercury expedition first landing site", "Mercury", 500, include_links=graph))
-    assert len(rows) == 1 and len(aliases) == 5 and set(rows[0]["wiki_aliases"]) == set(aliases)
+    assert len(rows) == 1 and len(aliases) == 2 and set(rows[0]["wiki_aliases"]) == set(aliases)
     assert clean.call_count == focus.call_count == 1 and links.call_count == int(graph)
     assert bool(rows[0]["_wiki_links"]) == graph
 

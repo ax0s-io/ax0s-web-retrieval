@@ -3,16 +3,22 @@
 import asyncio
 import re
 import time
+from collections import Counter, deque
 
 from . import content, multihop, routing, wiki
 from .excerpts import BranchReserve, Start, cap_service
 from .search import is_query_echo_spam, site_query as _site_query
+from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
 from .service_common import (
     EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
-    _domain_excluded, _phrase_hits, _quoted_phrases, ms,
+    _domain_excluded, _excluded_source, _phrase_hits, _quoted_phrases, ms,
 )
+
+
+WIDE_PAGES = 9
+MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
 
 
 def _rerank(rows, query):
@@ -59,17 +65,26 @@ def _excerpt_counts(rows):
     return len(available), sum(bool(r.get("excerpt_matched")) for r in available)
 
 
-def _attach_wiki(row, title, articles, *, copy: bool) -> bool | None:
+def _attach_wiki(row, title, articles, excluded) -> bool | None:
     """Return None for a miss, False for an available but unmatched passage."""
-    hit = articles.get(row.get("canonical_url") or "") or articles.get(title.lower().replace(" ", "_"))
-    if not hit or not hit.get("excerpts"):
+    project = wiki.wiki_project(row["url"])
+    key = wiki.article_key(project, title)
+    hit = articles.get(key) or articles.get(row.get("canonical_url") or row["url"])
+    if not hit and project == "en":
+        # Older title maps use folded keys. Do not conflate US and Us.
+        hit = articles.get(title.lower().replace(" ", "_"))
+        if hit and hit.get("wiki_title") and key not in {
+            wiki.article_key(project, name) for name in wiki._wiki_names(hit)
+        }:
+            return None
+    if not hit or not hit.get("excerpts") or _excluded_source(hit, excluded):
         return None
-    row["excerpts"] = list(hit["excerpts"]) if copy else hit["excerpts"]
+    row["excerpts"] = list(hit["excerpts"])
     row["excerpt_matched"] = bool(hit.get("excerpt_matched"))
     return row["excerpt_matched"]
 
 
-def _wiki_batch(query, rows, cached_indices, neural, ready):
+def _wiki_batch(query, rows, cached_indices, neural, ready, excluded):
     # Pre-attached passages shorten the budget but never count toward the live fetch quorum.
     available, matched = _excerpt_counts(rows)
     scan = len(rows)
@@ -82,27 +97,61 @@ def _wiki_batch(query, rows, cached_indices, neural, ready):
             scan = 8
         else:
             scan = 1 if available >= 5 else 3
-    pending = []
+    pending = {}
+    keys = set()
     for i, row in enumerate(rows[:scan]):
         if i in cached_indices or row.get("excerpts"):
             continue
         if title := wiki.wikipedia_title_from_url(row.get("url") or ""):
-            hit = _attach_wiki(row, title, ready, copy=True)
+            project = wiki.wiki_project(row["url"])
+            if _domain_excluded(wiki.WIKI_APIS[project], excluded):
+                continue
+            hit = _attach_wiki(row, title, ready, excluded)
             if hit is None:
-                pending.append((i, title))
+                key = wiki.article_key(project, title)
+                if key in keys or len(keys) < wiki.VISIBLE_TITLES:
+                    keys.add(key)
+                    pending.setdefault(project, []).append((i, title))
             else:
                 available += 1
                 matched += hit
-    return available, matched, pending[:4]
+    return available, matched, pending
+
+
+def _ordered_starts(service, candidates, started, *, keep_order=False):
+    """Reuse running work first. Prefer an unpaced origin before a second read."""
+    now = time.monotonic()
+    host_next = getattr(getattr(service, "fetcher", None), "host_next", {})
+    counts = Counter(host_of(url).removeprefix("www.") for url in started)
+    seen = set()
+    ranked = []
+    for index, item in enumerate(candidates):
+        if item.canonical in seen:
+            continue
+        seen.add(item.canonical)
+        host = item.host
+        running = item.canonical in started
+        if not running and counts[host] >= 2:
+            continue
+        delayed = counts[host] > 0 or host_next.get(host_of(item.url), 0) > now
+        priority = (index,) if keep_order else (not running, delayed, index)
+        ranked.append((priority, item))
+        if not running:
+            counts[host] += 1
+    return [item for _, item in sorted(ranked)]
 
 
 class Speculation:
     """One bounded read pool per search, with optional quotas for fused branches."""
 
-    def __init__(self, service, query, focus, chars, fresh, excluded, limit, branches=1):
+    def __init__(self, service, query, focus, chars, fresh, excluded, limit, branches=None):
         self.service, self.query, self.excluded = service, query, excluded
         self.focus, self.chars, self.fresh = focus, chars, fresh
-        self.reserve = BranchReserve(branches, min(limit, EXCERPT_MAX_PAGES))
+        # Fused branches already have their own quotas. For a single broad
+        # search leave roughly half the pool for the next independent engine.
+        self.wide = branches is None
+        self.engines = set()
+        self.reserve = BranchReserve(branches or 1, min(limit, WIDE_PAGES if self.wide else EXCERPT_MAX_PAGES))
         self.tasks = {}
         self.first_batch_at = None
 
@@ -117,15 +166,33 @@ class Speculation:
             self.first_batch_at = time.monotonic()
         if len(self.tasks) >= self.reserve.limit:
             return
+        capacity = self.reserve.limit
+        if self.wide:
+            engines = {e for row in rows for e in row.get("engines") or ()}
+            self.engines.update(engines or {len(self.engines)})
+            if len(self.engines) == 1:
+                capacity = (capacity + 1) // 2
+            if len(self.tasks) >= capacity:
+                return
         candidates = []
         for row in rows:
             url = row.get("url") or ""
-            if not url or not _can_excerpt(url) or wiki.wikipedia_title_from_url(url):
+            if not url or not _can_excerpt(url, self.query) or wiki.wikipedia_title_from_url(url):
                 continue
-            if _domain_excluded(url, self.excluded) or is_query_echo_spam(url, row.get("title") or "", self.query):
+            if _excluded_source(row, self.excluded) or is_query_echo_spam(url, row.get("title") or "", self.query):
                 continue
             candidates.append(Start(url, row.get("canonical_url") or url, host_of(url).removeprefix("www.")))
-        self._start(self.reserve.offer(index, candidates))
+        ordered = _ordered_starts(self.service, candidates, self.tasks)
+        if self.wide:
+            # Save repeated hosts for live selection after final ranking.
+            seen = set(self.reserve.hosts)
+            diverse = []
+            for item in ordered:
+                if item.host not in seen and item.canonical not in self.tasks:
+                    diverse.append(item)
+                    seen.add(item.host)
+            ordered = diverse[:capacity - len(self.tasks)]
+        self._start(self.reserve.offer(index, ordered))
 
     def finish(self, index):
         if not asyncio.current_task().cancelling():
@@ -133,10 +200,17 @@ class Speculation:
 
 
 class ExcerptMixin:
-    def _read_excerpt(self, url, focus, chars, fresh, timeout):
+    async def _read_excerpt(self, url, focus, chars, fresh, timeout):
         view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
-        return self._read_one(url, view, "never", fresh, http_timeout=timeout, http_retries=0,
-                              http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES)
+        if isinstance(focus, SearchFocus):
+            # Use the bounded document without altering /read views or the shared focus LRU.
+            view.update(objective=None, max_chars=EXCERPT_MAX_BYTES)
+        doc = await self._read_one(url, view, "never", fresh, http_timeout=timeout, http_retries=0,
+                                   http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES)
+        if isinstance(focus, SearchFocus) and doc.get("outcome") == "ok" and doc.get("content"):
+            text, matched, cov = await asyncio.to_thread(focus.page, doc["content"], chars)
+            return {**doc, "content": text, "focused": matched, "_focus_cov": cov}
+        return doc
 
     @staticmethod
     def _clean_wiki_row(r: dict) -> dict:
@@ -285,20 +359,24 @@ class ExcerptMixin:
             return True
         return False
 
-    async def _reuse_excerpts(self, rows, prefetched, fresh, focus, chars, attach, completed):
+    async def _reuse_excerpts(self, rows, prefetched, fresh, focus, chars, attach, completed, excluded):
         hits = set()
         candidates = {}
         for i, row in enumerate(rows):
             url = row.get("url") or ""
             task = prefetched.get(row.get("canonical_url") or url)
-            if task and task.done() and not task.cancelled() and not task.exception():
-                doc = task.result()
-                if doc and doc.get("outcome") == "ok" and doc.get("content"):
+            if task and task.done():
+                # A failed or cancelled task is spent, not a live pick or a retry.
+                hits.add(i)
+                doc = None if task.cancelled() or task.exception() else task.result()
+                if doc and doc.get("outcome") == "ok" and doc.get("content") and not _excluded_source(doc, excluded):
                     if attach(row, doc["content"], bool(doc.get("focused")), doc.get("_focus_cov"), doc.get("published_at")):
                         completed[row.get("canonical_url") or url] = row["excerpt_matched"]
-                    hits.add(i)
                     continue
-            if not fresh and url and _can_excerpt(url):
+            elif task:
+                # A running read already owns cache lookup and focus selection.
+                continue
+            if not fresh and url and _can_excerpt(url, focus.query if isinstance(focus, SearchFocus) else focus):
                 try:
                     candidates[i] = normalize(url)
                 except URLRejected:
@@ -311,9 +389,13 @@ class ExcerptMixin:
                     if canon not in present:
                         continue
                     doc = self._cached_doc(canon, EXCERPT_PDF_MAX_PAGES)
-                    if not doc or doc.get("error") or doc.get("incomplete") or not doc.get("content"):
+                    if (not doc or doc.get("error") or doc.get("incomplete") or not doc.get("content")
+                            or _excluded_source(doc, excluded)):
                         continue
-                    text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
+                    if isinstance(focus, SearchFocus):
+                        text, matched, cov = focus.page(doc["content"], chars)
+                    else:
+                        text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
                     if text.strip():
                         hits.add(i)
                         attach(rows[i], text, matched, cov, doc.get("published_at"))
@@ -321,16 +403,12 @@ class ExcerptMixin:
             await asyncio.to_thread(refocus)
         return hits
 
-    @staticmethod
-    def _pick_live(query, rows, skip, neural, rich, matched):
+    def _pick_live(self, query, rows, skip, neural, rich, matched, prefetched):
         fast = routing.classify_fast_first(query) == "realtime"
-        picked = []
-        per_host = {}
+        candidates = {}
         for i, row in enumerate(rows[:5] if rich else rows):
-            if len(picked) >= (1 if rich else EXCERPT_MAX_PAGES):
-                break
             url = row.get("url") or ""
-            if i in skip or not url or not _can_excerpt(url):
+            if i in skip or not url or not _can_excerpt(url, query):
                 continue
             exs = row.get("excerpts") or []
             # Only structured documents warrant upgrading an existing excerpt.
@@ -345,10 +423,10 @@ class ExcerptMixin:
                 if neural and rich and row.get("backend") not in ("direct", "pmc") and (i > 0 or matched >= 5):
                     continue
             host = host_of(url).removeprefix("www.")
-            if per_host.get(host, 0) < 2:
-                per_host[host] = per_host.get(host, 0) + 1
-                picked.append(i)
-        return picked
+            item = Start(url, row.get("canonical_url") or url, host)
+            candidates.setdefault(item, i)
+        # Preserve the provider's structured upgrade priority and host ceiling.
+        return [candidates[item] for item in _ordered_starts(self, candidates, prefetched, keep_order=neural)]
 
     async def _attach_excerpts(
         self,
@@ -362,10 +440,13 @@ class ExcerptMixin:
         prefetched_tasks: dict[str, asyncio.Task] | None = None,
         first_batch_at: float | None = None,
         ready_wiki: dict[str, dict] | None = None,
+        excluded: tuple[str, ...] = (),
+        evidence: SearchFocus | None = None,
+        request_start: float | None = None,
     ) -> list[dict]:
         """Fetch top diverse candidate pages in parallel and attach BM25 query-focused excerpts.
 
-        Wikipedia URLs are batch-fetched in ONE ~70ms MediaWiki API call instead of scraping HTML;
+        Wikipedia articles are batched by edition via the official API;
         non-Wikipedia URLs reuse any speculative fetches already started during search streaming
         and enforce a tight adaptive quorum so slow hosts never drag p95.
         """
@@ -373,12 +454,22 @@ class ExcerptMixin:
             return results
         t = time.monotonic()
         focus_obj = objective or _site_query(query)[1]
-        enriched = [dict(r) for r in results]
+        enriched = [dict(r) for r in results if not _excluded_source(r, excluded)]
         prefetched = prefetched_tasks or {}
+        # Invisible speculation cannot contribute. Release its slots before
+        # starting live work, but still charge those starts to this request.
+        if prefetched:
+            visible = {row.get("canonical_url") or row.get("url") for row in enriched}
+            for url, task in prefetched.items():
+                if url not in visible and not task.done():
+                    task.cancel()
         q_phrases = _quoted_phrases(query)
 
         def attach(row: dict, text: str, matched: bool, cov: float | None, published_at: str | None) -> bool:
             text = text.strip()
+            if len(text) > excerpt_chars:
+                # Enforce the page bound at generation, before rank protection.
+                text = content.focus(text, focus_obj, excerpt_chars)[0]
             if not text:
                 return False
             old_exs = row.get("excerpts") or []
@@ -403,10 +494,11 @@ class ExcerptMixin:
             return True
 
         completed = {}
-        cached_indices = await self._reuse_excerpts(enriched, prefetched, fresh, focus_obj, excerpt_chars, attach, completed)
+        page_focus = evidence or focus_obj
+        cached_indices = await self._reuse_excerpts(enriched, prefetched, fresh, page_focus, excerpt_chars, attach, completed, excluded)
 
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
-        pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {})
+        pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {}, excluded)
         web_ready = {
             r.get("canonical_url") or r.get("url") for r in enriched
             if r.get("excerpts") and r.get("url") and not wiki.wikipedia_title_from_url(r["url"])
@@ -418,78 +510,178 @@ class ExcerptMixin:
         spec_matched = sum(completed[url] for url in successes)
         quorum_met = not is_neural_pre and credit >= EXCERPT_QUORUM_OK and spec_matched >= 3
 
-        wiki_batch_task = None
         if quorum_met:
-            wiki_batch = []
-        elif wiki_batch and self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
-            wiki_batch_task = asyncio.create_task(
-                wiki.fetch_wikipedia_titles(
-                    self.fetcher, [wt for _, wt in wiki_batch], focus_obj, excerpt_chars, include_links=False,
-                )
-            )
-            cached_indices.update(i for i, _ in wiki_batch)
-
+            wiki_batch = {}
         rich_pre = pre_ok >= (2 if is_neural_pre else 3)
         eff_timeout = 0.65 if rich_pre else EXCERPT_FETCH_TIMEOUT
+        deadline = t + eff_timeout
+        early_at = t + (0.25 if rich_pre else EXCERPT_EARLY_TIMEOUT)
+        extended_at = min(deadline, early_at + (.07 if rich_pre else .08))
+        if first_batch_at is not None:
+            batch_cap = max(t + 0.22, first_batch_at + 1.05)
+            early_at = min(early_at, batch_cap)
+            extended_at = min(extended_at, batch_cap)
+
+        # One request per edition. Never send a Simple English title to English Wikipedia.
+        batches = {}
+        sources = dict(ready_wiki or {})
+        starts_left = MAX_STARTS - len(prefetched)
+        if self.s.wikipedia_fast_path and "_read_one" not in self.__dict__:
+            for project, group in wiki_batch.items():
+                if starts_left <= 0 or time.monotonic() >= deadline:
+                    break
+                starts_left -= 1
+                titles = {}
+                for i, title in group:
+                    titles.setdefault(wiki.article_key(project, title), title)
+                    cached_indices.add(i)
+                options = {"project": project} if project != "en" else {}
+                task = asyncio.create_task(wiki.fetch_wikipedia_titles(
+                    self.fetcher, list(titles.values()), focus_obj, excerpt_chars, include_links=False, **options,
+                ))
+                batches[task] = group
+
         # A rich Wiki batch can shorten the wait, but must not reduce the
         # independent web pool to one pick. Keep neural upgrades unchanged.
         throttle = rich_pre if is_neural_pre else len(web_ready) >= EXCERPT_QUORUM_OK
-        picked = [] if quorum_met else self._pick_live(query, enriched, cached_indices, is_neural_pre, throttle, pre_matched)
+        picks = self._pick_live(
+            query, enriched, cached_indices, is_neural_pre, throttle and is_neural_pre, pre_matched, prefetched,
+        )
+        # Harvest every in-flight pick, even if faster peers already met quorum.
+        running, new = [], []
+        top_up = throttle and not is_neural_pre and not quorum_met
+        seen = {host_of(url).removeprefix("www.") for url in web_ready.union(prefetched)} if top_up else set()
+        for idx in picks:
+            row = enriched[idx]
+            if (row.get("canonical_url") or row["url"]) in prefetched:
+                running.append(idx)
+            elif top_up:
+                # Five available pages need not be five matches. Don't let lower
+                # ranked speculation crowd out distinct gaps in the visible six.
+                host = host_of(row["url"]).removeprefix("www.")
+                if idx < 6 and len(new) < 2 and host not in seen:
+                    new.append(idx)
+                    seen.add(host)
+            elif not quorum_met:
+                new.append(idx)
+        wide = not is_neural_pre and len(enriched) >= 8
+        limit = 1 if throttle else (WIDE_PAGES if wide else EXCERPT_MAX_PAGES)
+        capacity = len(new) if top_up else max(0, limit - len(running))
+        reserve = deque(new[capacity:] if not is_neural_pre else ())
+        started_hosts = Counter(host_of(url).removeprefix("www.") for url in prefetched)
+        # Preserve the existing route count (planned titles + live picks);
+        # physical starts, including batch requests, are bounded separately.
+        attempted = sum(map(len, wiki_batch.values()))
+        pages = {}
+        tasks = set(batches)
+        host_next = getattr(getattr(self, "fetcher", None), "host_next", {})
+        wiki_hits = wiki_fallbacks = 0
+        refills = 0
 
-        async def fetch_one(idx: int):
-            url = enriched[idx]["url"]
-            task = prefetched.get(enriched[idx].get("canonical_url") or url)
-            if task and not task.cancelled():
-                return idx, await task
-            return idx, await self._read_excerpt(url, focus_obj, excerpt_chars, fresh, eff_timeout)
+        def start(idx, *, refill=False):
+            nonlocal attempted, starts_left
+            row = enriched[idx]
+            url = row["url"]
+            task = prefetched.get(row.get("canonical_url") or url)
+            if not task:
+                host = host_of(url).removeprefix("www.")
+                if starts_left <= 0 or started_hosts[host] >= 2 or (refill and host_next.get(host_of(url), 0) >= deadline):
+                    return False
+                timeout = deadline - time.monotonic() if refill else eff_timeout
+                if timeout <= 0 or time.monotonic() >= deadline:
+                    return False
+                task = asyncio.create_task(self._read_excerpt(url, page_focus, excerpt_chars, fresh, timeout))
+                starts_left -= 1
+                started_hosts[host] += 1
+            tasks.add(task)
+            pages[task] = idx
+            attempted += 1
+            return True
 
-        tasks: set[asyncio.Task] = {asyncio.create_task(fetch_one(i)) for i in picked}
-        if wiki_batch_task is not None:
-            tasks.add(wiki_batch_task)
-
-        deadline = t + eff_timeout
-        early_at = t + (0.25 if rich_pre else EXCERPT_EARLY_TIMEOUT)
-        if first_batch_at is not None:
-            early_at = max(t + 0.22, min(early_at, first_batch_at + 1.05))
-        # Include batch candidates in the budget even when batching is disabled.
-        attempted = len(picked) + len(wiki_batch)
+        for i in [*running, *new[:capacity]]:
+            start(i)
+        # Freeze the exit thresholds before refilling: failures never buy more time.
         web_quorum = min(attempted + credit, EXCERPT_QUORUM_OK)
         web_early_need = min(attempted + credit, 3)
         web_ok = credit
         web_matched = spec_matched
+
+        def enough(now):
+            return web_matched >= web_early_need and (web_ok >= web_quorum or now >= early_at)
+
+        def distinct_in_flight():
+            return any(
+                task in batches or started_hosts[host_of(enriched[pages[task]]["url"]).removeprefix("www.")] == 1
+                for task in tasks
+            )
+
+        grace_until = None
         try:
             while tasks:
                 now = time.monotonic()
-                if now >= deadline:
-                    break
-                if web_matched >= web_early_need and (web_ok >= web_quorum or now >= early_at):
-                    break
-                wait_for = min(deadline - now, max(0.05, early_at - now) if web_matched >= web_early_need else deadline - now)
-                done, tasks = await asyncio.wait(tasks, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
+                done = {task for task in tasks if task.done()}
+                if done:
+                    tasks -= done
+                else:
+                    if now >= deadline:
+                        break
+                    wake = min(deadline, early_at) if web_matched >= web_early_need else deadline
+                    if enough(now):
+                        if is_neural_pre or request_start is None or not distinct_in_flight():
+                            break
+                        attached = pre_ok + web_ok - credit
+                        if grace_until is None:
+                            # Spend one interval, never reset it after a completion.
+                            # Only very fast searches wait beyond five solid matches.
+                            if attached < 6 and now + .085 <= request_start + .75:
+                                grace_until = min(deadline, now + .085)
+                            elif web_matched < EXCERPT_QUORUM_OK:
+                                grace_until = min(extended_at, now + .08, request_start + 1.30)
+                            else:
+                                break
+                        if now >= grace_until or (web_matched >= 4 and attached >= 6):
+                            break
+                        wake = grace_until
+                    done, tasks = await asyncio.wait(tasks, timeout=wake - now, return_when=asyncio.FIRST_COMPLETED)
+                vacancies = 0
+                fallbacks = []
                 for task in done:
-                    if task is wiki_batch_task:
-                        try:
-                            wmap = task.result() or {}
-                        except Exception:
-                            wmap = {}
-                        for idx, wt in wiki_batch:
-                            matched = _attach_wiki(enriched[idx], wt, wmap, copy=False)
-                            if matched is not None:
+                    result = None if task.cancelled() or task.exception() else task.result()
+                    if task in batches:
+                        if evidence and result:
+                            sources.update(result)
+                        missing = []
+                        for idx, title in batches[task]:
+                            matched = _attach_wiki(enriched[idx], title, result or {}, excluded)
+                            if matched is None:
+                                missing.append(idx)
+                            else:
+                                wiki_hits += 1
                                 web_ok += 1
                                 web_matched += matched
+                        # Replace a failed batch slot with at most one paced,
+                        # robots-checked HTML read, not a retry of every title.
+                        if missing and not is_neural_pre:
+                            fallbacks.append(missing[0])
                         continue
-                    try:
-                        idx, doc = task.result()
-                    except Exception:
-                        continue
-                    if not doc or doc.get("outcome") != "ok":
-                        continue
-                    matched = bool(doc.get("focused"))
-                    if attach(
-                        enriched[idx], doc.get("content") or "", matched, doc.get("_focus_cov"), doc.get("published_at"),
+                    idx = pages.pop(task)
+                    if result and result.get("outcome") == "ok" and not _excluded_source(result, excluded) and attach(
+                        enriched[idx], result.get("content") or "", bool(result.get("focused")),
+                        result.get("_focus_cov"), result.get("published_at"),
                     ):
                         web_ok += 1
-                        web_matched += matched
+                        web_matched += enriched[idx]["excerpt_matched"]
+                    else:
+                        vacancies += 1
+                now = time.monotonic()
+                if enough(now) or now >= deadline:
+                    continue
+                for idx in fallbacks:
+                    wiki_fallbacks += start(idx, refill=True)
+                while vacancies and reserve:
+                    if start(reserve.popleft(), refill=True):
+                        refills += 1
+                        vacancies -= 1
         finally:
             for task in tasks:
                 task.cancel()
@@ -499,14 +691,27 @@ class ExcerptMixin:
         # Preserve neural ranking order when Keenable supplied the primary results; only apply
         # bag-of-words post-fetch reranking and excerpt redistribution on non-neural results.
         if not is_neural_pre:
+            if evidence and sources:
+                await asyncio.to_thread(evidence.wiki, enriched, sources, excerpt_chars)
             _rerank(enriched, query)
 
-        cap_service(enriched, excerpt_chars, is_neural=is_neural_pre, objective=focus_obj)
+        # Only distinct matched passages earn more room. No extra reads or
+        # waiting for this; ordinary allocator callers retain the six-page cap.
+        witnesses = {tuple(r["excerpts"]) for r in enriched if r.get("excerpts") and r.get("excerpt_matched")}
+        cap_service(enriched, excerpt_chars, is_neural=is_neural_pre, objective=focus_obj,
+                    focused_pages=len(witnesses))
         ok, matched = _excerpt_counts(enriched)
         route.append({
             "step": "excerpts",
             "attempted": attempted,
             "speculative_ok": credit,
+            "fetch_starts": MAX_STARTS - starts_left,
+            "refills": refills,
+            **({"wiki_batch": {
+                "rows": sum(map(len, batches.values())), "hits": wiki_hits,
+                "cancelled": sum(len(group) for task, group in batches.items() if task.cancelled()),
+                "html_starts": wiki_fallbacks,
+            }} if batches else {}),
             "ok": ok,
             "matched": matched,
             "ms": ms(t),

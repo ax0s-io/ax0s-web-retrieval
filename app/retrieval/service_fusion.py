@@ -1,12 +1,45 @@
 """Cross-query fusion and shared web/Wikipedia/scholarly result policy."""
 
 import asyncio
+import re
 import time
 
 from . import scholar, wiki
 from .search import CODE_QUERY, SITE_OP, SiteScope, clean_rows, merge_rrf, result as search_result, scoped, site_query
-from .service_common import SECRET, _can_append_wiki, _domain_excluded, _is_direct_file_site_target, ms
+from .service_common import SECRET, _can_append_wiki, _domain_excluded, _excluded_source, _is_direct_file_site_target, ms
 from .service_excerpts import Speculation
+from .urls import host_of, search_key
+
+
+_MIRROR = re.compile(r"(?:^|\.)(wikiwand\.com|alchetron\.com|everything\.explained\.today|"
+                     r"kids\.kiddle\.co|en-academic\.com|wikiless\.[a-z]+)$")
+
+
+def wiki_hygiene(rows, query):
+    """Fold mobile views after scope and exclusion checks. Never rewrite a fetch URL."""
+    if len(rows) < 2 or not any(".wikipedia.org" in (r.get("canonical_url") or r.get("url") or "") for r in rows):
+        return rows
+    kept = {}
+    for row in rows:
+        key = search_key(row.get("canonical_url") or row["url"])
+        if key not in kept:
+            kept[key] = row
+            continue
+        old = kept[key]
+        merged = {**old, "engines": list(dict.fromkeys((old.get("engines") or []) + (row.get("engines") or [])))}
+        if row.get("excerpts") and (not old.get("excerpts") or (row.get("excerpt_matched") and not old.get("excerpt_matched"))):
+            merged.update(excerpts=row["excerpts"], excerpt_matched=bool(row.get("excerpt_matched")))
+        kept[key] = merged
+    if not any(host_of(key) == "en.wikipedia.org" for key in kept):
+        return list(kept.values())
+    normal, mirrors = [], []
+    for key, row in kept.items():
+        mirror = _MIRROR.search(host_of(key))
+        if mirror and mirror[1].split(".")[0] not in query.lower():
+            mirrors.append(row)
+        else:
+            normal.append(row)
+    return normal + mirrors
 
 
 async def cancel_tasks(tasks):
@@ -42,7 +75,7 @@ class FusionMixin:
         """Keep neural order; use lexical RRF only for non-neural results."""
         if excluded:
             def allowed(row):
-                return not _domain_excluded(row.get("url") or row.get("canonical_url") or "", excluded)
+                return not _excluded_source(row, excluded)
             web, articles, papers = ([r for r in group if allowed(r)] for group in (web, articles, papers))
         web = clean_rows(web, query) or web
         articles = [r for r in articles if not r.get("wiki_generic") and (r.get("wiki_coverage") or 0) >= .35]
@@ -50,10 +83,10 @@ class FusionMixin:
             cap = 3 if len(query.split()) >= 10 or wiki.is_indirect_multihop(query) else 2
             articles = articles[:cap]
         if not any(r.get("backend") == "keenable" for r in web):
-            if not fused and not articles and not papers:
-                return web
-            extra = [self._clean_wiki_row(r) for r in articles[:4]]
-            return merge_rrf([*web, *extra, *(papers[:3] if fused else papers)], query=query, objective=focus)
+            if fused or articles or papers:
+                extra = [self._clean_wiki_row(r) for r in articles[:4]]
+                web = merge_rrf([*web, *extra, *(papers[:3] if fused else papers)], query=query, objective=focus)
+            return wiki_hygiene(web, query)
 
         rows = merge_rrf(web) if fused else [dict(r) for r in web]
         by_url = {r["canonical_url"]: r for r in rows}
@@ -110,6 +143,11 @@ class FusionMixin:
 
         web = [asyncio.create_task(branch(i, q)) for i, q in enumerate(queries)]
         articles, papers = [], []
+        ready = {}
+
+        def publish(rows):
+            wiki.index_articles(ready, [r for r in rows if r.get("excerpts") and not _excluded_source(r, excluded)])
+
         if (excerpts and not news and backend != "ddgs" and self.s.wikipedia_fast_path
                 and "_search_uncached" not in self.__dict__
                 and not _domain_excluded("https://en.wikipedia.org/wiki/Main_Page", excluded)):
@@ -117,7 +155,9 @@ class FusionMixin:
                 if scope:
                     continue
                 if not (SITE_OP.search(q) and not wiki.strip_wiki_site(q)[1]) and not CODE_QUERY.search(q):
-                    articles.append(asyncio.create_task(wiki.search_wikipedia(self.fetcher, q, focus, excerpt_chars, timeout=1.35)))
+                    articles.append(asyncio.create_task(wiki.search_wikipedia(
+                        self.fetcher, q, focus, excerpt_chars, timeout=1.35, on_ready=publish,
+                    )))
                 if scholar.is_scholarly_query(q):
                     papers.append(asyncio.create_task(scholar.search_scholarly(self.fetcher, q, focus, timeout=.85)))
         try:
@@ -145,6 +185,7 @@ class FusionMixin:
                 _, pending = await asyncio.wait([*articles, *papers], timeout=.05 if neural else .20)
                 await cancel_tasks(pending)
             wiki_rows, scholar_rows = _finished(articles), _finished(papers)
+            publish(wiki_rows)
             for source, extra in (("wikipedia", wiki_rows), ("scholar", scholar_rows)):
                 if extra:
                     route.insert(0, {"backend": source, "ms": ms(t0), "results": len(extra)})
@@ -155,7 +196,8 @@ class FusionMixin:
                 r["rank"] = i
             if excerpts and rows:
                 rows = await self._attach_excerpts(combined, rows, excerpt_chars, route, fresh, objective=focus,
-                                                   prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at)
+                                                   prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at,
+                                                   ready_wiki=ready, excluded=excluded)
             route.append({"step": "fuse", "queries": len(queries), "results": len(rows), "ms": ms(t0)})
             if rows:
                 outcome = "degraded" if "degraded" in outcomes or ("failed" in outcomes and "ok" not in outcomes) else "ok"

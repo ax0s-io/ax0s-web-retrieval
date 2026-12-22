@@ -77,11 +77,13 @@ async def _pin(url: str) -> dict:
 
 
 @asynccontextmanager
-async def direct_get(url: str, *, timeout: float, **kwargs):
+async def direct_get(url: str, *, timeout: float, blocked=None, **kwargs):
     """Own both the DNS cache and the connection pool until the streamed body is consumed."""
     async with asyncio.timeout(timeout):
         for hop in range(_MAX_REDIRECTS + 1):
             url = normalize(url, redirect=hop > 0)
+            if blocked and blocked(url):
+                raise URLRejected("excluded destination")
             options = await _pin(url)
             if hop:
                 # curl_cffi otherwise rewrites escapes like %7E in signed queries.
