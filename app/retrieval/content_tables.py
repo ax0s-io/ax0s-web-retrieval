@@ -6,13 +6,18 @@ from dataclasses import dataclass, field as data_field
 
 from .content_chunks import _table_header_end, tokens
 
+PLURAL = r"\b(?!does\b|this\b)[a-z][a-z-]{2,}(?<![su])s"
 # Require an enumeration operator or a plural interrogative. "Which version",
-# "how many", "the list of", and "does ... list all" are not requests for rows.
+# "how many", "on the list of", and "does ... list all" are not requests for rows.
 ENUM = re.compile(
     r"\b(?:list|enumerate|name|identify|show|give|return|find)\s+(?:me\s+)?(?:all|every|each|both)\b"
     r"|(?:^|[.?!,:;]\s*)(?:please\s+)?(?:enumerate|list)\s+(?!(?:one|a|the (?:first|last|only)|of)\b)"
     r"|\b(?:names?|roster|set|list)\s+of\s+(?:all|every)\b"
-    r"|\b(?:which|what)\s+(?:[a-z-]+\s+){0,2}?(?:[a-z-]{2,}(?<!s)s|people|children)\s+(?:are|were|have|do|did|can|qualify|meet|include|belong)\b",
+    r"|\b(?:which|what)\s+(?:[a-z-]+\s+){0,2}?(?:[a-z-]{2,}(?<!s)s|people|children)\s+(?:are|were|have|do|did|can|qualify|meet|include|belong)\b"
+    r"|\b(?:which|what)\s+(?:are|were)\s+(?:the\s+)?(?:[\w.'/-]+\s+){0,4}?" + PLURAL + r"\b"
+    r"|\b(?:which|what)\s+(?:[\w.-]+\s+){0,2}?" + PLURAL + r"\s+(?:[a-z]+ed|support|use|contain|exist)\b"
+    r"|^(?:(?:a|the|full|complete)\s+)*list\s+of\s+(?:[\w.'/-]+\s+){0,5}?" + PLURAL + r"\b"
+    r"|" + PLURAL + r"\s+list\s*\??$",
     re.IGNORECASE,
 )
 SINGULAR = re.compile(

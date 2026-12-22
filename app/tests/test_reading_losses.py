@@ -68,3 +68,21 @@ def test_url_requests_and_short_pages_keep_every_link():
     assert "Royal_Mail_Steam_41" in content.focus(LINKED, "link to the mail boats at Station 41", 400)[0]
     short = LINKED.split("\n\n")[0]
     assert content.focus(short, "keepers at Station 0", 1000)[0] == short
+
+
+@pytest.mark.parametrize(
+    "query,wanted",
+    [
+        ("What are the G7 countries?", True),
+        ("Which countries joined the union in 2004?", True),
+        ("list of coastal stations", True),
+        ("Django supported versions list", True),
+        ("What career was shared by the two sailors?", False),
+        ("Which soldier was honoured in 1952?", False),
+        ("What is the capital of the Baltic states?", False),
+        ("Is she on the list of delegates?", False),
+        ("What are the links on this page?", False),
+    ],
+)
+def test_ordinary_list_questions_are_set_requests(query, wanted):
+    assert content.set_intent(query) is wanted
