@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
+from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests import exceptions as cx
 
@@ -201,6 +202,8 @@ class Fetcher:
             allow_redirects=True,
             max_redirects=8,
             max_clients=s.fetch_concurrency + 8,
+            # curl keeps a failed lookup of the proxy's name for half a minute otherwise.
+            curl_options={CurlOpt.DNS_CACHE_TIMEOUT: 2},
         ) if s.egress_proxy else None
         self.sem = asyncio.Semaphore(s.fetch_concurrency)
         self.pending = 0
