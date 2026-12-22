@@ -97,11 +97,13 @@ def test_correction_prefix_is_not_an_unrelated_field():
     ('What does code 136m cover?', 'Entry 15: 136m, indemnities'),
 ])
 def test_labelled_line_is_checked_as_list_and_identifier_when_label_does_not_match(query, line):
-    page = CAREER + '\n\n## Register\n- Blue Whale: Alex North, 1929\n' + line + '\n- Red Kite: Alice Birch, 1933'
-    plan = SearchFocus.for_query(query)
-    assert line in '\n'.join(block for _, block in plan._hits(page, ''))
-    unrelated = SearchFocus.for_query('Where was Pat Lee buried?')
-    assert not list(unrelated._hits(page, ''))
+    # Prose that repeats the name and ID outranks the register, so only the witness pass can keep its line.
+    prose = '\n\n'.join(f'Dana Mason was a captain; code 136m; which ship did captain Dana Mason praise in story {i}? ' * 8
+                        for i in range(12))
+    entries = [f'- Vessel {i}: Person {i}, 19{i}' for i in range(10, 50)]
+    page = prose + '\n\n## Register\n' + '\n'.join([*entries[:20], line, *entries[20:]])
+    out = SearchFocus.for_query(query).page(page, 2200)[0]
+    assert line in out and len(out) <= 2200
 
 
 @pytest.mark.parametrize('wrap', [' ', '\n'])
