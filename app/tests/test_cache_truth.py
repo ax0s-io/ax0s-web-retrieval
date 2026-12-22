@@ -45,7 +45,7 @@ def test_a_rendered_article_is_not_mixed_up_with_the_http_one(web, svc, monkeypa
     url, s, renders = web.add("/v", page()), svc(), []
 
     class Browser:
-        async def render(self, url):
+        async def render(self, url, admit):
             renders.append(url)
             return {"html": page("<p>From the browser.</p>").decode(), "final_url": url, "status": 200, "title": "T"}
 

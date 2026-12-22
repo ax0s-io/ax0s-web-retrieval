@@ -49,7 +49,7 @@ def test_http_charset_preserved_in_page_and_raw(gateway, monkeypatch, encoding, 
     doc = asyncio.run(gateway._read_uncached(url, "never"))
     assert phrase in doc["variants"]["page"]
     assert phrase in gateway.cache.get("raw", url + "|0")["html"]
-    raw, _, _ = asyncio.run(gateway._raw(url, False, True, [], "never"))
+    raw, *_ = asyncio.run(gateway._raw(url, False, True, [], "never"))
     assert phrase in raw
 
 
@@ -439,7 +439,7 @@ def test_no_store_html_never_populates_shared_cache(gateway, monkeypatch, first_
             await gateway._raw(url, False, False, [], "never")
         assert gateway.cache.get("doc", url) is None
         assert gateway.cache.get("raw", url + "|0") is None
-        html, final, cached = await gateway._raw(url, False, False, [], "never")
+        html, final, cached, _ = await gateway._raw(url, False, False, [], "never")
         assert not cached
         assert len(calls) == 2
 

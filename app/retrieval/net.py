@@ -30,6 +30,7 @@ from .ssrf import pin
 from .urls import URLRejected, host_of, normalize, origin_of
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
+REDIRECT_STATUS = {301, 302, 303, 307, 308}  # curl resolves a Location header on any other answer too
 MAX_REDIRECTS = 8
 # Ask for native Markdown first (publishers that support it, such as Cloudflare's Markdown for
 # Agents, answer with text/markdown); everyone else ignores it and sends HTML as usual.
@@ -177,7 +178,6 @@ class Response:
     content_type: str
     body: bytes
     headers: dict = field(default_factory=dict)
-    seconds: float = 0.0  # spent on this transfer
     redirect: str = ""  # where the site sends us next, already resolved against this URL
     cookies: Cookies | None = None  # for the next hop of the same read only
     held: Body | None = field(default=None, repr=False)
@@ -228,6 +228,33 @@ def describe(err: Exception) -> FetchError:
     if isinstance(err, cx.TooManyRedirects):
         return FetchError("too many redirects", kind="redirects")
     return FetchError(text[:200], kind="network")
+
+
+class TimeLeft:
+    """What remains of one fetch's time, over all its redirects, certificate downloads and retries.
+    Only what runs inside `spend` or is given to `sleep` uses it up, so waiting for a turn is free."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+
+    @asynccontextmanager
+    async def spend(self):
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(self.seconds):
+                yield
+        except TimeoutError:
+            raise FetchError("timed out", kind="timeout") from None
+        finally:
+            self.seconds -= time.monotonic() - start
+
+    async def sleep(self, seconds: float) -> bool:
+        """False, at once, if that would leave no time to use."""
+        if seconds >= self.seconds:
+            return False
+        self.seconds -= seconds
+        await asyncio.sleep(seconds)
+        return True
 
 
 # Search-only policy inherited by child tasks (including robots and rewritten source URLs).
@@ -312,10 +339,10 @@ class Fetcher:
         exclusive_host: bool = True,
         check=None,
     ) -> Response:
-        """GET with redirects. `timeout` covers every transfer it takes, not the waits for a turn.
+        """GET with redirects and retries. `timeout` covers all of it except the waits for a turn.
         `await check(url)` runs before each redirect is followed and raises to refuse it."""
         retries = self.s.retries if retries is None else retries
-        timeout, max_bytes = timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes
+        left, max_bytes = TimeLeft(timeout or self.s.fetch_timeout), max_bytes or self.s.max_bytes
         kwargs = {"headers": headers} if headers is not None else {}
         if self.pending >= self.s.max_pending:
             raise FetchError(f"{self.pending} fetches already queued; try again shortly", kind="busy", retry_after=5)
@@ -324,12 +351,11 @@ class Fetcher:
                 self.retries += 1
             self.pending += 1
             try:
-                resp = await self._follow(url, timeout, max_bytes, check=check, exclusive=exclusive_host,
+                resp = await self._follow(url, left, max_bytes, check=check, exclusive=exclusive_host,
                                           paced=paced or attempt > 0, **kwargs)
             except FetchError as e:
-                # A timeout already spent the whole budget; retrying it would multiply the wait.
-                if e.kind in ("network", "proxy") and attempt < retries:
-                    await asyncio.sleep(0.5 * 2**attempt + random.random() * 0.3)
+                if (e.kind in ("network", "proxy") and attempt < retries
+                        and await left.sleep(0.5 * 2**attempt + random.random() * 0.3)):
                     continue
                 raise
             finally:
@@ -342,7 +368,7 @@ class Fetcher:
                 # answer is the real one even when the publisher then refuses us.
                 self.retries += 1
                 try:
-                    retry_resp = await self._follow(url, timeout, max_bytes, check=check, exclusive=True, paced=paced,
+                    retry_resp = await self._follow(url, left, max_bytes, check=check, exclusive=True, paced=paced,
                                                     headers=HTML_HEADERS, impersonate="chrome136")
                     if retry_resp.status < 400 or resp.status == 406:
                         return retry_resp
@@ -350,17 +376,16 @@ class Fetcher:
                     pass
             if resp.status in RETRY_STATUS and attempt < retries:
                 wait = retry_after_seconds(resp.headers.get("retry-after"))
-                if wait is not None and wait > self.s.retry_after_cap:
-                    return resp  # caller reports it with the server's Retry-After
-                await asyncio.sleep(wait if wait is not None else 0.5 * 2**attempt + random.random() * 0.3)
-                continue
-            return resp
+                if ((wait is None or wait <= self.s.retry_after_cap)
+                        and await left.sleep(wait if wait is not None else 0.5 * 2**attempt + random.random() * 0.3)):
+                    continue
+            return resp  # after a refusal, the caller reports the server's Retry-After
         raise FetchError("fetch failed")
 
-    async def _follow(self, url: str, timeout: float, max_bytes: int, *, check=None, exclusive: bool = False,
+    async def _follow(self, url: str, left: TimeLeft, max_bytes: int, *, check=None, exclusive: bool = False,
                       paced: bool = False, **kwargs) -> Response:
         """One request and the redirects after it, each checked before it is sent."""
-        first, blocked = url, _destination_blocked.get()
+        first, blocked, host = url, _destination_blocked.get(), None
         try:
             async with AsyncExitStack() as turn:
                 for hop in range(MAX_REDIRECTS + 1):
@@ -369,65 +394,66 @@ class Fetcher:
                         raise URLRejected("excluded destination")
                     if hop and check:
                         await check(url)
-                    gap = public_apis.interval(url)
-                    # A redirect stays in the first host's turn, except into an API with its own pace.
-                    if gap or (exclusive and not hop):
+                    gap, previous, host = public_apis.interval(url), host, host_of(url)
+                    # A redirect within a host stays in its turn, unless this is an API with its own pace.
+                    if gap or (exclusive and host != previous):
                         await turn.aclose()  # never wait for one host while holding another
-                        await turn.enter_async_context(self.host_slots[host_of(url)])
+                        await turn.enter_async_context(self.host_slots[host])
                         if gap or paced:
-                            await self.pace(host_of(url), gap or 0.0)
+                            await self.pace(host, gap or 0.0)
                     if hop:  # curl has encoded a redirect; encoding it again could break a signed query
                         kwargs.update(cookies=resp.cookies, quote=False)
-                    resp = await self._hop(url, timeout, max_bytes, **{**kwargs, **({"headers": public_apis.HEADERS} if gap else {})})
+                    resp = await self._hop(url, left, max_bytes, **{**kwargs, **({"headers": public_apis.HEADERS} if gap else {})})
                     if not resp.redirect:
                         resp.url = first
                         return resp
-                    url, timeout = resp.redirect, timeout - resp.seconds
+                    url = resp.redirect
                 raise FetchError("too many redirects", kind="redirects")
         except URLRejected as e:
             raise FetchError(str(e), kind="blocked") from None
 
-    async def _hop(self, url: str, timeout: float, max_bytes: int, **kwargs) -> Response:
+    async def _hop(self, url: str, left: TimeLeft, max_bytes: int, **kwargs) -> Response:
         try:
-            return await self._once(url, timeout, max_bytes, **kwargs)
+            return await self._once(url, left, max_bytes, **kwargs)
         except FetchError as e:
-            if e.kind == "tls" and tls_chain.MISSING_ISSUER in str(e) and await self._complete_chain(url):
-                return await self._once(url, timeout, max_bytes, **kwargs)
-            raise
+            if e.kind != "tls" or tls_chain.MISSING_ISSUER not in str(e):
+                raise
+            async with left.spend():
+                completed = await self._complete_chain(url)
+            if not completed:
+                raise
+        return await self._once(url, left, max_bytes, **kwargs)
 
     async def _complete_chain(self, url: str) -> bool:
         host = host_of(url)
         if host not in self.bundles and not _destination_blocked.get():
             async def download(issuer: str) -> bytes:
-                return (await self._follow(issuer, 5, 64 * 1024, headers={"Accept": "*/*"})).body
+                return (await self._follow(issuer, TimeLeft(5), 64 * 1024, headers={"Accept": "*/*"})).body
 
             if len(self.bundles) >= 5000:
                 self.bundles.clear()
             self.bundles[host] = await tls_chain.complete(url, self.s.egress_proxy, download, self.bundle_dir.name)
         return bool(self.bundles.get(host))
 
-    async def _once(self, url: str, timeout: float, max_bytes: int, *, headers: dict | None = None,
+    async def _once(self, url: str, left: TimeLeft, max_bytes: int, *, headers: dict | None = None,
                     impersonate: str | None = None, cookies: Cookies | None = None, quote: str | bool = "") -> Response:
         """One request, without following a redirect. Cancelling this call, or its deadline, removes the
         transfer from curl at once, whatever state it is in."""
         async with self.sem:
             self.requests += 1
-            start, body = time.monotonic(), Body(max_bytes, self.held)
+            body = Body(max_bytes, self.held)
             kwargs = {"impersonate": impersonate} if impersonate else {}
             if bundle := self.bundles.get(host_of(url)):
                 kwargs["verify"] = bundle
             try:
-                async with asyncio.timeout(timeout), self._connect(url, max_bytes, cookies) as session:
+                async with left.spend(), self._connect(url, max_bytes, cookies) as session:
                     r = await session.get(url, headers=headers or HEADERS, content_callback=body.write, quote=quote, **kwargs)
                     cookies = session.cookies
             except URLRejected as e:
                 raise FetchError(str(e), kind="blocked") from None
             except socket.gaierror:
                 raise FetchError("host name did not resolve", kind="dns") from None
-            except TimeoutError:
-                body.close()
-                raise FetchError("timed out", kind="timeout") from None
-            except asyncio.CancelledError:
+            except (FetchError, asyncio.CancelledError):  # out of time, or no longer wanted
                 body.close()  # now, since the exception can keep this frame alive for a while
                 raise
             except Exception as e:  # curl_cffi raises its own hierarchy plus CurlError
@@ -448,8 +474,7 @@ class Fetcher:
             content_type=headers.get("content-type", "").split(";")[0].strip().lower(),
             body=body.buffer.getvalue(),
             headers=headers,
-            seconds=time.monotonic() - start,
-            redirect=r.redirect_url,
+            redirect=r.redirect_url if r.status_code in REDIRECT_STATUS else "",
             cookies=cookies,
             held=body,
         )
@@ -463,6 +488,12 @@ class Fetcher:
                           pdf="application/pdf" in (headers.get("content-type") or "").lower())
 
     async def _fetch_robots(self, origin: str, timeout: float = 8.0) -> str:
+        origins = [origin]
+
+        async def redirected(url: str):
+            # What this fetch ends up with is exactly what asking that origin for its robots.txt would get.
+            if url == (other := origin_of(url)) + "/robots.txt":
+                origins.append(other)
         try:
             # Unpaced: a tiny file, cached for a day, that shouldn't delay the page behind it.
             r = await self.get(
@@ -473,15 +504,17 @@ class Fetcher:
                 paced=False,
                 headers=ROBOTS_HEADERS,
                 exclusive_host=False,
+                check=redirected,
             )
             text = r.body.decode("utf-8", "replace") if r.status == 200 else ""
         except FetchError as e:
             # If the site can't even serve robots.txt, the page fetch would fail the same way.
             if e.kind in ("blocked", "busy", "dns", "unreachable", "timeout"):
                 raise
-            text = ""
+            text, origins = "", [origin]
         if self.cache is not None:
-            self.cache.set("robots", origin, text, self.s.robots_ttl)
+            for o in dict.fromkeys(origins):
+                self.cache.set("robots", o, text, self.s.robots_ttl)
         return text
 
     async def robots_allows(self, url: str, *, timeout: float = 8.0) -> bool:

@@ -36,6 +36,9 @@ class Cache:
             "create table if not exists kv (k text primary key, v blob not null, expires real not null, created real not null)"
         )
         self.db.execute("create index if not exists kv_created on kv(created)")
+        # Evicting a page changes its number here, so that a read begun earlier can't store its older copy.
+        self.evictions: dict[str, int] = {}
+        self.evicted = self.floor = 0
         self.hits = 0
         self.misses = 0
 
@@ -69,7 +72,22 @@ class Cache:
         plen = len(prefix)
         return {r[0][plen:] for r in rows}
 
-    def set(self, ns: str, key: str, value: Any, ttl: float) -> None:
+    def eviction(self, page: str) -> int:
+        """Changes whenever `page` is evicted. A read takes it at the start and gives it to `set`."""
+        return self.evictions.get(page, self.floor)
+
+    def evict(self, page: str, rows: list[tuple[str, str]]) -> int:
+        with self.lock:
+            self.evicted += 1
+            if len(self.evictions) >= 10_000:  # forget the numbers, and turn away every read under way
+                self.evictions.clear()
+                self.floor = self.evicted
+            self.evictions[page] = self.evicted
+            self._delete(rows)
+            return self.evicted
+
+    def set(self, ns: str, key: str, value: Any, ttl: float, since: tuple[str, int] | None = None) -> None:
+        """`since` is (page, its eviction number when the work began); a later eviction wins."""
         if ttl <= 0:
             return
         # Only the serialized copy aliases identical text. None still means not extracted.
@@ -81,6 +99,8 @@ class Cache:
         now = time.time()
         try:
             with self.lock:
+                if since and self.eviction(since[0]) != since[1]:
+                    return
                 self.db.execute(
                     "insert or replace into kv (k, v, expires, created) values (?, ?, ?, ?)",
                     (f"{self.version}:{ns}:{key}", blob, now + ttl, now),
@@ -89,9 +109,12 @@ class Cache:
             log.warning("cache write failed: %s", e)
 
     def delete(self, ns: str, *keys: str) -> None:
+        with self.lock:
+            self._delete([(ns, key) for key in keys])
+
+    def _delete(self, rows: list[tuple[str, str]]) -> None:
         try:
-            with self.lock:
-                self.db.executemany("delete from kv where k = ?", [(f"{self.version}:{ns}:{key}",) for key in keys])
+            self.db.executemany("delete from kv where k = ?", [(f"{self.version}:{ns}:{key}",) for ns, key in rows])
         except sqlite3.Error as e:
             log.warning("cache delete failed: %s", e)
 

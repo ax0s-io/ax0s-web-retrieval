@@ -33,7 +33,7 @@ def fake_http(gateway, monkeypatch, html):
 def fake_renderer(gateway, html, status=200):
     calls = []
 
-    async def render(url):
+    async def render(url, admit):
         calls.append(url)
         return {"html": html, "title": "", "status": status, "final_url": url}
 

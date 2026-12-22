@@ -10,13 +10,12 @@ import threading
 import time
 from collections import OrderedDict
 from contextvars import ContextVar
-from urllib.parse import urlsplit
 
 from . import content, extract, feeds, public_apis, sources
 from .net import FetchError, Response, retry_after_seconds
 from .documents import KINDS as DOCUMENT_KINDS, LARGE_PDF_SECONDS, OCR_PAGES, OCR_SECONDS, SECONDS, DocumentFailure, has_ocr
 from .render import RenderError
-from .urls import URLRejected, host_of, normalize, origin_of
+from .urls import URLRejected, host_of, normalize
 from .service_common import (
     BROWSER_HINT, BadRequest, check_length, encodable, FORMATS, Failure, NOTICE, PDF_MAX_PAGES, RAW_CACHE_MAX, RENDER, log, ms,
     now_iso,
@@ -158,11 +157,35 @@ def _waf_challenge(resp: Response) -> bool:
     return resp.status == 202 and ("x-amzn-waf-action" in resp.headers or len(resp.body) < 4096)
 
 
-def _same_site(url: str, target: str) -> str:
-    """`target`, but on `url`'s origin when only http/https or www. differs, so one robots.txt covers both."""
-    if urlsplit(url).netloc.removeprefix("www.") == urlsplit(target).netloc.removeprefix("www."):
-        return origin_of(url) + target[len(origin_of(target)):]
-    return target
+class PageCopies:
+    """What the cache keeps of one page: its documents, and its HTML over HTTP and from the browser.
+    Each read or extract that fetches has one, and it alone decides whether to store or to evict."""
+
+    def __init__(self, cache, canon: str):
+        self.cache, self.canon, self.since, self.closed = cache, canon, cache.eviction(canon), False
+
+    def evict(self) -> None:
+        c = self.canon
+        self.since = self.cache.evict(c, [("doc", c), ("doc", c + ARTICLE_KEY), ("raw", f"{c}|0"), ("raw", f"{c}|1")])
+
+    def failed(self, failure: Failure) -> None:
+        """A page that is gone (404 or 410) leaves no copy. Any other failure may pass, so it changes nothing."""
+        if failure.kind == "not_found":
+            self.evict()
+
+    def obey(self, policy: str, *, blocked: bool = False) -> bool:
+        """Whether copies may be kept. One no-store among the answers a page is made of forbids them all.
+        A challenge shown instead of the page (`blocked`) says nothing about copies we already have."""
+        if "no-store" in policy.lower() and not self.closed:
+            self.closed = True
+            if not blocked:
+                self.evict()
+        return not self.closed
+
+    def set(self, ns: str, key: str, value, ttl: float) -> None:
+        """Stores nothing if another read has evicted the page since this one began."""
+        if not self.closed:
+            self.cache.set(ns, key, value, ttl, (self.canon, self.since))
 
 
 class ReadMixin:
@@ -195,14 +218,10 @@ class ReadMixin:
         if not ok:
             raise Failure("robots_disallowed", "the site's robots.txt disallows this URL")
 
-    def _redirect_check(self, url: str, route: list, timeout: float | None = None):
+    def _redirect_check(self, route: list, timeout: float | None = None):
         """For Fetcher.get: robots.txt has to allow each redirect before it is followed."""
-        site = url
-
         async def check(target: str):
-            nonlocal site
-            site = _same_site(site, target)
-            await self._robots(site, route, timeout=min(1.5, timeout) if timeout else None, redirect=target)
+            await self._robots(target, route, timeout=min(1.5, timeout) if timeout else None, redirect=target)
         return check
 
     async def _http(self, url: str, route: list, *, timeout: float | None = None, retries: int | None = None,
@@ -211,7 +230,7 @@ class ReadMixin:
         t = time.monotonic()
         try:
             resp = await self.fetcher.get(url, timeout=timeout, retries=retries, max_bytes=max_bytes,
-                                          check=self._redirect_check(url, route, timeout))
+                                          check=self._redirect_check(route, timeout))
         except FetchError as e:
             self.note("http", ms(t), False)
             route.append({"step": "http", "ms": ms(t), "error": e.kind, "detail": str(e)})
@@ -230,16 +249,13 @@ class ReadMixin:
         t = time.monotonic()
         _release_large()
         try:
-            out = await self.renderer.render(canon)
+            out = await self.renderer.render(canon, _claim_large)  # checks robots.txt for every page it goes to
         except (RenderError, Failure) as e:  # Failure: the page led somewhere we don't go
             self.note("browser", ms(t), False)
             route.append({"step": "browser", "reason": reason, "ms": ms(t), "error": e.kind, "detail": str(e)})
             raise
         self.note("browser", ms(t), True)
         route.append({"step": "browser", "reason": reason, "ms": ms(t), "status": out["status"], "html_bytes": len(out["html"])})
-        if out["final_url"] != canon:  # a script or redirect moved the browser on
-            await self._robots(out["final_url"], route)
-        await _claim_large(len(out["html"]))
         challenge = content.is_challenge(out["html"], self.s.thin_chars)
         resp = Response(canon, out["final_url"], out["status"], "text/html", out["html"].encode())
         if challenge or resp.status in (401, 403):
@@ -304,11 +320,6 @@ class ReadMixin:
         })
         return {"notice": NOTICE, "duration_ms": took, "results": docs}
 
-    def _forget(self, canon: str) -> None:
-        """Drop every copy of a page that is gone, or that the site now says not to keep."""
-        self.cache.delete("doc", canon, canon + ARTICLE_KEY)
-        self.cache.delete("raw", f"{canon}|0", f"{canon}|1")
-
     def _cached_doc(self, canon: str, pdf_max_pages: int | None) -> dict | None:
         doc = self.cache.get("doc", canon)
         if (doc and doc.get("partial_pdf")
@@ -351,7 +362,8 @@ class ReadMixin:
             if doc:
                 doc["cached"] = True
             else:
-                flight_key = ("read", canon, render, want == "article", pdf_max_pages or PDF_MAX_PAGES)
+                flight_key = ("read", canon, render, want == "article", pdf_max_pages or PDF_MAX_PAGES,
+                              self.cache.eviction(canon))  # never join a read from before an eviction
                 if http_timeout is not None:
                     # Fast excerpt fetches use a bounded socket timeout and zero retries so a
                     # cancelled straggler can never hold a Fetcher slot for 20-40s in the background.
@@ -459,18 +471,17 @@ class ReadMixin:
                              http_timeout: float | None = None, http_retries: int | None = None,
                              http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         route: list[dict] = []
-        tried = render if http_timeout is None else "excerpt"
+        tried, copies = render if http_timeout is None else "excerpt", PageCopies(self.cache, canon)
         try:
             doc = await self._read_route(
-                canon, render, route, want=want,
+                canon, render, route, copies, want=want,
                 http_timeout=http_timeout, http_retries=http_retries,
                 http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
             )
         except Failure as f:
             f.route = route
             _release_large()
-            if f.kind == "not_found":  # 404 or 410
-                await asyncio.to_thread(self._forget, canon)
+            await asyncio.to_thread(copies.failed, f)
             # Excerpt reads are on a tight clock; only a direct read tries a stand-in.
             doc = None
             if http_timeout is None and render != "always":
@@ -480,11 +491,11 @@ class ReadMixin:
                 except TimeoutError:
                     route.append({"step": "stand_in", "error": "timeout"})
             if doc:
-                return await self._remember(canon, doc, route, want, pdf_max_pages, tried, stand_in=f.kind != "not_found")
+                return await self._remember(copies, doc, route, want, pdf_max_pages, tried, stand_in=f.kind != "not_found")
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
-                await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
+                await asyncio.to_thread(copies.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
-        return await self._remember(canon, doc, route, want, pdf_max_pages, tried)
+        return await self._remember(copies, doc, route, want, pdf_max_pages, tried)
 
     async def _stand_in(self, canon: str, failure: Failure, route: list, want: str) -> dict | None:
         """Something true to offer when the page itself can't be had: the DOI registry's record when a
@@ -528,7 +539,7 @@ class ReadMixin:
             route.append({"step": name, "ms": ms(t), "error": getattr(e, "kind", type(e).__name__)})
             return None
 
-    async def _remember(self, canon: str, doc: dict, route: list, want: str, pdf_max_pages: int | None,
+    async def _remember(self, copies: PageCopies, doc: dict, route: list, want: str, pdf_max_pages: int | None,
                         tried: str, *, stand_in: bool = False) -> dict:
         page_limit = pdf_max_pages or PDF_MAX_PAGES
         if (doc.get("pages") or 0) > page_limit:
@@ -536,11 +547,11 @@ class ReadMixin:
         doc["route"] = route
         doc["retrieved_at"] = now_iso()
         policy = doc.pop("cache_control", "")
-        if "no-store" in policy:
+        if not await asyncio.to_thread(copies.obey, policy):
             doc["_no_store"] = True
             route.append({"step": "cache", "stored": False, "why": "the site sent Cache-Control: no-store"})
-            await asyncio.to_thread(self._forget, canon)
             return doc
+        canon = copies.canon
         key = canon + ARTICLE_KEY if want == "article" else canon
         # `private` pages are cached briefly: we never send credentials, so every caller gets the
         # same anonymous representation, but it may still be per-visitor.
@@ -556,7 +567,7 @@ class ReadMixin:
                     return
             elif "raw_sha" not in doc:  # the page's HTML from an earlier fetch isn't this document
                 self.cache.delete("raw", f"{canon}|0", f"{canon}|1")
-            self.cache.set("doc", key, stored, self.s.error_ttl if short else self.s.page_ttl)
+            copies.set("doc", key, stored, self.s.error_ttl if short else self.s.page_ttl)
         await asyncio.to_thread(store)
         return doc
 
@@ -585,7 +596,7 @@ class ReadMixin:
             try:
                 if await self.fetcher.robots_allows(ax_html):
                     ax_resp = await self.fetcher.get(ax_html, timeout=min(http_timeout or 12.0, 12.0), retries=0,
-                                                     check=self._redirect_check(ax_html, route))
+                                                     check=self._redirect_check(route))
                     await _claim_large(len(ax_resp.body))
                     if ax_resp.status == 200 and content.kind_of(ax_resp.content_type, ax_resp.body, ax_resp.final_url) == "html" and b"HTML is not available" not in ax_resp.body[:4096]:
                         html_txt = await _in_thread(content.decode_html, ax_resp.body, ax_resp.headers.get("content-type", ""))
@@ -598,7 +609,7 @@ class ReadMixin:
                 route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "error": e.kind, "fallback": True})
         return None
 
-    async def _read_route(self, canon: str, render: str, route: list, *, want: str = "auto",
+    async def _read_route(self, canon: str, render: str, route: list, copies: PageCopies, *, want: str = "auto",
                           http_timeout: float | None = None, http_retries: int | None = None,
                           http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         if render == "always" and not self.renderer:
@@ -712,7 +723,7 @@ class ReadMixin:
                         # Text recovered from the page's own data settles a passing plea, but not one in its heading.
                         js_shell = not ch and (content.looks_blocked(resp.body, 0) if plea and n_chars >= self.s.thin_chars
                                                else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars))
-                        d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
+                        d["raw_sha"] = self._store_raw(copies, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 
                     challenge, doc, step, chars, js_shell = await _in_thread(parse_html)
@@ -752,7 +763,7 @@ class ReadMixin:
             doc["incomplete"] = True
             doc["warning"] = f"the rendered page still needs JavaScript: {chars} chars of text came back; {BROWSER_HINT}"
         else:
-            doc["raw_sha"] = await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(), policy)
+            doc["raw_sha"] = await _in_thread(self._store_raw, copies, True, r["final_url"], r["html"].encode(), policy)
         doc["title"] = doc.get("title") or r["title"]
         return {**doc, "final_url": r["final_url"], "http_status": r["status"], "content_type": "text/html", "backend": backend,
                 "cache_control": policy}
@@ -835,18 +846,18 @@ class ReadMixin:
             "cache_control": resp.headers.get("cache-control", "").lower(),
         }
 
-    def _store_raw(self, canon: str, rendered: bool, final_url: str, body: bytes, cache_control: str = "", *, blocked: bool | None = None) -> str:
+    def _store_raw(self, copies: PageCopies, rendered: bool, final_url: str, body: bytes, cache_control: str = "", *, blocked: bool | None = None) -> str:
         """Keep the HTML for later views and extracts. Returns its hash, which ties a document to it."""
         sha = hashlib.sha256(body).hexdigest()[:16]
         is_blocked = content.looks_blocked(body, self.s.thin_chars) if blocked is None else blocked
-        if "no-store" in cache_control.lower():
-            self._forget(canon)
+        key = f"{copies.canon}|{int(rendered)}"
+        if not copies.obey(cache_control, blocked=is_blocked):
+            pass
         elif len(body) > RAW_CACHE_MAX:
-            self.cache.delete("raw", f"{canon}|{int(rendered)}")
+            self.cache.delete("raw", key)
         elif not is_blocked:
-            self.cache.set("raw", f"{canon}|{int(rendered)}",
-                           {"final_url": final_url, "html": content.decode(body), "sha": sha, "retrieved_at": now_iso()},
-                           self.s.page_ttl)
+            copies.set("raw", key, {"final_url": final_url, "html": content.decode(body), "sha": sha, "retrieved_at": now_iso()},
+                       self.s.page_ttl)
         return sha
 
     # ---- web_extract ---------------------------------------------------------------------------
@@ -865,12 +876,13 @@ class ReadMixin:
         if not fields and not tables:
             raise BadRequest("give at least one field selector or tables=true")
         route: list[dict] = []
+        policy = ""
         try:
             canon = self._canon(url)
             if render == "always" and not self.renderer:
                 raise Failure("render_unavailable", f"browser rendering is not enabled on this server; {BROWSER_HINT}")
             if render != "always":
-                html, final_url, cached_at = await self._raw(canon, False, fresh, route, render)
+                html, final_url, cached_at, policy = await self._raw(canon, False, fresh, route, render)
                 if html is not None:
                     t = time.monotonic()
                     out = await self._run_extract(html, final_url, fields, tables, adaptive)
@@ -883,7 +895,7 @@ class ReadMixin:
                             out["warning"] = "nothing matched; check the selectors against the page, or the content may need a browser"
                         return self._extract_done(url, out, route, start, client)
             reason = "render=always" if render == "always" else "nothing matched in the HTTP page"
-            html, final_url, cached_at = await self._raw(canon, True, fresh, route, render, reason)
+            html, final_url, cached_at, _ = await self._raw(canon, True, fresh, route, render, reason, policy)
             t = time.monotonic()
             out = await self._run_extract(html, final_url, fields, tables, adaptive)
             out["backend"] = "browser+scrapling"
@@ -896,25 +908,27 @@ class ReadMixin:
             log.exception("extract %s", url)
             return self._extract_done(url, {"error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}, route, start, client)
 
-    async def _raw(self, canon, rendered: bool, fresh: bool, route: list, render: str, reason: str = ""):
-        """Raw HTML for extraction, from cache or network. Returns (html, final_url, when it was cached)."""
+    async def _raw(self, canon, rendered: bool, fresh: bool, route: list, render: str, reason: str = "", policy: str = ""):
+        """Raw HTML for extraction, from cache or network. Returns (html, final_url, when it was cached, Cache-Control).
+        `policy` is the Cache-Control of the HTTP answer that led to this render, which binds it too."""
         key = f"{canon}|{int(rendered)}"
         if not fresh and (hit := self.cache.get("raw", key)):
             route.append({"step": "cache", "rendered": rendered})
             if content.is_challenge(hit["html"], self.s.thin_chars):
                 raise Failure("needs_browser", f"the cached page is an anti-bot challenge; {BROWSER_HINT}")
-            return hit["html"], hit["final_url"], hit.get("retrieved_at")
+            return hit["html"], hit["final_url"], hit.get("retrieved_at"), ""
 
         async def fetch():
-            steps = []
+            steps, copies = [], PageCopies(self.cache, canon)
             try:
-                return await self._fetch_raw(canon, rendered, steps, render, reason), steps
+                return await self._fetch_raw(copies, rendered, steps, reason, policy), steps
             except Failure as exc:
+                await asyncio.to_thread(copies.failed, exc)
                 exc.route = steps
                 raise
 
         try:
-            result, steps = await self._shared(("raw", key, fresh, render, reason), fetch)
+            result, steps = await self._shared(("raw", key, fresh, render, reason, policy, self.cache.eviction(canon)), fetch)
         except Failure as exc:
             route.extend(exc.route)
             raise
@@ -922,15 +936,16 @@ class ReadMixin:
         return result
 
     @one_large_body
-    async def _fetch_raw(self, canon, rendered, route, render, reason):
+    async def _fetch_raw(self, copies: PageCopies, rendered, route, reason, policy):
+        canon = copies.canon
         await self._robots(canon, route)
         if rendered:
             try:
                 r = await self._render(canon, route, reason)
             except RenderError as e:
                 raise Failure("render_failed", str(e)) from None
-            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(), r.get("cache_control", ""))
-            return r["html"], r["final_url"], None
+            await _in_thread(self._store_raw, copies, True, r["final_url"], r["html"].encode(), f"{policy}, {r.get('cache_control', '')}")
+            return r["html"], r["final_url"], None, ""
         try:
             resp = await self._http(canon, route)
         except FetchError as e:
@@ -941,14 +956,14 @@ class ReadMixin:
         if challenge or resp.status >= 400:
             if challenge or resp.status in (401, 403):
                 raise self._refused(resp, challenge)
-            if resp.status in (404, 410):
-                await asyncio.to_thread(self._forget, canon)
             raise self._status_failure(resp)
+        policy = resp.headers.get("cache-control", "")
+        await asyncio.to_thread(copies.obey, policy)
         if kind != "html":
             raise Failure("unsupported_content", f"web_extract needs HTML; got {resp.content_type or kind}")
         html = await _in_thread(content.decode_html, resp.body, resp.headers.get("content-type", ""))
-        await _in_thread(self._store_raw, canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=False)
-        return html, resp.final_url, None
+        await _in_thread(self._store_raw, copies, False, resp.final_url, html.encode(), policy, blocked=False)
+        return html, resp.final_url, None, policy
 
     async def _run_extract(self, html, final_url, fields, tables, adaptive):
         # Scrapling also parses Unicode with lxml, which rejects XML encoding declarations.
