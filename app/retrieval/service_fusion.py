@@ -165,17 +165,19 @@ class FusionMixin:
         try:
             results = await asyncio.gather(*web, return_exceptions=True)
             rows, route = [], []
-            outcomes, errors, searched = set(), [], []
+            outcomes, failed, searched = set(), [], []
             for i, result in enumerate(results):
                 if not isinstance(result, dict):
                     log.error("search branch failed", exc_info=result)
                     outcomes.add("failed")
-                    errors.append({"kind": "internal_error", "message": f"{type(result).__name__}: {str(result)[:160]}"})
+                    failed.append({"query": queries[i], "error": {
+                        "kind": "internal_error", "message": f"{type(result).__name__}: {str(result)[:160]}"}})
                     continue
                 searched.append(result["searched_at"])
                 outcomes.add(result.get("outcome") or "failed")
-                if result.get("error"):
-                    errors.append(result["error"])
+                if (result.get("outcome") or "failed") == "failed":
+                    failed.append({"query": queries[i], "error": result.get("error") or {
+                        "kind": "search_failed", "message": "the search failed; see route"}})
                 route.extend(result.get("route") or [])
                 hits = scoped(result.get("results") or [], scopes[i])
                 site, _ = site_query(queries[i])
@@ -207,14 +209,16 @@ class FusionMixin:
                                                    ready_wiki=ready, excluded=excluded)
             route.append({"step": "fuse", "queries": len(queries), "results": len(rows), "ms": ms(t0)})
             if rows:
-                outcome = "degraded" if "degraded" in outcomes or ("failed" in outcomes and "ok" not in outcomes) else "ok"
+                outcome = "degraded" if outcomes & {"degraded", "failed"} else "ok"
             else:
-                outcome = "failed" if "failed" in outcomes and not outcomes.intersection(("ok", "empty")) else "empty"
+                outcome = "failed" if failed else "empty"
             out = {"query": combined, "queries": queries, "outcome": outcome, "results": rows, "route": route, "cached": False}
             if searched:
                 out["searched_at"] = min(searched)
-            if not rows and errors:
-                out["error"] = errors[0]
+            if failed:
+                out["failed_queries"] = failed
+                if not rows:
+                    out["error"] = {**failed[0]["error"], "query": failed[0]["query"]}
             return out
         finally:
             await cancel_tasks([*web, *articles, *papers, *reads.tasks.values()])

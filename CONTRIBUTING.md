@@ -19,6 +19,7 @@ Run the offline unit and fixture suite (no internet required):
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
+CHROME_TEST=1 uv run --frozen --with pytest==9.0.3 pytest -q tests/test_chrome.py  # real Chrome in Docker; after changing its image, flags or render.py
 ```
 
 Start the stack locally and run the live end-to-end suite (42 cases):

@@ -112,6 +112,22 @@ def test_a_fused_search_whose_branches_crash_is_failed_not_empty(web, svc, hits,
     assert s.run(s.search(["first query", "second query"], fuse=True))["queries"][0]["outcome"] == "failed"
 
 
+@pytest.mark.parametrize("found,outcome", [(True, "degraded"), (False, "failed")])
+def test_a_fused_search_names_the_query_that_failed(web, svc, hits, monkeypatch, found, outcome):
+    s = svc()
+    good = hits(*([SITE + "/a"] if found else []))
+
+    async def search(query, **kw):
+        if "bad" in query:
+            raise ValueError("boom")
+        return await good(query)
+    monkeypatch.setattr(s.searxng, "search", search)
+    out = s.run(s.search(["good query", "bad query"], fuse=True))["queries"][0]
+    assert out["outcome"] == outcome and bool(out["results"]) is found
+    assert [f["query"] for f in out["failed_queries"]] == ["bad query"]
+    assert found or out["error"]["query"] == "bad query"
+
+
 def test_extra_queries_are_an_error_like_extra_urls(svc, hits, monkeypatch):
     from retrieval.service import BadRequest
     s = svc()

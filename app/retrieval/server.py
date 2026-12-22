@@ -13,6 +13,7 @@ from fastmcp.utilities.lifespan import combine_lifespans
 from pydantic import BaseModel, Field
 
 from . import config
+from .render import OLD_BROWSER
 from .response_budget import bounded
 from .service import BadRequest, Service
 
@@ -136,6 +137,8 @@ async def lifespan(_app):
             "KEENABLE_API_KEY is set, but KEENABLE_ENABLED is false (the v0.2.0 default); "
             "set KEENABLE_ENABLED=true to enable the optional Keenable backend."
         )
+    if settings.crawl4ai_url.strip() and not settings.browser_url:
+        logging.getLogger("retrieval.server").warning(OLD_BROWSER)
 
     async def purge_loop():
         while True:

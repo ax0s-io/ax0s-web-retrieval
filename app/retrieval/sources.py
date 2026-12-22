@@ -29,6 +29,7 @@ import lxml.html
 from . import public_apis
 from .content_page import page_markdown
 from .net import Fetcher, FetchError, Response
+from .service_common import encodable
 
 GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)$")
 GITHUB_ISSUE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(issues|pull)/(\d+)/?(?:[?#].*)?$")
@@ -129,7 +130,7 @@ async def stackexchange(fetcher: Fetcher, site: str, qid: str, answers: int = 8)
 async def _api(fetcher: Fetcher, url: str) -> dict:
     r = await fetcher.get(url, timeout=12)
     try:
-        data = json.loads(r.body)
+        data = encodable(json.loads(r.body))
     except ValueError:
         raise FetchError(f"StackExchange API returned HTTP {r.status} without JSON", kind="http_error") from None
     if r.status != 200 or data.get("error_id"):
@@ -206,7 +207,7 @@ async def _json_api(fetcher: Fetcher, url: str, label: str):
         kind = "not_found" if r.status == 404 else ("rate_limited" if r.status in (403, 429) else "http_error")
         raise FetchError(f"{label} returned HTTP {r.status}", kind=kind, status=r.status)
     try:
-        return json.loads(r.body)
+        return encodable(json.loads(r.body))
     except ValueError:
         raise FetchError(f"{label} returned non-JSON body", kind="http_error") from None
 
@@ -230,15 +231,26 @@ async def github_list(fetcher: Fetcher, owner: str, repo: str, kind: str, ref: s
     base = f"https://api.github.com/repos/{owner}/{repo}"
     web = f"https://github.com/{owner}/{repo}"
     if kind != "tree":
-        items = await _json_api(fetcher, f"{base}/{kind}?state=open&per_page=50", "GitHub API")
+        # GitHub's issue pages hold pull requests too, so a page of nothing else says nothing about issues.
+        found, more, page = [], True, 0
+        while more and not found and page < 3:
+            page += 1
+            items = await _json_api(fetcher, f"{base}/{kind}?state=open&per_page=100&page={page}", "GitHub API")
+            found, more = [i for i in items if kind == "pulls" or "pull_request" not in i], len(items) == 100
         lines = [
             f"- [#{i['number']} {i['title']}]({i['html_url']}) - @{(i.get('user') or {}).get('login')}, {(i.get('created_at') or '')[:10]}"
             + (f", labels: {', '.join(l['name'] for l in i['labels'])}" if i.get("labels") else "")
-            for i in items if kind == "pulls" or "pull_request" not in i
+            for i in found
         ]
         label = "issues" if kind == "issues" else "pull requests"
-        return {"title": f"{owner}/{repo}: open {label}",
-                "content": f"# {owner}/{repo}: open {label}, newest first\n\n" + ("\n".join(lines) or f"No open {label}.")}
+        doc = {"title": f"{owner}/{repo}: open {label}"}
+        if more and not found:
+            text = f"None of the {page * 100} newest open items is an issue; they are all pull requests. There may be older issues."
+            doc |= {"incomplete": True, "warning": "only the newest open items were checked, so there may be open issues"}
+        else:
+            text = "\n".join(lines) or f"No open {label}."
+            text += f"\n\nThere may be older open {label} than these." if more else ""
+        return {**doc, "content": f"# {owner}/{repo}: open {label}, newest first\n\n{text}"}
     items = await _json_api(fetcher, f"{base}/contents/{quote(path)}?ref={quote(ref, safe='')}", "GitHub API")
     if not isinstance(items, list):  # a file or submodule; let the ordinary route handle it
         raise FetchError("not a directory", kind="not_found")

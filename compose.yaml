@@ -56,6 +56,7 @@ services:
       SEARXNG_URL: http://searxng:8080
       SEARXNG_TEXT_ENGINES: ${SEARXNG_TEXT_ENGINES:-duckduckgo web,yandex,yahoo}
       BROWSER_URL: ${BROWSER_URL:-}
+      CRAWL4AI_URL: ${CRAWL4AI_URL:-}  # no longer used; the app warns when it is still set
       ARCHIVE_FALLBACK: ${ARCHIVE_FALLBACK:-false}
       KEENABLE_ENABLED: ${KEENABLE_ENABLED:-false}
       KEENABLE_API_KEY: ${KEENABLE_API_KEY:-}
@@ -107,8 +108,14 @@ services:
     profiles: [render]
     image: chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
     # The proxy resolves every name, so the browser needs no DNS. `<-loopback>` sends even localhost there.
+    # The gateway checks each document before Chrome requests it, but can't see pop-ups, prerendering or
+    # speculation-rules prefetches, so the last three lines turn those off. This image has no plain switch
+    # for the prefetches; a limit of 0 means none may start. tests/test_chrome.py checks all three.
     command: ["--proxy-server=http://smokescreen:4750", "--proxy-bypass-list=<-loopback>",
-              "--user-data-dir=/tmp/profile", "--disable-gpu"]
+              "--user-data-dir=/tmp/profile", "--disable-gpu",
+              "--block-new-web-contents",
+              "--disable-features=Prerender2,Prerender2FallbackPrefetchSpecRules",
+              "--enable-features=PrefetchMultipleActiveSetSizeLimitForBase:prefetch_multiple_active_set_size_limit_for_base_value/0"]
     environment: { HOME: /tmp }
     user: "65534:65534"
     cap_drop: [ALL]

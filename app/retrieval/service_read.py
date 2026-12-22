@@ -231,7 +231,7 @@ class ReadMixin:
         _release_large()
         try:
             out = await self.renderer.render(canon)
-        except RenderError as e:
+        except (RenderError, Failure) as e:  # Failure: the page led somewhere we don't go
             self.note("browser", ms(t), False)
             route.append({"step": "browser", "reason": reason, "ms": ms(t), "error": e.kind, "detail": str(e)})
             raise
@@ -746,13 +746,16 @@ class ReadMixin:
             route.append({"step": "choose", "picked": "http extraction", "why": "longer than the rendered one"})
             return http_doc
         chars = content.text_len(doc.get("content") or "")
+        # The rendered page is made from both responses, so either one can forbid keeping it.
+        policy = ", ".join(filter(None, ((http_doc or {}).get("cache_control"), r.get("cache_control"))))
         if await _in_thread(content.looks_js_shell, r["html"], chars, self.s.thin_chars):
             doc["incomplete"] = True
             doc["warning"] = f"the rendered page still needs JavaScript: {chars} chars of text came back; {BROWSER_HINT}"
         else:
-            doc["raw_sha"] = await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
+            doc["raw_sha"] = await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(), policy)
         doc["title"] = doc.get("title") or r["title"]
-        return {**doc, "final_url": r["final_url"], "http_status": r["status"], "content_type": "text/html", "backend": backend}
+        return {**doc, "final_url": r["final_url"], "http_status": r["status"], "content_type": "text/html", "backend": backend,
+                "cache_control": policy}
 
     async def _large_pdf(self, url: str, route: list, pages: int) -> dict:
         """A PDF over the ordinary size cap: downloaded and parsed one at a time."""
@@ -926,7 +929,7 @@ class ReadMixin:
                 r = await self._render(canon, route, reason)
             except RenderError as e:
                 raise Failure("render_failed", str(e)) from None
-            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode())
+            await _in_thread(self._store_raw, canon, True, r["final_url"], r["html"].encode(), r.get("cache_control", ""))
             return r["html"], r["final_url"], None
         try:
             resp = await self._http(canon, route)

@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import datetime, timezone
 
 import html_to_markdown
 import lxml.html
@@ -14,6 +15,7 @@ XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)", re.I)
 META_DATE_KEYS = (
     "article:published_time", "og:published_time", "datepublished", "publishdate",
     "publish_date", "pubdate", "date", "dc.date", "dc.date.issued", "dcterms.created",
@@ -74,6 +76,18 @@ def _script_json(raw: str):
 ARTICLE_TYPE = re.compile(r"Article\b|BlogPosting\b|Report\b")
 
 
+def _utc_day(text: str | None) -> str | None:
+    """The day a page gives, in UTC when it gives a time with an offset: date filters compare UTC days."""
+    if not (m := DATE_ISO.search(text or "")):
+        return None
+    if stamp := DATE_TIME.match(text, m.start()):
+        try:
+            return datetime.fromisoformat(stamp[0].upper()).astimezone(timezone.utc).date().isoformat()
+        except (ValueError, OverflowError):
+            pass
+    return m[1]
+
+
 def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     """Fast metadata extraction directly from a parsed lxml tree (~0.3ms vs ~28ms for htmldate)."""
     title = author = date = sitename = desc = canonical = None
@@ -95,8 +109,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     desc = metas.get("description") or metas.get("og:description") or metas.get("twitter:description")
 
     for k in META_DATE_KEYS:
-        if k in metas and (m := DATE_ISO.search(metas[k])):
-            date = m.group(1)
+        if date := _utc_day(metas.get(k)):
             break
 
     if not date or not author:
@@ -113,8 +126,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
         for obj in sorted((n for n in nodes if isinstance(n, dict)), key=lambda n: not ARTICLE_TYPE.search(str(n.get("@type")))):
             if not date:
                 for dk in ("datePublished", "dateCreated", "uploadDate"):
-                    if isinstance(obj.get(dk), str) and (m := DATE_ISO.search(obj[dk])):
-                        date = m.group(1)
+                    if isinstance(obj.get(dk), str) and (date := _utc_day(obj[dk])):
                         break
             if not author and "author" in obj:
                 a = obj["author"]
@@ -129,14 +141,14 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
         # An inline date can describe a historical event rather than publication.
         header_date = None
         for t in tree.xpath(".//time[@datetime] | .//relative-time[@datetime]"):
-            if not (m := DATE_ISO.search(t.get("datetime") or "")):
+            if not (day := _utc_day(t.get("datetime"))):
                 continue
             key = (t.get("itemprop") or t.get("property") or "").lower()
             if "pubdate" in t.attrib or key in META_DATE_KEYS:
-                date = m.group(1)
+                date = day
                 break
             if not key and not header_date and t.xpath("ancestor::header[ancestor::article or ancestor::main]"):
-                header_date = m.group(1)
+                header_date = day
         date = date or header_date
 
     for lnk in tree.xpath(".//head/link[@rel='canonical']"):

@@ -23,7 +23,7 @@ The service makes **mechanical** decisions: timeouts, sizes, retries, extraction
 
 **Parallel Wikipedia MediaWiki and scholarly lane.** On general queries (when `wikipedia_fast_path` is enabled and `excerpts: true`), the gateway queries the official Wikipedia MediaWiki API in parallel with web search (exact-title batching, prefix/Cirrus search, clean wikitext conversion, and a deterministic 2-hop infobox follower for indirect role questions), and batch-fetches any remaining Wikipedia URLs in a single API call. When a query carries clear scholarly signals (DOIs, arXiv/PubMed/PMC IDs, journal/proceedings/preprint/clinical cues), the gateway also queries OpenAlex, CrossRef, and NIH PubMed Central in parallel (`scholar.py`, $0 API cost, 850 ms budget) and merges high-coverage hits (title, authors, venue, year, decoded abstract, DOI/open-access URL).
 
-**Multi-query fusion (`fuse: true`).** When multiple queries are supplied with `fuse: true`, all sub-queries run in parallel and merge into one deduplicated, ranked result set before excerpt fetching. Speculative page reads can optionally reserve per-branch slots (`FUSED_BRANCH_RESERVE=true`, off by default) via `BranchReserve` in `excerpts.py`.
+**Multi-query fusion (`fuse: true`).** When multiple queries are supplied with `fuse: true`, all sub-queries run in parallel and merge into one deduplicated, ranked result set before excerpt fetching. Speculative page reads can optionally reserve per-branch slots (`FUSED_BRANCH_RESERVE=true`, off by default) via `BranchReserve` in `excerpts.py`. When some sub-queries fail, the outcome is `degraded` if the others returned results and `failed` if nothing came back; `failed_queries` lists each failed query with its error.
 
 **Deterministic multi-hop follow-ups (`multihop.py`, requires `KEENABLE_ENABLED=true`).** When the optional Keenable backend is active and produces primary results for a multi-step question with a witnessed bridge entity or executable operand and a gap in local predicate coverage, `multihop.plan_followup` runs bounded local evidence planning (zero LLM, no recursion): it exposes hidden Wikipedia passages, fetches follow-up Wikipedia titles, or issues a targeted follow-up search and merges the new evidence back into the ranked results. It does not run in the default `KEENABLE_ENABLED=false` self-hosted configuration.
 
@@ -80,6 +80,7 @@ These rules apply to each URL. A batch never fails because one URL did.
 | 9 | Markdown, JSON, CSV/TSV, plain text, or untyped body that decodes as text | Kept as structured text (JSON pretty-printed; CSV/TSV rows preserved intact) | `ok` |
 | 10 | Images, other archives, other binaries | | `unsupported_content` |
 | 11 | HTML | Article-vs-page choice below | `ok` |
+| 11a | The browser is sent on to an address that robots.txt or the request's filters refuse | Stopped before Chrome requests it | `robots_disallowed` / `blocked` |
 | 12 | HTML with under 200 chars of text plus marks of a JavaScript app (empty app mount, `<noscript>` plea, heavy inline script, or many script tags) | Rendered if rendering is on, otherwise flagged | **`incomplete`** + browser hint |
 | 13 | HTML with under 200 chars of text and no such marks (short FAQ, example.com) | Short counts as complete | `ok` |
 
