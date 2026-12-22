@@ -590,7 +590,10 @@ class ReadMixin:
                             doc = await self.documents.parse(kind, resp.body)
                     except DocumentFailure as e:
                         if kind == "notebook" and e.kind == "malformed_content":  # JSON that only mentions notebook fields
-                            return self._doc(content.json_doc(resp.body, resp.headers.get("content-type", "")), resp, "native-json")
+                            await _claim_large(len(resp.body))
+                            doc = await asyncio.to_thread(content.json_doc, resp.body, resp.headers.get("content-type", ""))
+                            route.append({"step": "native json", "ms": ms(parse_start), "chars": len(doc["content"])})
+                            return self._doc(doc, resp, "native-json")
                         raise Failure(e.kind, f"the {kind} file could not be read: {e}") from None
                     del doc["read"], doc["stopped"]  # page counts, for PDFs
                     route.append({"step": kind, "ms": ms(parse_start), "chars": len(doc["content"])})
@@ -619,7 +622,9 @@ class ReadMixin:
                         ch = plea and content.is_challenge(resp.body, self.s.thin_chars)
                         d, st = self._html(html, resp.final_url, want=want)
                         n_chars = content.text_len(d.get("content") or "")
-                        js_shell = not ch and n_chars < self.s.thin_chars and (plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars))
+                        # Text recovered from the page's own data settles a passing plea, but not one in its heading.
+                        js_shell = not ch and (content.looks_blocked(resp.body, 0) if plea and n_chars >= self.s.thin_chars
+                                               else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars))
                         d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 

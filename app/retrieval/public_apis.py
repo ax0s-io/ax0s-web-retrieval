@@ -14,7 +14,7 @@ APIS = (
     (re.compile(r"https://api\.dblp\.org/v1/(?:search/(?:publ|author|venue|inst)/api(?=[?#]|$)|(?:rec|pid|streams|inst)/)", re.I), 1.0),
     (re.compile(r"https://pypi\.org/pypi/[^/?#]+(?:/[^/?#]+)?/json(?:[?#]|$)", re.I), 1.0),
 )
-DBLP = re.compile(r"https?://(?:www\.)?(?:api\.dblp\.org/v1|dblp\.org)/((?:search/(?:publ|author|venue|inst)/api\b|(?:rec|pid|streams|inst)/[^?#]+\.(?:xml|rdf|nt|ttl|bib|ris|rss)(?=[?#]|$))[^#]*)", re.I)
+DBLP = re.compile(r"https?://(?:www\.)?(?:api\.dblp\.org/v1|dblp\.org)/((?:search/(?:publ|author|venue|inst)/api(?=[?#]|$)|(?:rec|pid|streams|inst)/[^?#]+\.(?:xml|rdf|nt|ttl|bib|ris|rss)(?=[?#]|$))[^#]*)", re.I)
 
 
 def interval(url: str) -> float | None:
@@ -32,4 +32,4 @@ def dblp_url(url: str) -> str | None:
     target = f"https://api.dblp.org/v1/{m[1]}"
     if "app" not in parse_qs(urlsplit(url).query):
         target += f"{'&' if '?' in m[1] else '?'}app=ax0s-web-retrieval_0.2.1"
-    return None if target == url else target
+    return None if target == url or interval(target) is None else target

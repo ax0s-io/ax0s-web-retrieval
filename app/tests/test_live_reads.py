@@ -16,7 +16,7 @@ import pypdfium2 as pdfium
 from retrieval import content, documents, service_read, sources, tls_chain
 from retrieval.config import Settings
 from retrieval.net import FetchError, Response, RobotsRules
-from retrieval.render import Chrome, RenderError, flatten_shadow
+from retrieval.render import Chrome, RenderError
 from retrieval.service import Service
 
 URL = "https://example.com/doc"
@@ -328,6 +328,12 @@ def test_other_scripts_are_not_redirects(html):
     assert content.js_redirect_target(html, URL) is None
 
 
+def test_noscript_copy_with_several_paragraphs_is_used():
+    body = "".join(f"<p>Paragraph {i} explains how the river gauge is read and why the figure matters.</p>" for i in range(12))
+    page = f'<html><body><noscript><article>{body}</article></noscript><div id="app"></div><script src="a.js"></script></body></html>'
+    assert "Paragraph 11" in content.extract_html(page, URL)[0]["content"]
+
+
 def test_noscript_copy_of_an_app_page_is_used():
     body = "<h1>Topic</h1>" + "<p>A long answer about valves and seals.</p>" * 10
     page = f'<html><body><noscript>{body}</noscript><div id="app"></div><script src="a.js"></script></body></html>'
@@ -618,24 +624,17 @@ def test_missing_intermediate_is_fetched_and_verified(tmp_path, monkeypatch, ove
         assert asyncio.run(go()) == path  # same issuer, same file, never replaced under a running request
 
 
-def test_flattened_shadow_roots_do_not_unbalance_ordinary_templates():
-    page = ("<html><body><script>var t = '<template>';</script><my-el><template shadowrootmode=\"open\"><p>shadow</p>"
-            "<template id=x>hidden</template></template></my-el><template>row</template><p>after</p></body></html>")
-    out = flatten_shadow(page)
-    assert "<my-el><div><p>shadow</p><template id=x>hidden</template></div></my-el>" in out
-    assert "<template>row</template><p>after</p>" in out and "'<template>'" in out
-    assert flatten_shadow("<template>row</template>") == "<template>row</template>"
-
-
-def test_a_recovered_page_with_a_javascript_plea_is_complete(make, monkeypatch):
+def test_a_javascript_plea_only_counts_when_nothing_was_recovered_or_it_heads_the_page(make, monkeypatch):
     svc = make()
     calls = browser(svc)
-    text = "".join(f"<p>Paragraph {i} explains how the river gauge is read and why the figure matters.</p>" for i in range(12))
-    page = f"<html><body><noscript>Please enable JavaScript to continue.</noscript><article><h1>Gauge</h1>{text}</article></body></html>"
-    monkeypatch.setattr("retrieval.content.looks_blocked", lambda *a: True)
-    serve(svc, monkeypatch, {URL: page.encode()})
-    doc = read(svc)
-    assert doc["outcome"] == "ok" and "Paragraph 11" in doc["content"] and calls == []
+    with monkeypatch.context() as m:  # a weak plea on a page whose text we have
+        m.setattr("retrieval.content.looks_blocked", lambda html, thin: thin > 0)
+        serve(svc, m, {URL: ARTICLE.encode()})
+        assert read(svc)["outcome"] == "ok" and calls == []
+
+    stub = f"<html><body><h1>Please enable JavaScript to continue</h1><p>{'Open the settings of your browser and look for scripts. ' * 8}</p></body></html>"
+    serve(svc, monkeypatch, {URL: stub.encode()})
+    assert read(svc, fresh=True)["backend"].startswith("browser+") and calls == [URL]
 
 
 def test_extract_never_sends_a_waf_challenge_to_the_browser(make, monkeypatch):

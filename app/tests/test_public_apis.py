@@ -69,6 +69,9 @@ def test_api_calls_use_our_name_and_pace_and_take_no_for_an_answer(status):
     ("http://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1"),
     ("https://dblp.org/rec/conf/semweb/AuerBKLCI07.html", None),
     ("https://dblp.org/pid/g/JimGray", None),
+    ("https://dblp.org/search/publ/api/other", None),
+    ("https://dblp.org/search/publ/api.html", None),
+    ("https://dblp.org/rec/../lookup/x.xml", None),
 ])
 def test_dblp_exports_go_to_the_api_server(url, target):
     rewritten = sources.rewrite_url(url)
