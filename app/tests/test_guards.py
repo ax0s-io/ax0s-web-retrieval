@@ -205,3 +205,20 @@ def test_a_redirect_within_a_site_does_not_fetch_robots_again(web, svc, where):
     s = svc()
     assert s.get(SITE + "/go")["outcome"] == "ok" and web.hits["/robots.txt"] == 1
     assert s.get(SITE + "/bad")["error"]["kind"] == "robots_disallowed"
+
+
+def test_a_leftover_crawl4ai_setting_is_reported(tmp_path):
+    import asyncio
+
+    from retrieval.config import Settings
+    from retrieval.service import Service
+
+    async def note(**settings):
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="", searxng_url="http://127.0.0.1:9", **settings))
+        try:
+            return (await svc.health())["backends"]["browser"]["note"]
+        finally:
+            await svc.close()
+
+    assert "BROWSER_URL" in asyncio.run(note(crawl4ai_url="http://crawl4ai:11235"))
+    assert "BROWSER_URL" not in asyncio.run(note())

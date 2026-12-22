@@ -21,7 +21,7 @@ from .content_detection import (
     CHALLENGE, CHALLENGE_TEXT, CHALLENGE_HEADING, CHALLENGE_TITLE, CHALLENGE_STRONG_B, CHALLENGE_STRONG_S,
     CHALLENGE_PAIRS_B, CHALLENGE_PAIRS_S, CHALLENGE_HIDDEN, CHALLENGE_SCAN_BYTES, _feed_challenge_prefix,
     _ChallengeSample, _ChallengeFound, _ChallengePage, _has_challenge_hint, looks_blocked, META_REFRESH,
-    META_CONTENT, meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
+    meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
     js_redirect_target, is_challenge, _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
 )
 from .content_embedded import (

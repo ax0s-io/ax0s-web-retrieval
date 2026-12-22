@@ -14,6 +14,7 @@ class Settings:
     # Optional browser rendering (the compose `render` profile): the DevTools address of a headless
     # Chromium. Empty = off: pages that need JavaScript come back `incomplete`, for the agent's own browser.
     browser_url: str = ""
+    crawl4ai_url: str = ""  # replaced by browser_url; read only to say so
     # Optional: when a page is gone or its host is down, read the Internet Archive's latest copy and
     # say so. Off by default because it tells archive.org which dead URLs are being read.
     archive_fallback: bool = False

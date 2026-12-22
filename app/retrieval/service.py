@@ -24,7 +24,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .keenable import KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .documents import Documents
-from .render import Chrome, RenderError
+from .render import OLD_BROWSER, Chrome, RenderError
 from .response_budget import cap_passages, focus_of
 from .search import (
     CODE_QUERY, DDGSearch, SITE_OP, SITE_URL_RE, SearchError, SearXNG, SiteScope, is_query_echo_spam,
@@ -140,7 +140,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         self.keenable = KeenableSearch(s)
         self.ddgs = DDGSearch(s)
         self.documents = Documents()
-        self.renderer = Chrome(s, self.internal) if s.browser_url else None
+        self.renderer = Chrome(s, self.internal, self.fetcher) if s.browser_url else None
         self.recent: deque[dict] = deque(maxlen=500)
         self.counts: Counter = Counter()
         self.backend_ms: Counter = Counter()
@@ -196,7 +196,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             probes.append(self._probe_browser())
         backends = dict(await asyncio.gather(*probes))
         if not self.renderer:
-            backends["browser"] = {"ok": True, "enabled": False, "note": "optional render profile is off"}
+            backends["browser"] = {"ok": True, "enabled": False, "note": OLD_BROWSER if self.s.crawl4ai_url.strip()
+                                   else "optional render profile is off"}
         backends["ddgs"] = {"ok": True, "role": "news dates and news fallback; not probed", "news": self.ddgs.news_backends}
         return {"ok": all(v["ok"] for v in backends.values()), "backends": backends}
 

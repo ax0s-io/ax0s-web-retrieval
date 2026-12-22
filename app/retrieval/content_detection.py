@@ -181,21 +181,18 @@ def is_challenge(html: bytes | str, thin: int = 200) -> bool:
     return bool(BOT_CHECK.search(" ".join(tree.xpath("//text()[not(parent::script or parent::style)]"))))
 
 
-META_REFRESH = re.compile(r"<meta\b[^>]*\bhttp-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", re.I)
-META_CONTENT = re.compile(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
+META_REFRESH = re.compile(r"<meta\b[^<>]*\bhttp-equiv\s*=\s*['\"]?refresh", re.I)
+# Where markup or a script is only shown, or kept for later: a browser would not act on it.
+INERT = "ancestor::template or ancestor::textarea or ancestor::title or ancestor::xmp or ancestor::iframe or ancestor::noembed or ancestor::noframes"
 
 
 def meta_refresh_target(html: str, base_url: str) -> str | None:
     """Target URL of an instant `<meta http-equiv="refresh" content="0..5; url=...">` redirect."""
-    if len(html) > 100_000:
+    if len(html) > 100_000 or not META_REFRESH.search(html) or (tree := parse_tree(html)) is None:
         return None
-    m = META_REFRESH.search(html)
-    if not m:
-        return None
-    cm = META_CONTENT.search(m.group(0))
-    if not cm:
-        return None
-    val = (cm.group(1) or cm.group(2) or cm.group(3) or "").strip()
+    # One in <noscript> counts: it is written for clients like this one.
+    metas = tree.xpath(f"//meta[translate(normalize-space(@http-equiv),'REFSH','refsh')='refresh' and not({INERT})]")
+    val = (metas[0].get("content") or "").strip() if metas else ""
     head, sep, rest = re.split(r"([;,])", val, maxsplit=1) if (";" in val or "," in val) else (val, "", "")
     try:
         delay = float(head.strip())
@@ -210,19 +207,35 @@ def meta_refresh_target(html: str, base_url: str) -> str | None:
     return None if target == base_url else target
 
 
-JS_REDIRECT = re.compile(
-    r"""(?<![\w.$])(?:(?:window|document|self|top)\s*\.\s*)?location(?:\.href)?\s*"""
-    r"""(?:=|\.(?:replace|assign)\s*\()\s*(["'])([^"'\\\s<>]{1,2000})\1\s*(?=[;)}<]|$)""", re.M)
+JS_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|//[^\n]*|/\*[\s\S]*?\*/|<!--[^\n]*|-->[^\n]*""")
+JS_GO = re.compile(
+    r"""(?<![\w.$])(?:(?:window|document|self|top)\s*\.\s*)?location(?:\s*\.\s*href)?\s*"""
+    r"""(?:=\s*(["'])([^"'\\\s<>]{1,2000})\1|\.\s*(?:replace|assign)\s*\(\s*(["'])([^"'\\\s<>]{1,2000})\3\s*\))""")
+JS_IGNORED = re.compile(r"""[\s;]+|(["'])use strict\1|\bwindow\s*\.\s*opener\s*=\s*null""")
+# What is left of a script that only redirects, with each redirect as @: at once, on load or from a timer.
+JS_STUB = re.compile(
+    r"""@+|(?:window\.)?onload=FN|(?:window\.)?setTimeout\(FN(?:,\d+)?\)|\(FN\)\(\)|\(FN\(\)\)"""
+    r"""|(?:document|window)\.addEventListener\((["'])(?:DOMContentLoaded|load)\1,FN\)""".replace(
+        "FN", r"(?:function\w*\(\)\{@+\}|\(\)=>(?:@|\{@+\}))"))
 
 
 def js_redirect_target(html: str, base_url: str) -> str | None:
     """Target of a stub page whose only job is one literal `location = "..."`.
 
-    Scripts that also set a cookie or compute the address are gates or apps, not redirects."""
-    if len(html) > 4096 or "cookie" in html.lower():
+    Scripts that also set a cookie or compute the address are gates or apps, not redirects, and code
+    shown in the page or left in a comment never runs."""
+    if len(html) > 4096 or "location" not in html or "cookie" in html.lower() or (tree := parse_tree(html)) is None:
         return None
-    targets = {m[2] for m in JS_REDIRECT.finditer(html)}
-    if len(targets) != 1 or len(re.sub(r"<script[\s\S]*?</script>|<[^>]+>|\s+", "", html)) > 100:
+    if len("".join("".join(tree.xpath("//text()[not(ancestor::script or ancestor::style)]")).split())) > 100:
+        return None
+    scripts = [s.text or "" for s in tree.xpath(f"//script[not(@src) and not(ancestor::noscript or {INERT})]")
+               if (s.get("type") or "text/javascript").strip().lower() in ("text/javascript", "application/javascript", "module")]
+    targets = set()
+    for script in scripts:
+        code = JS_COMMENT.sub(lambda m: m[1] or " ", script)
+        if JS_STUB.fullmatch(JS_IGNORED.sub("", JS_GO.sub("@", code))):
+            targets.update(m[2] or m[4] for m in JS_GO.finditer(code))
+    if len(targets) != 1:
         return None
     target = urljoin(base_url, targets.pop())
     return target if target != base_url and target.startswith(("http://", "https://")) else None

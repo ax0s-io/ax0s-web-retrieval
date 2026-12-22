@@ -2,45 +2,69 @@
 protocol. Each page gets its own throwaway profile, and every request goes through Smokescreen.
 
 It runs a page's own JavaScript and nothing else: no stealth patches, no simulated input and no
-challenge solving. Pages that refused the plain request are never sent here."""
+challenge solving. Pages that refused the plain request are never sent here.
+
+Chrome is held to the rules the gateway follows: every document it wants, whether from a redirect, a
+script or an iframe, waits until robots.txt and the request's filters allow it. The final URL, status
+and cache policy come from Chrome's network layer, never from anything the page can write."""
 
 import asyncio
 import ipaddress
 import itertools
 import json
 import socket
-from urllib.parse import urlsplit
+from contextlib import suppress
+from urllib.parse import urldefrag, urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from . import public_apis
 from .config import Settings
+from .net import Fetcher, FetchError, _destination_blocked
+from .service_common import Failure
+from .urls import URLRejected, normalize
 
+OLD_BROWSER = ("CRAWL4AI_URL is set but no longer used, so JavaScript pages are not rendered; set COMPOSE_PROFILES=render "
+               "and BROWSER_URL=http://chrome:9222 instead, and remove CRAWL4AI_URL")
 SETTLE = 0.75  # seconds the visible text must stay unchanged before the page counts as finished
 QUIET = 4.0  # seconds to keep waiting for a page that still shows almost nothing
 SKIP_TYPES = ("Image", "Media", "Font")
-TEXT_LEN = "document.readyState + ' ' + (document.body ? document.body.innerText.length : 0)"
+# These run in an isolated world: the page's scripts can't reach their globals. Elements can still
+# shadow properties (<form name="body">), so each is read through its prototype's getter.
+GETTER = "const get = (type, name) => { const g = Object.getOwnPropertyDescriptor(type.prototype, name).get; return o => g.call(o); };"
+STATE = f"""(() => {{
+  {GETTER}
+  const body = get(Document, 'body')(document);
+  return [get(Document, 'readyState')(document), body ? get(HTMLElement, 'innerText')(body).length : 0];
+}})()"""
 # Open shadow roots are part of what a visitor reads but not of outerHTML. A page that has any is copied
 # into a document that runs no scripts, with each root as an ordinary <div>.
-SERIALIZE = """(() => {
+SERIALIZE = f"""(limit => {{
+  {GETTER}
+  const root = get(Document, 'documentElement')(document), outer = get(Element, 'outerHTML');
+  const children = get(Node, 'childNodes'), shadow = get(Element, 'shadowRoot');
+  const add = (parent, child) => Node.prototype.appendChild.call(parent, child);
   const inert = document.implementation.createHTMLDocument('');
   let shadows = 0;
-  const copy = n => {
-    const c = inert.importNode(n, false);
-    if (n.shadowRoot instanceof ShadowRoot) {
+  const copy = n => {{
+    const c = inert.importNode(n, false), inside = n instanceof Element && shadow(n);
+    if (inside) {{
       shadows++;
-      c.append(inert.createElement('div'));
-      for (const k of n.shadowRoot.childNodes) c.firstChild.append(copy(k));
-    }
-    for (const k of n.childNodes) c.append(copy(k));
+      const holder = add(c, inert.createElement('div'));
+      for (const k of children(inside)) add(holder, copy(k));
+    }}
+    for (const k of children(n)) add(c, copy(k));
     return c;
-  };
+  }};
   let html;
-  try { html = copy(document.documentElement).outerHTML; } catch {}
-  if (!shadows || !html) html = document.documentElement.outerHTML;
-  return JSON.stringify({html, url: location.href, title: document.title});
-})()"""
+  try {{ html = outer(copy(root)); }} catch {{}}
+  if (!shadows || !html) html = outer(root);
+  html = html.toWellFormed();
+  const bytes = new TextEncoder().encode(html).length;
+  return {{bytes, html: bytes > limit ? '' : html, title: get(Document, 'title')(document).slice(0, 2000).toWellFormed()}};
+}})"""
 
 
 class RenderError(Exception):
@@ -50,29 +74,46 @@ class RenderError(Exception):
 
 
 class Page:
-    """One CDP session. Replies are matched by id; the only event kept is the document status."""
+    """One DevTools connection and the tab it drives. Replies are matched by id."""
 
-    def __init__(self, ws):
-        self.ws, self.ids, self.waiting = ws, itertools.count(1), {}
-        self.session = self.status = self.frame = None
-        self.reader = asyncio.create_task(self._read())
+    def __init__(self, ws, check):
+        self.ws, self.check = ws, check  # check(url) raises Failure for a document we must not request
+        self.ids, self.waiting, self.tasks = itertools.count(1), {}, set()
+        self.session = self.frame = None
+        self.refused: Failure | None = None  # why the tab itself was stopped from going somewhere
+        self.responses: dict[str, dict] = {}  # document (loader) id -> the response it came from
+        self._spawn(self._read())
+
+    def _spawn(self, work):
+        async def run():
+            with suppress(RenderError, WebSocketException):  # the target or the browser has gone
+                await work
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def close(self):
+        for task in self.tasks:
+            task.cancel()
 
     async def _read(self):
         error = RenderError("the browser closed the connection")
         try:
             async for raw in self.ws:
                 m = json.loads(raw)
+                p, session = m.get("params"), m.get("sessionId")
                 if (fut := self.waiting.pop(m.get("id"), None)) and not fut.done():
                     if "error" in m:
                         fut.set_exception(RenderError(f"browser: {m['error'].get('message', '')[:160]}"))
                     else:
                         fut.set_result(m.get("result") or {})
                 elif m.get("method") == "Network.responseReceived":
-                    p = m["params"]
                     if p.get("type") == "Document" and p.get("frameId") == self.frame:
-                        self.status = p["response"]["status"]
+                        self.responses[p["loaderId"]] = p["response"]
                 elif m.get("method") == "Fetch.requestPaused":
-                    await self._post("Fetch.failRequest", requestId=m["params"]["requestId"], errorReason="BlockedByClient")
+                    self._spawn(self._decide(session, p))
+                elif m.get("method") == "Target.attachedToTarget" and session:  # not our own tab
+                    self._spawn(self._attached(p))
         except WebSocketException as e:
             error = RenderError(f"browser connection failed: {type(e).__name__}")
         finally:
@@ -80,28 +121,84 @@ class Page:
                 if not fut.done():
                     fut.set_exception(error)
 
-    async def _post(self, method: str, reply: asyncio.Future | None = None, **params):
+    async def _post(self, method: str, session: str | None, reply: asyncio.Future | None = None, **params):
         n = next(self.ids)
         if reply:
             self.waiting[n] = reply
-        await self.ws.send(json.dumps({"id": n, "method": method, "params": params,
-                                       **({"sessionId": self.session} if self.session else {})}))
+        await self.ws.send(json.dumps({"id": n, "method": method, "params": params, **({"sessionId": session} if session else {})}))
 
-    async def call(self, method: str, **params) -> dict:
+    async def call(self, method: str, session: str | None = None, **params) -> dict:
         fut = asyncio.get_running_loop().create_future()
-        await self._post(method, fut, **params)
+        await self._post(method, session or self.session, fut, **params)
         return await fut
 
-    async def eval(self, expression: str):
-        r = await self.call("Runtime.evaluate", expression=expression, returnByValue=True)
-        return (r.get("result") or {}).get("value")
+    async def guard(self, session: str):
+        """Pause every document request in this tab or iframe, and drop what a reader doesn't need."""
+        # A service worker would answer navigations itself, out of sight.
+        await self.call("Network.setBypassServiceWorker", session, bypass=True)
+        await self.call("Fetch.enable", session, patterns=[{"resourceType": t} for t in ("Document", "Fetch", *SKIP_TYPES)])
+        await self.call("Target.setAutoAttach", session, autoAttach=True, waitForDebuggerOnStart=True, flatten=True)
+
+    async def _attached(self, p: dict):
+        """Iframes from other sites, and workers, are targets of their own. Chrome holds each until we let it run."""
+        if p["targetInfo"]["type"] == "iframe":
+            await self.guard(p["sessionId"])
+        await self._post("Runtime.runIfWaitingForDebugger", p["sessionId"])
+
+    async def _decide(self, session: str, p: dict):
+        """Nothing has been sent for this request yet."""
+        url, kind, refusal = p["request"]["url"], p["resourceType"], None
+        allowed = kind not in SKIP_TYPES
+        if kind == "Document":
+            try:
+                if url.startswith(("http://", "https://")):
+                    await self.check(url)
+            except Failure as e:
+                allowed, refusal = False, e
+        elif any(k.lower() == "sec-purpose" for k in p["request"]["headers"]):
+            allowed = False  # <link rel="prefetch">: some other page, in case a visitor goes there
+        if allowed:
+            return await self._post("Fetch.continueRequest", session, requestId=p["requestId"])
+        await self._post("Fetch.failRequest", session, requestId=p["requestId"], errorReason="BlockedByClient")
+        if refusal and p["frameId"] == self.frame:
+            self.refused = self.refused or refusal
+
+    async def _loader(self) -> str:
+        return (await self.call("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]
+
+    async def read(self, expression: str) -> tuple[str, object] | None:
+        """(document id, value) from a world of our own, or None if the document changed meanwhile."""
+        loader = await self._loader()
+        try:
+            world = await self.call("Page.createIsolatedWorld", frameId=self.frame, worldName="reader")
+            r = await self.call("Runtime.evaluate", expression=expression, contextId=world["executionContextId"], returnByValue=True)
+        except RenderError:
+            return None
+        return (loader, r["result"].get("value")) if await self._loader() == loader else None
 
 
 class Chrome:
-    def __init__(self, s: Settings, client: httpx.AsyncClient):
+    def __init__(self, s: Settings, client: httpx.AsyncClient, fetcher: Fetcher):
         self.s = s
         self.client = client
+        self.fetcher = fetcher
         self.sem = asyncio.Semaphore(s.render_concurrency)
+
+    async def check(self, url: str) -> None:
+        """The gateway's own rules for a page, applied before Chrome requests one."""
+        try:
+            normalize(url, redirect=True)
+            if (blocked := _destination_blocked.get()) and blocked(url):
+                raise Failure("blocked", "excluded destination")
+            if public_apis.interval(url):  # the browser wouldn't send our name or keep the API's pace
+                raise Failure("unsupported_content", "this is a data API, not a page")
+            allowed = await self.fetcher.robots_allows(url)
+        except URLRejected as e:
+            raise Failure("blocked", str(e)) from None
+        except FetchError as e:
+            raise Failure.of(e) from None
+        if not allowed:
+            raise Failure("robots_disallowed", "the site's robots.txt disallows this URL")
 
     async def endpoint(self) -> str:
         """DevTools only answers a Host header that is an IP address or localhost."""
@@ -116,13 +213,18 @@ class Chrome:
         return f"ws://{base}{urlsplit(v['webSocketDebuggerUrl']).path}"
 
     async def render(self, url: str) -> dict:
-        """{final_url, status, html, title} after the page's scripts have run."""
+        """{final_url, status, cache_control, html, title} after the page's scripts have run. Raises Failure
+        if the page led somewhere the gateway doesn't go."""
         async with self.sem:
             try:
                 async with asyncio.timeout(self.s.render_timeout):
                     ws_url = await self.endpoint()
                     async with connect(ws_url, max_size=self.s.max_bytes * 2, proxy=None, open_timeout=5, close_timeout=1) as ws:
-                        return await self._load(Page(ws), url)
+                        page = Page(ws, self.check)
+                        try:
+                            return await self._load(page, url)
+                        finally:
+                            page.close()
             except TimeoutError:
                 raise RenderError("the browser timed out", kind="timeout") from None
             except (httpx.HTTPError, OSError, ValueError, KeyError, WebSocketException) as e:
@@ -132,13 +234,14 @@ class Chrome:
         # Closing the connection disposes of the context and everything the page stored.
         context = (await page.call("Target.createBrowserContext", disposeOnDetach=True))["browserContextId"]
         await page.call("Browser.setDownloadBehavior", behavior="deny", browserContextId=context)
-        target = (await page.call("Target.createTarget", url="about:blank", browserContextId=context))["targetId"]
-        page.frame = target
-        page.session = (await page.call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
+        page.frame = (await page.call("Target.createTarget", url="about:blank", browserContextId=context))["targetId"]
+        page.session = (await page.call("Target.attachToTarget", targetId=page.frame, flatten=True))["sessionId"]
         await page.call("Network.enable")
         await page.call("Emulation.setDeviceMetricsOverride", width=1280, height=4000, deviceScaleFactor=1, mobile=False)
-        await page.call("Fetch.enable", patterns=[{"resourceType": t} for t in SKIP_TYPES])
+        await page.guard(page.session)
         nav = await page.call("Page.navigate", url=url)
+        if page.refused:
+            raise page.refused
         if nav.get("isDownload"):
             raise RenderError("the page is a file download", kind="unsupported")
         if err := nav.get("errorText"):
@@ -148,16 +251,29 @@ class Chrome:
         last, budget = None, max(8.0, self.s.render_timeout / 4)
         while True:
             await asyncio.sleep(0.25)
-            state, _, n = (await page.eval(TEXT_LEN) or "loading  0").partition(" ")
-            now, size = loop.time(), int(n or 0)
-            if size != last:
-                last, changed = size, now
-            quiet = SETTLE if size >= self.s.thin_chars else QUIET
-            if (state != "loading" and now - changed >= quiet) or now - start > budget:
-                break
-        out = json.loads(await page.eval(SERIALIZE) or "{}")
-        if not out:
+            seen, now, settled = await page.read(STATE), loop.time(), False
+            if page.refused:
+                raise page.refused
+            if seen:
+                state, size = seen[1]
+                if size != last:
+                    last, changed = size, now
+                settled = state != "loading" and now - changed >= (SETTLE if size >= self.s.thin_chars else QUIET)
+            late = now - start > budget
+            if (settled or late) and (seen := await page.read(f"{SERIALIZE}({self.s.max_bytes})")):
+                return self._result(page.responses.get(seen[0]), seen[1])
+            if late:
+                raise RenderError("the page kept moving to other addresses", kind="timeout")
+
+    @staticmethod
+    def _result(response: dict | None, copy) -> dict:
+        """What was read, joined to the response Chrome says that same document came from."""
+        if not response or not response["url"].startswith(("http://", "https://")):
+            raise RenderError("the browser reported no response for the page it showed", kind="network")
+        if not (isinstance(copy, dict) and isinstance(copy.get("html"), str) and isinstance(copy.get("title"), str)):
             raise RenderError("the browser returned no page")
-        if not out["url"].startswith(("http://", "https://")):
-            raise RenderError("the page did not load", kind="network")
-        return {"final_url": out["url"], "status": page.status or 200, "html": out["html"], "title": out["title"]}
+        if not copy["html"]:
+            raise RenderError(f"the rendered page is {copy.get('bytes')} bytes, over the cap", kind="too_large")
+        headers = {k.lower(): v for k, v in (response.get("headers") or {}).items()}
+        return {"final_url": urldefrag(response["url"]).url, "status": response["status"],
+                "cache_control": headers.get("cache-control", "").lower(), "html": copy["html"], "title": copy["title"]}

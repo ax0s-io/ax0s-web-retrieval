@@ -1,6 +1,7 @@
 """Live-read recovery: document formats, redirects, certificate chains, stand-ins and the browser. No network."""
 
 import asyncio
+import contextlib
 import datetime
 import io
 import json
@@ -18,6 +19,7 @@ from retrieval.config import Settings
 from retrieval.net import FetchError, Response, RobotsRules
 from retrieval.render import Chrome, RenderError
 from retrieval.service import Service
+from retrieval.service_common import Failure
 
 URL = "https://example.com/doc"
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
@@ -323,9 +325,28 @@ def test_literal_script_redirect_is_followed(make, monkeypatch):
     '<script>if (a) location="/a"; else location="/b"</script>',  # a choice
     '<script>foo.location = "/x"</script>',
     '<p>' + "Real words on a page. " * 10 + '</p><script>location="/x"</script>',
+    '<h1>Tip</h1><pre>location.href = "/x";</pre>',  # shown, not run
+    '<!-- <script>location="/x"</script> --><p>Old notes</p>',
+    '<script>// location = "/x"\nstart()</script>',
 ])
 def test_other_scripts_are_not_redirects(html):
     assert content.js_redirect_target(html, URL) is None
+
+
+@pytest.mark.parametrize("html", [
+    '<script>window.onload=function(){window.location.href="/new"}</script>',
+    '<script>\n<!--\nlocation.replace("/new"); // go\n//-->\n</script><p>Redirecting...</p>',
+    '<script>setTimeout(() => { top.location = "/new" }, 0)</script>',
+])
+def test_stub_pages_still_redirect(html):
+    assert content.js_redirect_target(html, URL) == "https://example.com/new"
+
+
+def test_a_refresh_tag_counts_only_as_markup():
+    tag = '<meta http-equiv="refresh" content="0; url=/new">'
+    assert content.meta_refresh_target(f"<noscript>{tag}</noscript>", URL) == "https://example.com/new"
+    for shown in (f"<!-- {tag} --><p>x</p>", f"<textarea>{tag}</textarea>", f"<script>s = '{tag}'</script><p>x</p>"):
+        assert content.meta_refresh_target(shown, URL) is None
 
 
 def test_noscript_copy_with_several_paragraphs_is_used():
@@ -458,6 +479,22 @@ def test_archive_is_not_told_about_urls_with_a_query(make, monkeypatch, url):
     assert read(svc, url)["outcome"] == "failed" and seen == [url]
 
 
+def test_a_repo_with_only_pull_requests_in_view_is_not_said_to_have_no_issues(monkeypatch):
+    pages = []
+
+    async def api(fetcher, url, label):
+        pages.append(url)
+        return [{"number": n, "title": "T", "html_url": "u", "pull_request": {}} for n in range(100 if full else 5)]
+
+    monkeypatch.setattr(sources, "_json_api", api)
+    full = True
+    doc = asyncio.run(sources.github_list(None, "o", "r", "issues", "", ""))
+    assert doc["incomplete"] and "No open issues" not in doc["content"] and len(pages) == 3
+    full = False
+    doc = asyncio.run(sources.github_list(None, "o", "r", "issues", "", ""))
+    assert "No open issues." in doc["content"] and "incomplete" not in doc
+
+
 # ---- the browser -----------------------------------------------------------------------------------
 
 
@@ -513,47 +550,102 @@ def test_browser_redirect_target_is_checked_against_robots(make, monkeypatch):
     assert read(svc)["error"]["kind"] == "robots_disallowed"
 
 
-def test_browser_is_driven_over_devtools():
-    """A scripted DevTools endpoint: fresh context, images blocked, no downloads, the settled page returned."""
+def test_a_rendered_page_marked_no_store_is_kept_nowhere(make, monkeypatch):
+    svc = make()
+    calls = []
+
+    async def render(url):
+        calls.append(url)
+        return {"html": ARTICLE, "title": "T", "status": 200, "final_url": url, "cache_control": "no-store"}
+
+    svc.renderer = SimpleNamespace(render=render)
+    serve(svc, monkeypatch, {URL: SHELL.encode()})
+    for _ in range(2):
+        assert read(svc, render="always")["outcome"] == "ok"
+        assert asyncio.run(svc.extract(URL, fields={"h": "h1::text"}, render="always"))["outcome"] == "ok"
+    assert len(calls) == 4
+
+
+def devtools_browser(script, refuse=""):
+    """Render URL against a scripted DevTools endpoint. `script(method, params)` gives (events, result)."""
     from websockets.asyncio.server import serve as ws_serve
+    from websockets.exceptions import ConnectionClosed
 
     sent = []
+    replies = {"Target.createBrowserContext": {"browserContextId": "C"}, "Target.createTarget": {"targetId": "T"},
+               "Target.attachToTarget": {"sessionId": "S"}, "Page.createIsolatedWorld": {"executionContextId": 7}}
 
     async def devtools(ws):
         async for raw in ws:
             m = json.loads(raw)
-            sent.append(m["method"])
-            result = {}
-            if m["method"] == "Target.createBrowserContext":
-                result = {"browserContextId": "C"}
-            elif m["method"] == "Target.createTarget":
-                assert m["params"]["browserContextId"] == "C"
-                result = {"targetId": "T"}
-            elif m["method"] == "Target.attachToTarget":
-                result = {"sessionId": "S"}
-            elif m["method"] == "Page.navigate":
-                await ws.send(json.dumps({"method": "Fetch.requestPaused", "params": {"requestId": "img"}}))
-                await ws.send(json.dumps({"method": "Network.responseReceived", "params": {"type": "Document", "frameId": "T", "response": {"status": 203}}}))
-                if "refused" in m["params"]["url"]:
-                    result = {"errorText": "net::ERR_TUNNEL_CONNECTION_FAILED"}
-            elif m["method"] == "Runtime.evaluate":
-                value = "complete 900" if m["params"]["expression"].startswith("document.readyState") else json.dumps({"html": "<p>hi</p>", "url": URL, "title": "T"})
-                result = {"result": {"value": value}}
-            await ws.send(json.dumps({"id": m["id"], "result": result}))
+            sent.append((m["method"], m["params"]))
+            events, result = script(m["method"], m["params"])
+            with contextlib.suppress(ConnectionClosed):  # keep reading what was sent before a close
+                for method, params in events:
+                    await ws.send(json.dumps({"method": method, "params": params, "sessionId": "S"}))
+                await ws.send(json.dumps({"id": m["id"], "result": result or replies.get(m["method"], {})}))
+
+    async def allows(url):
+        return not refuse or refuse not in url
 
     async def go():
         async with ws_serve(devtools, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             client = SimpleNamespace(get=lambda *a, **k: asyncio.sleep(0, SimpleNamespace(json=lambda: {"webSocketDebuggerUrl": f"ws://x:{port}/devtools/browser/1"})))
-            chrome = Chrome(Settings(browser_url=f"http://127.0.0.1:{port}"), client)
-            out = await chrome.render(URL)
-            with pytest.raises(RenderError, match="ERR_TUNNEL"):
-                await chrome.render("https://refused.example/")
-            return out
+            chrome = Chrome(Settings(browser_url=f"http://127.0.0.1:{port}"), client, SimpleNamespace(robots_allows=allows))
+            try:
+                return await chrome.render(URL)
+            except (RenderError, Failure) as e:
+                return e
 
-    assert asyncio.run(go()) == {"final_url": URL, "status": 203, "html": "<p>hi</p>", "title": "T"}
-    assert "Fetch.failRequest" in sent and "Browser.setDownloadBehavior" in sent
-    assert not any(m.startswith("Input.") or m == "Page.addScriptToEvaluateOnNewDocument" for m in sent)
+    return asyncio.run(go()), sent
+
+
+def paused(url, kind="Document"):
+    return "Fetch.requestPaused", {"requestId": url, "resourceType": kind, "frameId": "T", "request": {"url": url, "headers": {}}}
+
+
+def a_page(events, shown="L1"):
+    """A tab that sends `events` on navigation and then shows document `shown`."""
+    def script(method, params):
+        if method == "Page.navigate":
+            return events, None
+        if method == "Page.getFrameTree":
+            return [], {"frameTree": {"frame": {"loaderId": shown}}}
+        if method == "Runtime.evaluate":
+            assert params["contextId"] == 7  # never the page's own world
+            value = {"html": "<p>hi</p>", "title": "T"} if "outerHTML" in params["expression"] else ["complete", 900]
+            return [], {"result": {"value": value}}
+        return [], None
+    return script
+
+
+def response(url, loader, status=203):
+    return "Network.responseReceived", {"type": "Document", "frameId": "T", "loaderId": loader,
+                                        "response": {"url": url, "status": status, "headers": {"Cache-Control": "No-Store"}}}
+
+
+def test_browser_is_driven_over_devtools():
+    """Fresh context, images blocked, no downloads, and the document that was read keeps its own address and status."""
+    events = [paused(URL), paused("https://example.com/a.png", "Image"), response(URL, "L1"), response("https://example.com/b", "L2", 200)]
+    out, calls = devtools_browser(a_page(events))
+    assert out == {"final_url": URL, "status": 203, "cache_control": "no-store", "html": "<p>hi</p>", "title": "T"}
+    assert ("Fetch.failRequest", {"requestId": "https://example.com/a.png", "errorReason": "BlockedByClient"}) in calls
+    methods = [m for m, _ in calls]
+    assert "Browser.setDownloadBehavior" in methods
+    assert not any(m.startswith("Input.") or m == "Page.addScriptToEvaluateOnNewDocument" for m in methods)
+    out, _ = devtools_browser(a_page(events, shown="L3"))  # a document Chrome reported no response for
+    assert isinstance(out, RenderError)
+    out, _ = devtools_browser(lambda method, params: ([], {"errorText": "net::ERR_TUNNEL_CONNECTION_FAILED"} if method == "Page.navigate" else None))
+    assert isinstance(out, RenderError) and "ERR_TUNNEL" in str(out)
+
+
+def test_browser_asks_before_it_requests_another_document():
+    hop = "https://example.com/private"
+    out, calls = devtools_browser(a_page([paused(URL), paused(hop), response(URL, "L1")]), refuse="private")
+    assert isinstance(out, Failure) and out.kind == "robots_disallowed"
+    assert [p["requestId"] for m, p in calls if m == "Fetch.continueRequest"] == [URL]
+    assert [p["requestId"] for m, p in calls if m == "Fetch.failRequest"] == [hop]
 
 
 # ---- incomplete certificate chains -----------------------------------------------------------------
