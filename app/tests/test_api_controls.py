@@ -12,6 +12,7 @@ from retrieval.config import Settings
 from retrieval.response_budget import bounded
 from retrieval.search import SearXNG, result
 from retrieval.service import BadRequest, Service, _excluded_source
+from retrieval.service_common import SourcePolicy
 
 
 def make(tmp_path, keyed=False):
@@ -276,3 +277,33 @@ def test_successful_last_credit_keeps_rows_without_rescue(monkeypatch):
             await engine.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("url, dropped", [
+    ("https://docs.python.org/3/search.html?q=asyncio.Task", False),
+    ("https://docs.python.org/issues?q=is%3Aissue+3.13", False),
+    ("https://docs.python.org/?url=https://outside.org/", True),
+    ("https://r.jina.ai/outside.org/page", True),
+    ("https://outside.org/?q=docs.python.org", True),
+])
+def test_dotted_search_text_stays_inside_the_allowed_set(url, dropped):
+    assert _excluded_source({"url": url}, SourcePolicy(allow=("python.org",))) is dropped
+
+
+@pytest.mark.parametrize("spelling", ["ads.münchen.de", "ads.xn--mnchen-3ya.de"])
+def test_exclusion_overrides_inclusion_for_international_hosts(spelling):
+    policy = SourcePolicy.parse(["münchen.de"], [spelling], None, None, None)
+    for host in ("ads.münchen.de", "ads.xn--mnchen-3ya.de"):
+        assert _excluded_source({"url": f"https://{host}/a"}, policy.domains)
+        assert _excluded_source({"url": f"https://{host}/a"}, policy.deny)
+    assert not _excluded_source({"url": "https://xn--mnchen-3ya.de/a"}, policy.domains)
+
+
+def test_multiple_domains_use_the_operator_every_site_engine_accepts():
+    assert SourcePolicy(allow=("a.org", "b.org")).hint("report") == "report site:a.org | site:b.org"
+
+
+@pytest.mark.parametrize("data", [{"fields": {"item": ["x" * 4000]}}, {"tables": [{"rows": [["x" * 4000]]}]}])
+def test_oversized_extract_is_not_reported_as_unmatched(data):
+    out = bounded({"notice": "untrusted", "outcome": "ok", **data}, 1000)
+    assert out["outcome"] == "failed" and out["error"]["kind"] == "budget_too_small"

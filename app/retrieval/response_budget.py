@@ -97,7 +97,6 @@ def bounded(data, budget):
         def view(size):
             return dict(base, results=[_page(doc, size) for doc in data["results"]])
     else:
-        lo = 0
         fields, tables = data.get("fields", {}), data.get("tables")
         hi = max([0, *(len(v) for v in fields.values()), *(len(t["rows"]) for t in tables or ())])
 

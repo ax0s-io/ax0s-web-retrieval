@@ -104,10 +104,15 @@ def _normalize_exclude_domains(domains: list[str] | None) -> tuple[str, ...]:
         d = (raw or "").strip().lower()
         if "://" in d:
             d = (urlsplit(d).hostname or "").lower()
-        d = d.strip("./").removeprefix("www.")
+        d = _ascii_host(d.strip("./"))
         if d and d not in out:
             out.append(d)
     return tuple(out)
+
+
+def _ascii_host(host: str) -> str:
+    """Compare Unicode and punycode spellings of a host as one. UnicodeError is a ValueError."""
+    return host.encode("idna").decode().removeprefix("www.").rstrip(".")
 
 
 _EMBEDDED_HTTP_RE = re.compile(r"https?:/+[^\s\"'<>]+", re.I)
@@ -115,9 +120,11 @@ _WAYBACK_PATH_RE = re.compile(r"^/web/[^/]+/(.+)$", re.I)
 _PROXY_URL_PARAMS = ("url", "u", "q", "target")
 
 
-def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64) -> list[str]:
+def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64,
+                       bare_params: bool = True) -> list[str]:
     """Return `url` plus any proxy-wrapped target URLs (e.g. r.jina.ai, wsrv.nl, web.archive.org,
-    Google viewer) up to `max_hops` deep so domain exclusion cannot be bypassed via URL proxies."""
+    Google viewer) up to `max_hops` deep so domain exclusion cannot be bypassed via URL proxies.
+    `bare_params` also reads schemeless values such as `?u=example.org`; any dotted search text matches."""
     seen: set[str] = set()
     queue: deque[tuple[str, int]] = deque([(url, 0)])
     out: list[str] = []
@@ -148,7 +155,7 @@ def _unwrap_proxy_urls(url: str, *, max_hops: int = 3, max_candidates: int = 64)
                 if parts.query:
                     inner = f"{inner}?{parts.query}"
                 candidates.append(inner)
-        if parts.query:
+        if parts.query and bare_params:
             qs = parse_qs(parts.query, keep_blank_values=False)
             for key in _PROXY_URL_PARAMS:
                 for val in qs.get(key, ()):
@@ -223,7 +230,8 @@ class SourcePolicy(NamedTuple):
         """Aid discovery, never rely on engines to enforce the allowed set."""
         if not self.allow or re.search(r"\bsite:", query, re.I):
             return query
-        scoped = query + " " + " OR ".join("site:" + domain for domain in self.allow)
+        # Yandex returns nothing for `OR`, and Yahoo often fails on parentheses. Both accept a bare `|`.
+        scoped = query + " " + " | ".join("site:" + domain for domain in self.allow)
         return scoped if len(scoped) <= 400 else query
 
     def dated_rows(self, rows, *, recover=False):
@@ -250,22 +258,25 @@ def _domain_excluded(url: str, excluded: tuple[str, ...] | SourcePolicy) -> bool
         allow, excluded = excluded.allow, excluded.deny
     if not excluded and not allow:
         return False
-    candidates = _unwrap_proxy_urls(url)
-    if allow and not candidates:
-        return True
-    for candidate in candidates:
+
+    def within(url, domains):
+        host = _ascii_host(host_of(url))
+        return any(host == d or host.endswith("." + d) for d in domains)
+
+    if allow:
+        # Dotted search text (`?q=asyncio.Task`) is not a destination outside the allowed set.
+        wrapped = _unwrap_proxy_urls(url, bare_params=False)
         try:
-            host = host_of(candidate).removeprefix("www.").rstrip(".")
-            if allow:
-                host = host.encode("idna").decode()
-                if not any(host == d or host.endswith("." + d) for d in allow):
-                    return True
-        except ValueError:
-            if allow:
+            if not wrapped or not all(within(u, allow) for u in wrapped):
                 return True
-            continue
-        if host and any(host == d or host.endswith("." + d) for d in excluded):
+        except ValueError:
             return True
+    for candidate in _unwrap_proxy_urls(url) if excluded else ():
+        try:
+            if within(candidate, excluded):
+                return True
+        except ValueError:
+            continue
     return False
 
 
