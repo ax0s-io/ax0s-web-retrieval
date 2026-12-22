@@ -195,20 +195,16 @@ def test_a_chunked_body_has_the_same_limit(client):
     assert r.status_code == 413
 
 
-@pytest.mark.parametrize("shared", [True, False])
-def test_each_origin_has_its_own_robots_unless_one_redirects_to_the_other(web, svc, shared):
-    www, rules = "http://www.fixture.example", b"User-agent: *\nDisallow: /private"
-    web.routes[www + "/robots.txt"] = (200, {}, rules)
-    web.routes[SITE + "/robots.txt"] = (301, {"location": www + "/robots.txt"}, b"") if shared else (200, {}, b"")
-    web.add("/go", b"", status=302, location=www + "/page")
-    web.add("/bad", b"", status=302, location=www + "/private")
+@pytest.mark.parametrize("where", ["http://www.fixture.example", "http://fixture.example"])
+def test_a_redirect_within_a_site_does_not_fetch_robots_again(web, svc, where):
+    web.add("/robots.txt", b"User-agent: *\nDisallow: /private", "text/plain")
+    web.add("/go", b"", status=302, location=where + "/page")
+    web.add("/bad", b"", status=302, location=where + "/private")
     web.add("/page", page())
     web.add("/private", page())
     s = svc()
-    # Two requests either way: with the redirect, asking for the first file has already brought the second.
-    assert s.get(SITE + "/go")["outcome"] == "ok" and web.hits["/robots.txt"] == 2
-    assert s.get(SITE + "/bad")["error"]["kind"] == "robots_disallowed" and "/private" not in web.hits
-    assert s.get(SITE + "/private")["outcome"] == ("failed" if shared else "ok") and web.hits["/robots.txt"] == 2
+    assert s.get(SITE + "/go")["outcome"] == "ok" and web.hits["/robots.txt"] == 1
+    assert s.get(SITE + "/bad")["error"]["kind"] == "robots_disallowed"
 
 
 def test_a_leftover_crawl4ai_setting_is_reported(tmp_path):

@@ -143,7 +143,7 @@ def test_real_http_and_mcp_budget(tmp_path, monkeypatch, tool, args):
         svc.searxng.search = AsyncMock(return_value=([dict(hit(f"example.org/{i}"), snippet=content) for i in range(5)], []))
         svc._read_one = AsyncMock(return_value={"url": "https://example.org/", "content": content,
                                                 "chars_total": len(content), "outcome": "ok", "route": [], "truncated": False})
-        svc._raw = AsyncMock(return_value=("<p>test</p>", "https://example.org/", True, ""))
+        svc._raw = AsyncMock(return_value=("<p>test</p>", "https://example.org/", True))
         svc._run_extract = AsyncMock(return_value={"fields": {"item": ["exact"] * 2000}, "field_errors": {}, "tables": None})
         try:
             params = dict(args, max_total_chars=2400)

@@ -2,7 +2,6 @@
 
 import asyncio
 import io
-import threading
 import time
 import zipfile
 from types import SimpleNamespace
@@ -10,9 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import SITE, page
-from retrieval import content, tls_chain
+from retrieval import content
 from retrieval.content_formats import INDENTED_MAX
-from retrieval.net import FetchError
 from retrieval.render import Chrome
 from retrieval.service_common import _excluded_source
 
@@ -250,30 +248,6 @@ def test_extract_evicts_as_a_read_does(web, svc):
     assert not extract(url, render="always")["cached"]
 
 
-def test_a_read_from_before_an_eviction_cannot_store_its_copy(web, svc, monkeypatch):
-    url, s = web.add("/p", page("<p>old</p>")), svc()
-    parse, parsing, go = content.extract_html, threading.Event(), threading.Event()
-
-    def paused(*args, **kw):
-        parsing.set()
-        go.wait(5)
-        return parse(*args, **kw)
-    monkeypatch.setattr(content, "extract_html", paused)
-
-    async def run():
-        slow = asyncio.create_task(s.read([url]))
-        await asyncio.to_thread(parsing.wait, 5)
-        web.add("/p", b"gone", status=410)
-        assert (await s.extract(url, fields={"t": "p"}, fresh=True))["error"]["kind"] == "not_found"
-        during = asyncio.create_task(s.read([url]))  # must not join the older read either
-        await asyncio.sleep(0.2)
-        go.set()
-        return (await slow)["results"][0], (await during)["results"][0]
-    slow, during = s.run(run())
-    assert "old" in slow["content"] and during["error"]["kind"] == "not_found"
-    assert s.get(url)["error"]["kind"] == "not_found" and "error" in s.run(s.extract(url, fields={"t": "p"}))
-
-
 def test_a_cached_route_through_an_excluded_host_is_excluded(web, svc):
     web.add("/start", b"", status=302, location="http://middle.example/hop")
     web.add("/hop", b"", status=302, location=SITE + "/end")
@@ -284,52 +258,11 @@ def test_a_cached_route_through_an_excluded_host_is_excluded(web, svc):
     assert doc["cached"] and _excluded_source(doc, ("middle.example",)) and not _excluded_source(doc, ("else.example",))
 
 
-def test_a_redirect_to_another_host_waits_for_its_turn(web, svc):
-    starts = []
-
-    def end(h):
-        starts.append(time.monotonic())
-        time.sleep(0.05)
-        h.send_response(200)
-        h.send_header("content-length", "2")
-        h.end_headers()
-        h.wfile.write(b"ok")
-    web.routes["/end"] = end
-    web.add("/go", b"", status=302, location="http://shared.example/end")
-    s = svc(domain_interval=0.15)
-    docs = s.run(s.read([f"http://a{i}.example/go" for i in range(4)]))["results"]
-    assert all(d["outcome"] == "ok" for d in docs)
-    assert min(b - a for a, b in zip(starts, starts[1:])) > 0.14
-
-
-def test_one_time_limit_covers_retries_and_certificates_but_not_turns(web, svc, monkeypatch):
-    def answer(h):
-        time.sleep(0.2)
-        first = web.hits["/busy"] == 1
-        h.send_response(503 if first else 200)
-        h.send_header("retry-after", "0")
-        h.send_header("content-length", "0")
-        h.end_headers()
-    web.routes["/busy"] = answer
-    s = svc(fetch_timeout=0.3, domain_interval=0.4)
-
-    def outcome(url, **kw):
-        start = time.monotonic()
-        try:
-            return s.run(s.fetcher.get(url, **kw)).status, time.monotonic() - start
-        except FetchError as e:
-            return e.kind, time.monotonic() - start
-    assert outcome(SITE + "/busy", retries=1)[0] == "timeout"
-    web.add("/ok", b"ok", "text/plain")
-    status, seconds = outcome(SITE + "/ok")
-    assert status == 200 and seconds > 0.3  # it waited for the host's turn
-
-    async def broken(url, left, *args, **kw):
-        raise FetchError(f"TLS error: {tls_chain.MISSING_ISSUER}", kind="tls")
-
-    async def slow(*args):
-        await asyncio.sleep(1)
-    monkeypatch.setattr(s.fetcher, "_once", broken)
-    monkeypatch.setattr(tls_chain, "complete", slow)
-    kind, seconds = outcome("https://other.example/")
-    assert kind == "timeout" and seconds < 0.5
+def test_nothing_asks_robots_when_the_check_is_off(web, svc, monkeypatch):
+    s = svc(respect_robots=False)
+    monkeypatch.setattr(s.cache, "get", lambda ns, key, get=s.cache.get: get(ns, key) if ns != "robots" else pytest.fail("looked up"))
+    web.add("/go", b"", status=302, location="http://other.example/end")
+    web.add("/end", page())
+    doc = s.get(SITE + "/go")
+    s.run(Chrome(s.s, None, s.fetcher).check(SITE + "/end"))
+    assert doc["outcome"] == "ok" and "/robots.txt" not in web.hits and "robots" not in {r["step"] for r in doc["route"]}

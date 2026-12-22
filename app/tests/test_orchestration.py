@@ -429,7 +429,7 @@ def test_extract_shares_cold_fetch_not_selectors_or_fresh_policy(gateway):
         outputs = await asyncio.gather(*jobs[1:])
         assert calls == [url, url]
         assert [o["fields"]["text"] for o in outputs] == [["Apollo"], ["Mercury"], ["Apollo"]]
-        assert all([s["step"] for s in o["route"]] == ["robots", "http", "scrapling"] for o in outputs)
+        assert all([s["step"] for s in o["route"]] == ["http", "scrapling"] for o in outputs)
 
     gateway.fetcher.get = fetch
     asyncio.run(run())

@@ -133,9 +133,8 @@ Adaptive selector relocation is off.
 - 24 concurrent fetches (`fetch_concurrency = 24`)
 - 128 maximum queued fetches (`max_pending = 128`, excess fails fast with `busy`)
 - 1 request per host at a time (`host_concurrency = 1`), at least 1 s apart (`domain_interval = 1.0`; shared HTTP/2 multiplexing for Wikipedia API, scholarly APIs, and `robots.txt`)
-- A redirect to another host waits for that host's turn too, and is checked against that origin's own `robots.txt` first
 
-**Retries:** at most one, and never on a timeout. A fetch has 20 s in total (`fetch_timeout`) for its redirects, retry and any missing certificate, not counting waits for a turn.
+**Retries:** at most one, and never on a timeout.
 
 **Identical requests:** concurrent identical searches and reads share one upstream call, for every caller.
 
