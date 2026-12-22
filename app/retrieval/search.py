@@ -656,6 +656,7 @@ class SearXNG:
                 return [], errors + ["search: query too long for configured engines"]
         # Yahoo fills a vacancy in parallel, never a spare distilled or serial
         # recovery lane when two distinct non-Yahoo upstream families can serve.
+        standby = "yahoo" in healthy
         primary_pool = [e for e in healthy if e != "yahoo"]
         if not SITE_OP.search(query) and len({ENGINE_FAMILY.get(e, e) for e in primary_pool}) >= 2:
             healthy = primary_pool
@@ -718,6 +719,17 @@ class SearXNG:
                         if len(backend_errors) == len(tasks):
                             raise backend_errors[0]
                         batch, failures = [], [f"searxng: {exc}"]
+                    else:
+                        # An engine that fails or is benched mid-search leaves the same vacancy. Fill it
+                        # only when Yahoo can start now, so its long pacing never delays the answer.
+                        if (task in primary and failures and not batch and standby and "yahoo" not in tried
+                                and self.verdicts["yahoo"]["ok"] and self.engine_next.get("yahoo", 0.0) <= loop.time()):
+                            tried.add("yahoo")
+                            extra = asyncio.create_task(self._run_engines(
+                                primary_query, ["yahoo"], time_range=time_range, language=language, page=page))
+                            tasks.append(extra)
+                            primary.add(extra)
+                            pending.add(extra)
                     batch = scoped(batch, scope)
                     batches[task] = (batch, failures)
                     clean = clean_rows(batch, query)

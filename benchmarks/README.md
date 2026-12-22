@@ -195,8 +195,8 @@ Set `ANTHROPIC_API_KEY` when using `--llm anthropic` (or pass `--llm claude` to 
 
 - **Keenable on against off:** +31.2 points (95% range +23.7 to +38.6), 57 wins and 8 losses.
 - **On against Parallel:** +2.6 (-4.0 to +9.5). This sample cannot rank them.
-- **On against the bare Keenable API in the same harness:** +3.0 (-2.8 to +9.0) and -0.1 (-6.4 to +6.0) in two API runs. The gateway adds no measurable accuracy to Keenable here.
-- **Harness check:** the Keenable API scored 5.4 points above its published row (-0.9 to +11.7) with the same number of searches and latency. Two runs of the same API disagreed by half a point or more on 21 of 150 questions.
+- **On against the bare Keenable API in the same harness:** +3.0 (-2.8 to +9.0), and -0.1 (-6.4 to +6.0) against a second API run that excluded `cards.keenable.ai` (below). The gateway adds no measurable accuracy to Keenable here.
+- **Harness check:** the Keenable API scored 5.4 points above its published row (-0.9 to +11.7) with the same number of searches and latency. That run and the one without `cards.keenable.ai` disagreed by half a point or more on 21 of 150 questions, 10 of them in DeepSearchQA, where those pages appear.
 
 Scores without question text are in `results/agent_a13ba6b/`; `run_agent.py report` prints every pair.
 

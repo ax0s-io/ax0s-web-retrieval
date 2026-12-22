@@ -254,3 +254,35 @@ def test_retry_pacing_and_optional_headers_follow_host_policy(exclusive):
         assert fetcher.pending == 0
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_free_yahoo_replaces_an_engine_that_fails_mid_search(ready):
+    async def exercise():
+        client = search.SearXNG(Settings(search_interval=0, searxng_text_engines="duckduckgo web,yandex,yahoo"), None)
+        for engine in client.engines:
+            client._judge(engine, {"ok": True})
+        started = asyncio.Event()
+        if not ready:
+            client.engine_next["yahoo"] = asyncio.get_running_loop().time() + 2
+        calls = []
+
+        async def reply(query, *, engines, **kwargs):
+            engine = engines[0]
+            calls.append(engine)
+            if engine == "duckduckgo web":
+                return [], ["duckduckgo web: parsing error"]
+            if engine == "yahoo":
+                started.set()
+            elif ready:
+                await asyncio.wait_for(started.wait(), 1)  # alongside Yandex, not after it
+            return [search.result(f"https://{engine}.example/{i}", "Forest trails", "forest trails", "searxng", [engine], None)
+                    for i in range(8)], []
+
+        client._search = reply
+        rows, errors = await client.search("forest trails", news=False, time_range=None, language=None)
+        assert calls.count("yahoo") == ready
+        assert {e for r in rows for e in r["engines"]} == ({"yandex", "yahoo"} if ready else {"yandex"})
+        assert "duckduckgo web: parsing error" in errors
+
+    asyncio.run(exercise())
