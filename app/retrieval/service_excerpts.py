@@ -371,6 +371,7 @@ class ExcerptMixin:
                 doc = None if task.cancelled() or task.exception() else task.result()
                 if doc and doc.get("outcome") == "ok" and doc.get("content") and not _excluded_source(doc, excluded):
                     if attach(row, doc["content"], bool(doc.get("focused")), doc.get("_focus_cov"), doc.get("published_at")):
+                        row["excerpt_source"] = "cached" if doc.get("cached") else "live"
                         completed[row.get("canonical_url") or url] = row["excerpt_matched"]
                     continue
             elif task:
@@ -398,7 +399,8 @@ class ExcerptMixin:
                         text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
                     if text.strip():
                         hits.add(i)
-                        attach(rows[i], text, matched, cov, doc.get("published_at"))
+                        if attach(rows[i], text, matched, cov, doc.get("published_at")):
+                            rows[i]["excerpt_source"] = "cached"
 
             await asyncio.to_thread(refocus)
         return hits
@@ -499,6 +501,9 @@ class ExcerptMixin:
 
         is_neural_pre = any(r.get("backend") == "keenable" for r in enriched)
         pre_ok, pre_matched, wiki_batch = _wiki_batch(query, enriched, cached_indices, is_neural_pre, ready_wiki or {}, excluded)
+        # Count result rows, not physical requests: one wiki batch can serve
+        # several titles, and several attempts can serve a single result.
+        considered = {i for i, row in enumerate(enriched) if row.get("excerpts") or i in cached_indices}
         web_ready = {
             r.get("canonical_url") or r.get("url") for r in enriched
             if r.get("excerpts") and r.get("url") and not wiki.wikipedia_title_from_url(r["url"])
@@ -535,6 +540,7 @@ class ExcerptMixin:
                 for i, title in group:
                     titles.setdefault(wiki.article_key(project, title), title)
                     cached_indices.add(i)
+                    considered.add(i)
                 options = {"project": project} if project != "en" else {}
                 task = asyncio.create_task(wiki.fetch_wikipedia_titles(
                     self.fetcher, list(titles.values()), focus_obj, excerpt_chars, include_links=False, **options,
@@ -595,6 +601,7 @@ class ExcerptMixin:
                 started_hosts[host] += 1
             tasks.add(task)
             pages[task] = idx
+            considered.add(idx)
             attempted += 1
             return True
 
@@ -656,6 +663,7 @@ class ExcerptMixin:
                             if matched is None:
                                 missing.append(idx)
                             else:
+                                enriched[idx]["excerpt_source"] = "live"
                                 wiki_hits += 1
                                 web_ok += 1
                                 web_matched += matched
@@ -669,6 +677,7 @@ class ExcerptMixin:
                         enriched[idx], result.get("content") or "", bool(result.get("focused")),
                         result.get("_focus_cov"), result.get("published_at"),
                     ):
+                        enriched[idx]["excerpt_source"] = "cached" if result.get("cached") else "live"
                         web_ok += 1
                         web_matched += enriched[idx]["excerpt_matched"]
                     else:
@@ -704,6 +713,7 @@ class ExcerptMixin:
         route.append({
             "step": "excerpts",
             "attempted": attempted,
+            "rows_considered": len(considered),
             "speculative_ok": credit,
             "fetch_starts": MAX_STARTS - starts_left,
             "refills": refills,

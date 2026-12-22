@@ -47,6 +47,7 @@ def cap_passages(row, chars, objective):
     if not piece or len(piece) > chars:
         row.pop("excerpts", None)
         row.pop("excerpt_matched", None)
+        row.pop("excerpt_source", None)
     else:
         row.update(excerpts=[piece], excerpt_matched=matched)
 

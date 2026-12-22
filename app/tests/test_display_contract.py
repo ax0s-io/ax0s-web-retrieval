@@ -24,6 +24,37 @@ def make(tmp_path):
     return svc
 
 
+def test_public_route_counts_provider_cache_and_live_separately(tmp_path):
+    async def run():
+        svc = make(tmp_path)
+        try:
+            data = await svc.search(["blue whale length"], excerpts=True, excerpt_chars=500)
+            step = data["queries"][0]["route"][-1]
+            assert step["ok"] == step["attempted"] == step["provider"] == 2
+            assert step["cached"] == step["live"] == step["fetch_starts"] == 0
+
+            urls = [f"https://source{i}.example/" for i in range(3)]
+            svc.searxng.search = AsyncMock(return_value=([
+                dict(url=url, canonical_url=url, backend="searxng", title="Report") for url in urls], []))
+            svc.cache.set("doc", urls[0], {"content": "A blue whale can exceed 24 metres.", "final_url": urls[0]}, 60)
+
+            async def read(url, *a, **kw):
+                if url == urls[2]:
+                    return {"outcome": "failed"}
+                return {"outcome": "ok", "focused": True, "content": "Blue whale length report"}
+
+            svc._read_excerpt = read
+            q = (await svc.search(["report"], backend="searxng", excerpts=True))["queries"][0]
+            step = q["route"][-1]
+            assert step["ok"] == 2 and step["attempted"] == 3 and step["fetch_starts"] == 2
+            assert step["provider"] == 0 and step["cached"] == step["live"] == 1
+            assert {r.get("excerpt_source") for r in q["results"]} == {"cached", "live", None}
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
 def test_total_and_page_caps_protect_a_distant_qualification():
     note = "Correction: the last count applies only\nto adults."
     claim = "Blue whale length in this table is 29 metres."

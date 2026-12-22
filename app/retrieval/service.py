@@ -68,6 +68,26 @@ def _search_cache_key(
     ])
 
 
+def _excerpt_summary(query):
+    """Report public coverage after filtering and display caps, not scheduler work."""
+    rows = query["results"]
+    available = [r for r in rows if r.get("excerpts")]
+    for row in rows:
+        if row.get("excerpts"):
+            row.setdefault("excerpt_source", "provider")
+        else:
+            row.pop("excerpt_source", None)
+    counts = Counter(r["excerpt_source"] for r in available)
+    for step in query["route"]:
+        if step.get("step") == "excerpts":
+            # Keep the historical scheduler count separately. The displayed
+            # fraction counts unique attempted rows including ready evidence.
+            step["planned"] = step["attempted"]
+            step.update(attempted=max(len(available), step.pop("rows_considered", 0)),
+                        ok=len(available), matched=sum(bool(r.get("excerpt_matched")) for r in available),
+                        provider=counts["provider"], cached=counts["cached"], live=counts["live"])
+
+
 def code_version() -> str:
     """A hash of this package's source. Cache keys carry it, so a deploy never serves documents
     shaped or routed by the previous code (the old rows expire and get purged)."""
@@ -270,6 +290,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                         cap_passages(row, excerpt_chars, focus)
 
             await asyncio.to_thread(cap)
+        if excerpts:
+            for query in out:
+                _excerpt_summary(query)
         if compact:
             for query in out:
                 for row in query["results"]:
@@ -341,6 +364,14 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         )
         res["query"] = query
         if can_wiki:
+            if res["cached"]:
+                # Streaming cache entries already include all document reads.
+                for row in res["results"]:
+                    if row.get("excerpt_source") == "live":
+                        row["excerpt_source"] = "cached"
+                for step in res["route"]:
+                    if step.get("step") == "excerpts":
+                        step.update(fetch_starts=0, attempted=0, speculative_ok=0, refills=0)
             return res
         res["route"] = list(res.get("route") or [])
         raw_results = scoped(res["results"], scope)
