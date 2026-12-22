@@ -21,7 +21,8 @@ NUMERIC_ID = re.compile(r"\b(?:\d+(?:[-./]\d+)+|\d{5,})\b")
 
 
 def tokens(text: str) -> list[str]:
-    return [w for w in WORD.findall(text.lower()) if w not in STOP and len(w) > 1]
+    # Extracted prose escapes identifiers: wait\_for must match wait_for.
+    return [w for w in WORD.findall(text.lower().replace("\\_", "_")) if w not in STOP and len(w) > 1]
 
 
 def _stem(w: str) -> str:

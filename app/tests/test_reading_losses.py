@@ -35,3 +35,10 @@ def test_navigation_table_is_not_rescued():
 def test_escaped_citations_are_stripped():
     md = "Carved from 1927 to 1941.<sup>[\\[11\\]](https://example.org/x#cite_note-11)</sup> It shows four faces."
     assert content._strip_targets(md) == "Carved from 1927 to 1941.[11] It shows four faces."
+
+
+def test_escaped_identifier_matches_its_plain_spelling():
+    assert content.tokens("call wait\\_for now") == content.tokens("call wait_for now")
+    rows = "\n\n".join(f"asyncio.other\\_{i}: unrelated helper number {i} for running tasks." for i in range(80))
+    doc = rows + "\n\nasyncio.wait\\_for: raises TimeoutError.\n\n" + rows
+    assert "TimeoutError" in content.focus(doc, "wait_for meaning", 300)[0]
