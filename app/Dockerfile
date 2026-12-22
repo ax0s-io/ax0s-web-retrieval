@@ -7,6 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr &
 
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1 PYTHONUNBUFFERED=1 PATH=/app/.venv/bin:$PATH
 ENV PYTHONFAULTHANDLER=1
+# glibc gives each worker thread its own heap and rarely returns it. With 32 cores the app climbed to
+# 1.5 GB over 250 batches of 10 pages; two shared heaps level off near 0.3 GB, at the same speed.
+ENV MALLOC_ARENA_MAX=2
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN chmod a+r pyproject.toml uv.lock && uv sync --frozen --no-dev --no-install-project

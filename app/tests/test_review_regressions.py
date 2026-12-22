@@ -1,5 +1,6 @@
 """Focused regressions for the gateway review; no network or native PDF concurrency."""
 import asyncio
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -443,3 +444,16 @@ def test_no_store_html_never_populates_shared_cache(gateway, monkeypatch, first_
         assert len(calls) == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("line, title", [("## Install ##", "Install"), ("# Overview ###", "Overview"), ("# C#", "C#"),
+                                         ("## Overview\xa0", "Overview"), ("## \xa0Overview", "Overview"), ("## A b\r", "A b")])
+def test_heading_titles_drop_closing_marks_and_any_whitespace(line, title):
+    assert [h["title"] for h in content.headings(line + "\n\ntext")] == [title]
+
+
+@pytest.mark.parametrize("text", ["# a" + " " * 100_000 + "b", "# a" + " #" * 50_000 + "b"], ids=["spaces", "marks"])
+def test_heading_match_time_stays_linear(text):
+    start = time.perf_counter()
+    content.headings(text)
+    assert time.perf_counter() - start < 1

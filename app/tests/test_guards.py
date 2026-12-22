@@ -144,3 +144,22 @@ def test_a_host_that_declares_too_much_then_stalls_is_dropped_at_once(web, svc, 
     assert doc["error"]["kind"] == "too_large" and doc["duration_ms"] < 1500
     assert s.fetcher.sem._value == 1
     assert s.get(SITE + "/after")["outcome"] == "ok"  # the connection pool still works
+
+
+def test_robots_group_for_us_wins_even_when_it_allows_everything():
+    rules = net.RobotsRules("User-agent: *\nDisallow: /\n\nUser-agent: web-retrieval\nDisallow:\n")
+    assert rules.can_fetch("web-retrieval", "http://a.example/x")
+
+
+def test_robots_group_for_another_agent_is_not_ours():
+    assert net.RobotsRules("User-agent: web\nDisallow: /\n").can_fetch("web-retrieval", "http://a.example/x")
+
+
+def test_robots_with_a_byte_order_mark_is_obeyed():
+    assert not net.RobotsRules("\ufeffUser-agent: *\nDisallow: /\n").can_fetch("web-retrieval", "http://a.example/x")
+
+
+@pytest.mark.parametrize("value", ["²", "9" * 400])
+def test_odd_retry_after_is_ignored(value):
+    wait = net.retry_after_seconds(value)
+    assert wait is None or wait < 1e12
