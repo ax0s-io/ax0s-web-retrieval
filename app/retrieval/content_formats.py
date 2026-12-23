@@ -344,6 +344,7 @@ def markdown_doc(body: bytes, content_type: str = "") -> dict:
 # either limit, in characters, the JSON is shown as it came.
 JSON_MAX = 1_000_000
 INDENTED_MAX = 4_000_000
+JSON_LINE = 400  # an object or list this short stays on one line, so a focused passage keeps whole records
 INDENT = ["\n" + " " * depth for depth in range(51)]
 JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*+"|[{}\[\],:]|[^\s{}\[\],:"]++')
 
@@ -354,6 +355,7 @@ def _indent_json(text: str) -> str:
         raise ValueError("too long to indent")
     json.loads(text)
     out, depth, last, size = [], 0, "", 0
+    opened = []  # where each open container starts in `out`
     for m in JSON_TOKEN.finditer(text):
         token = m[0]
         if token in "}]":
@@ -366,6 +368,7 @@ def _indent_json(text: str) -> str:
             size += len(out[-1])
         if token in "{[":
             depth += 1
+            opened.append(len(out))
         elif token == ":":
             token = ": "
         elif "\\u" in token:
@@ -374,6 +377,12 @@ def _indent_json(text: str) -> str:
         out.append(token)
         last = token
         size += len(token)
+        # A collapsed container is one part, so a long one is never joined again.
+        if token in "}]" and len(out) - (start := opened.pop()) <= JSON_LINE:
+            parts = out[start:]
+            line = "".join(" " if p[0] == "\n" and parts[i - 1] == "," else "" if p[0] == "\n" else p for i, p in enumerate(parts))
+            if len(line) <= JSON_LINE:
+                out[start:] = [line]
         if size > INDENTED_MAX:
             raise ValueError("too long when indented")
     return "".join(out)

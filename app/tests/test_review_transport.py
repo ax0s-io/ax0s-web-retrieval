@@ -67,7 +67,7 @@ def test_json_that_indenting_would_blow_up_is_shown_as_it_came():
     for body in (nested, b"[" + b"[]," * 2_000_000 + b"1]"):
         doc = content.json_doc(body)["content"]
         assert doc == f"```json\n{body.decode()}\n```" and len(doc) < 2 * INDENTED_MAX
-    assert '\n "a": 1.10' in content.json_doc(b'{"a":1.10}')["content"]
+    assert '{"a": 1.10}' in content.json_doc(b'{"a":1.10}')["content"]
 
 
 def test_downloads_waiting_for_a_parser_are_bounded_by_bytes(web, svc, monkeypatch):
