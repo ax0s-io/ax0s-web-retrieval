@@ -11,13 +11,14 @@ from .search import is_query_echo_spam, site_query as _site_query
 from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
 from .service_common import (
-    EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
+    DOCUMENT_SHARE, EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
     _domain_excluded, _excluded_source, _phrase_hits, _quoted_phrases, ms,
 )
 
 
 WIDE_PAGES = 9
+DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
 
 
@@ -211,6 +212,23 @@ class ExcerptMixin:
             text, matched, cov = await asyncio.to_thread(focus.page, doc["content"], chars)
             return {**doc, "content": text, "focused": matched, "_focus_cov": cov}
         return doc
+
+    async def _read_named(self, url, focus, chars, fresh) -> dict | None:
+        """The one document a site: search names: whole if it fits, else a long passage. None if it doesn't match."""
+        view = {"objective": focus, "max_chars": min(12_000, chars * DOCUMENT_SHARE), "offset": 0, "section": None, "format": "auto"}
+        try:
+            async with asyncio.timeout(DOCUMENT_SECONDS):
+                doc = await self._read_one(url, view, "never", fresh)
+                if doc.get("outcome") != "ok" or not doc.get("content") or not doc.get("focused"):
+                    return None
+                if len(doc["content"]) < doc.get("chars_total", 0) <= view["max_chars"]:
+                    doc = await self._read_one(url, {**view, "objective": None}, "never", False)
+        except TimeoutError:
+            return None
+        if doc.get("outcome") != "ok" or not doc.get("content"):
+            return None
+        out = {"excerpts": [doc["content"]], "excerpt_matched": True, "excerpt_source": "live", "document": True}
+        return {**out, **{k: doc[k] for k in ("title", "published_at") if doc.get(k)}}
 
     @staticmethod
     def _clean_wiki_row(r: dict) -> dict:

@@ -10,7 +10,7 @@ from datetime import date
 
 from . import content
 from .search import clean_rows, result
-from .service_common import SourcePolicy, _can_excerpt, _excluded_source, ms
+from .service_common import SECRET, SourcePolicy, _can_excerpt, _excluded_source, ms
 from .wiki import wikipedia_title_from_url
 
 FIRST_POOL = 40  # one provider request returns up to 50 rows for the same price
@@ -21,7 +21,8 @@ JUDGED = 36  # candidates one judging call sees
 CARD_CHARS = 320
 ROUNDS = 2  # judging rounds; the second only when the first says evidence is missing
 DEADLINE = 14.0
-PAGE_SECONDS = 3.0
+PAGE_SECONDS = 2.5
+EXTRA_SECONDS = 3.0  # extra searches and pages that take longer are dropped
 
 PLAN = """You plan retrieval for a web search engine. The user's search has already been sent as written. Add what it would miss.
 - queries: up to 2 further searches that reach the answer another way: name the specific people, works, places, events or
@@ -36,10 +37,9 @@ JUDGE = """You select results for a web search engine. Candidates are numbered. 
   most constraints, then pages that identify an intermediate entity or cover a missing part. Prefer primary and specific pages over
   copies, and keep different leads when the answer is uncertain. Leave out irrelevant pages.
 - complete: true only if the chosen text already states what the goal needs.
-- queries: if not complete, up to 2 follow-up searches that use names or facts found in the candidates to reach the missing part.
+- queries: if not complete, 1 follow-up search that uses names or facts found in the candidates to reach the missing part.
   Otherwise [].
-- pages: if not complete, up to 3 exact URLs likely to hold the missing part. Otherwise [].
-Today is {today}. Answer with JSON only: {{"best": [numbers], "complete": true or false, "queries": [...], "pages": [...]}}"""
+Today is {today}. Answer with JSON only: {{"best": [numbers], "complete": true or false, "queries": [...]}}"""
 
 
 def _goal(query: str, objective: str | None) -> str:
@@ -103,11 +103,11 @@ class DeepMixin:
             return [row]
 
         async def gather(queries, pages, pool):
-            fresh_q = [q for q in queries if (k := " ".join(q.lower().split())) not in asked and not asked.add(k)]
+            fresh_q = [q[:300] for q in queries if not SECRET.search(q) and (k := " ".join(q.lower().split())) not in asked and not asked.add(k)]
             jobs = [asyncio.create_task(find(q, pool)) for q in fresh_q] + [asyncio.create_task(page(u)) for u in dict.fromkeys(pages)]
             if not jobs:
                 return
-            _, late = await asyncio.wait(jobs, timeout=max(0.5, min(6.0, left())))
+            _, late = await asyncio.wait(jobs, timeout=max(0.5, min(EXTRA_SECONDS, left())))
             for job in late:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -144,7 +144,9 @@ class DeepMixin:
             if verdict.get("complete") is not False or turn == ROUNDS - 1 or left() < 4:
                 break
             lists.clear()
-            await gather(_texts(verdict.get("queries"), 2)[:1], _texts(verdict.get("pages"), 3), EXTRA_POOL)
+            # Only searches here, never addresses: by now the model has read untrusted text, and a page could
+            # otherwise get it to fetch an address that carries the user's goal.
+            await gather(_texts(verdict.get("queries"), 1), [], EXTRA_POOL)
             lists.append(pool)
             if len(lists) == 1:
                 break  # nothing new to judge

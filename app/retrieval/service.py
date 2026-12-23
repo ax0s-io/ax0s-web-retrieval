@@ -33,7 +33,7 @@ from .search import (
 
 # Re-export the original helpers and error types alongside the service facade.
 from .service_common import (
-    log, SKIP_EXCERPT_HOSTS, SKIP_EXCERPT_EXT, EXCERPT_FETCH_TIMEOUT, EXCERPT_EARLY_TIMEOUT,
+    DOCUMENT_HINT, DOCUMENT_SHARE, log, SKIP_EXCERPT_HOSTS, SKIP_EXCERPT_EXT, EXCERPT_FETCH_TIMEOUT, EXCERPT_EARLY_TIMEOUT,
     EXCERPT_QUORUM_OK, EXCERPT_MAX_PAGES, EXCERPT_MAX_BYTES, EXCERPT_PDF_MAX_PAGES, PDF_MAX_PAGES,
     QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
     _is_structured_doc, _phrase_text, _quoted_phrases, _phrase_hits, _can_append_wiki, _can_excerpt,
@@ -302,7 +302,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
             else:
                 out = await asyncio.gather(*(
                     self._or_failed(q, self._deep_one(q, max_results, time_range, region, backend, fresh, excerpt_chars, policy, obj)
-                                    if deep and not SECRET.search(q) else
+                                    if deep and not SECRET.search(f"{q} {obj or ''}") else
                                     self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts,
                                                      excerpt_chars, policy, obj))
                     for q in queries
@@ -326,7 +326,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
                 for query in out:
                     focus = focus_of(query, obj)
                     for row in query["results"]:
-                        cap_passages(row, excerpt_chars, focus)
+                        cap_passages(row, excerpt_chars * DOCUMENT_SHARE if row.get("document") else excerpt_chars, focus)
 
             await asyncio.to_thread(cap)
         if excerpts:
@@ -348,7 +348,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
         })
         # The oldest answer in the batch, so a cached one never looks new.
         searched_at = min([q.pop("searched_at") for q in out if "searched_at" in q], default=now_iso())
-        return {"notice": NOTICE, "searched_at": searched_at, "duration_ms": took, "queries": out}
+        return {"notice": NOTICE + (DOCUMENT_HINT if excerpts and mode == "general" else ""), "searched_at": searched_at, "duration_ms": took, "queries": out}
 
     async def _or_failed(self, query: str, search) -> dict:
         """A bug or an odd upstream answer fails this query, not the whole batch."""
@@ -420,9 +420,22 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
                 excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy, fresh=fresh,
             )
 
-        res = await self._shared(
-            ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),
-        )
+        # site:<one document> asks what that document says, so read it alongside the search.
+        named = result("https://" + site, site, "", "direct", ["direct"], None) if excerpts and scope and scope.path and not news else None
+        if named and (_excluded_source(named, excluded) or policy.dated):
+            named = None
+        reading = asyncio.create_task(self._read_named(named["url"], focus_obj, excerpt_chars, fresh)) if named else None
+        try:
+            res = await self._shared(
+                ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),
+            )
+            # If the search found only pages below the address, it is a section rather than a document.
+            hits = {r.get("canonical_url") for r in scoped(res["results"], scope)}
+            exact = named and (not hits or named["canonical_url"] in hits or site.lower().endswith(DIRECT_FILE_EXT))
+            document = await reading if exact else None
+        finally:
+            if reading:
+                reading.cancel()
         res["query"] = query
         if can_wiki:
             if res["cached"]:
@@ -448,12 +461,19 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
         if free:
             raw_results = wiki_hygiene(raw_results, query)
         raw_results = policy.dated_rows(raw_results, recover=excerpts)
-        rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 1)]
+        if document:
+            document = {**next((r for r in raw_results if r["canonical_url"] == named["canonical_url"]), named), **document, "rank": 1}
+            raw_results = [r for r in raw_results if r["canonical_url"] != named["canonical_url"]]
+            max_results -= 1
+        rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 2 if document else 1)]
         if excerpts and rows:
             local = free and (not self._can_keenable(news, backend) or any(r.get("backend") == "searxng" for r in rows))
             evidence = SearchFocus.for_query(focus_obj) if local and not objective else None
             rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj,
                                                excluded=excluded, evidence=evidence)
+        if document:
+            rows = [document, *(({**r, "rank": i}) for i, r in enumerate(rows, 2))]
+            res["route"].append({"step": "document", "chars": len(document["excerpts"][0])})
         res["results"] = rows
         if not rows and res["outcome"] == "ok":
             res["outcome"] = "empty"

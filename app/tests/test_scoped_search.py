@@ -96,11 +96,12 @@ def test_no_in_scope_hits_are_empty_even_with_excerpts(tmp_path):
         async def fake(query, **kwargs):
             return [row(BAD)], []
 
-        async def unexpected(*args, **kwargs):
-            pytest.fail("a section prefix or unrelated result was fetched")
+        async def unmatched(url, *args, **kwargs):
+            assert url == "https://" + QUERY.split()[0].removeprefix("site:"), "an unrelated result was fetched"
+            return {"outcome": "ok", "content": "the named page, without the terms", "focused": False}
 
         svc.searxng.search = fake
-        svc._read_one = unexpected
+        svc._read_one = unmatched
         try:
             for fresh in (True, False):
                 response = await svc.search([QUERY], excerpts=True, fresh=fresh)
@@ -243,6 +244,31 @@ def test_out_of_scope_batch_neither_starts_deadline_nor_streams(tmp_path, monkey
         try:
             rows, _ = await engine.search(QUERY, news=False, time_range=None, language=None, on_batch=streamed.extend)
             assert rows == streamed == [row(GOOD)]
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("hits", "expected"), [(1, 8000), (6, 0)])
+def test_a_named_document_gets_a_long_passage_but_a_section_does_not(tmp_path, hits, expected):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
+
+        async def fake(query, **kwargs):
+            return [row(f"https://data.example/Download/10285/{i}") for i in range(hits)], []
+
+        async def read(url, view, *args, **kwargs):
+            return {"outcome": "ok", "content": "ABERDEEN 1 " * (view["max_chars"] // 11), "focused": True, "chars_total": 90_000}
+
+        svc.searxng.search = fake
+        svc._read_one = read
+        try:
+            answer = (await svc.search(['site:data.example/Download/10285 "ABERDEEN"'], excerpts=True, excerpt_chars=1600))["queries"][0]
+            first = answer["results"][0]
+            assert bool(first.get("document")) is bool(expected)
+            assert len(first["excerpts"][0]) > 7900 if expected else len(first["excerpts"][0]) <= 1600
+            assert [r["rank"] for r in answer["results"]] == list(range(1, len(answer["results"]) + 1))
         finally:
             await svc.close()
 
