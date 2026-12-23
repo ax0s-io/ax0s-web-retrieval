@@ -35,12 +35,12 @@ from .content_formats import (
     TABLE_ROW, MONEY, count_prices, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, FRONTMATTER,
     SCHEMA_JSON_BLOCK, MD_NAV_LINK, MD_COOKIE, MD_FEEDBACK, _is_prose_block, _is_link_only_block,
     _is_md_chrome_block, _trim_md_head_before_h1, _trim_md_footer_menu, _clean_native_markdown,
-    markdown_doc, json_doc, HEADING, _heading_matches, headings, plain, section, text_doc,
+    markdown_doc, json_doc, HEADING, _heading_matches, headings, outline_headings, outline_section, pdf_outline, plain, section, text_doc,
 )
 from .content_page import (
     XML_DECLARATION, XML_CTRL, TITLE, HTML_SPACE, DATE_ISO, META_DATE_KEYS, CHROME, CHROME_IDS,
     CHROME_TOKENS, CHROME_TOKEN_RE, parse_tree, extract_meta, _trim_edge_nav, _prose_stats,
-    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _page_html, _html_markdown, _restore_math,
+    HIDDEN_STYLE, _strip_chrome, _drop_hidden_microdata, _page_markdown_tree, _page_html, _html_markdown, _collapse_math, _restore_math,
     _unwrap_chrome_wrappers, BAR_LINK, BLOCK_MARKER, COPYRIGHT_LINE, _trim_leading_link_bars,
     page_markdown,
 )
@@ -349,7 +349,8 @@ def _main_structure(main: lxml.html.HtmlElement, article: bool, hub_link_share: 
 def _too_large_for_article(tree: lxml.html.HtmlElement, chars: int) -> bool:
     if chars > ARTICLE_MAX_CHARS and chars - sum(len(s.text or "") for s in tree.iter("script")) > ARTICLE_MAX_CHARS:
         return True
-    return (sum(1 for _ in tree.iter()) > ARTICLE_MAX_ELEMENTS
+    # Everything tree.iter() visits, counted without making a Python object of each.
+    return (tree.xpath("count(descendant-or-self::node()[not(self::text())])") > ARTICLE_MAX_ELEMENTS
             or any(sum(1 for _ in t.iterancestors("table")) > 50 for t in tree.iter("table")))
 
 
@@ -401,8 +402,11 @@ def extract_html(
     pages and code/table/pricing docs, and embedded JSON recovery for JS-only shells."""
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     tree = parse_tree(cleaned)
+    too_large = tree is not None and _too_large_for_article(tree, len(cleaned))
+    if tree is not None:
+        _collapse_math(tree)
     meta = _metadata(tree, cleaned, url)
-    if tree is not None and _too_large_for_article(tree, len(cleaned)):
+    if too_large:
         source = _page_html(tree, url)
         del tree  # hundreds of MB, and the converter needs as much again
         page = _html_markdown(source)

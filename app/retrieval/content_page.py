@@ -279,6 +279,23 @@ def _drop_hidden_microdata(tree: lxml.html.HtmlElement) -> None:
                 node.drop_tree()
 
 
+def _math_source(node: lxml.html.HtmlElement) -> str:
+    return next((a.text for a in node.iter("annotation") if a.text and a.text.strip() and
+                 a.get("encoding", "").lower() in ("application/x-tex", "application/x-latex")),
+                node.get("alttext", ""))
+
+
+def _collapse_math(tree: lxml.html.HtmlElement) -> None:
+    """Formulas are most of a paper's elements, and only their TeX is kept. Reduce each to that and one
+    text node with the same text, so that every later pass has far less to walk and still counts the same."""
+    for node in list(tree.iter("math")):
+        if len(node) and (tex := _math_source(node)).strip():
+            text = node.text_content()
+            del node[:]
+            node.text = text
+            node.set("alttext", tex)
+
+
 def _restore_math(tree: lxml.html.HtmlElement, *, page: bool) -> None:
     """Keep one TeX source, not the rendered glyphs plus a second accessible copy."""
     for node in list(tree.iter("math", "script")):
@@ -292,9 +309,7 @@ def _restore_math(tree: lxml.html.HtmlElement, *, page: bool) -> None:
             if tex.strip() and prev is not None and "MathJax_Preview" in prev.get("class", "").split():
                 prev.drop_tree()
         else:
-            tex = next((a.text for a in node.iter("annotation") if a.text and a.text.strip() and
-                        a.get("encoding", "").lower() in ("application/x-tex", "application/x-latex")),
-                       node.get("alttext", ""))
+            tex = _math_source(node)
             block = node.get("display") == "block"
             for parent in node.iterancestors("span"):
                 if "katex" in parent.get("class", "").split():

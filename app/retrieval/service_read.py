@@ -5,6 +5,7 @@ import ctypes
 import functools
 import hashlib
 import os
+import re
 import sys
 import threading
 import time
@@ -149,6 +150,8 @@ def _materialize(doc: dict, want: str, html: str, url: str) -> None:
     doc["variants"][want] = text
 
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
+PAPER_FAILURES = ("access_denied", "needs_browser", "timeout", "unreachable", "dns", "tls", "network", "http_error", "rate_limited", "not_found")
+OPEN_COPY_CHARS = 5000  # shorter than any paper
 
 # A forced article is not the automatic document, so it is cached apart. Canonical URLs have no fragment.
 ARTICLE_KEY = "#article"
@@ -225,6 +228,29 @@ class ReadMixin:
             **({"final_url": resp.final_url} if resp.final_url != url else {}),
         })
         return resp
+
+    async def _other_address(self, url: str, failure: FetchError, route: list) -> Response | None:
+        """The page at the same site's other address, with or without www. and always over https, when
+        this one doesn't answer or shows a certificate for the other name."""
+        if failure.kind not in ("unreachable", "dns") and not re.search(r"connecting to the site|subject name", str(failure)):
+            return None
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port or not re.search(r"[a-z]$", host):  # an IP address has no other name
+            return None
+        twin = host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
+
+        async def ask(name: str) -> Response | None:
+            other = parts._replace(scheme="https", netloc=name).geturl()
+            try:
+                await self._robots(other, route)
+                resp = await self._http(other, route, timeout=5.0, retries=0)
+            except (Failure, FetchError):
+                return None
+            return resp if resp.status < 400 else None
+
+        found = await asyncio.gather(*map(ask, ([host] if parts.scheme == "http" else []) + [twin]))
+        return next(filter(None, found), None)
 
     async def _render(self, canon: str, route: list, reason: str) -> dict:
         if public_apis.interval(canon):  # the browser wouldn't send our name or keep the API's pace
@@ -402,21 +428,22 @@ class ReadMixin:
         text = doc.pop("content", None) or ""
         if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
             text = variants[view["format"]]
-            prefix = next((p for p in ("browser+", "archive+") if doc["backend"].startswith(p)), "")
+            prefix = next((p for p in ("browser+", "archive+", "open-copy+") if doc["backend"].startswith(p)), "")
             doc["backend"] = prefix + {"article": "trafilatura", "page": "page-markdown"}[view["format"]]
         elif view["format"] == "article" and variants and "article" not in variants:
             warn("this page is too large for article extraction; this is the whole page")
         doc.pop("raw_sha", None)
+        outline = doc.pop("outline", None)
         doc["content_sha256"] = hashlib.sha256(text.encode()).hexdigest()
         doc["outcome"] = "incomplete" if doc.pop("incomplete", False) else "ok"
         if (cut := doc.pop("cut", None)) and not view.get("_track_cov"):  # a search excerpt only needs a passage
             doc["outcome"] = "incomplete"
             warn(cut)
         if view["section"]:
-            part = content.section(text, view["section"])
+            part = (outline and content.outline_section(text, outline, view["section"])) or content.section(text, view["section"])
             if part is None:
                 doc.update(outcome="incomplete", selection_miss="section", content="",
-                           chars_total=len(text), truncated=False, headings=content.headings(text))
+                           chars_total=len(text), truncated=False, headings=content.outline_headings(outline, 80) if outline else content.headings(text))
                 warn(f"no heading contains {view['section']!r}; pick one from `headings` or use offset")
                 doc["duration_ms"] = ms(start)
                 return doc
@@ -448,7 +475,7 @@ class ReadMixin:
             if doc["truncated"]:
                 doc["next_offset"] = end
         if (doc["truncated"] or doc.get("focused")) and not view["section"]:
-            doc["headings"] = content.headings(text, 60)
+            doc["headings"] = content.outline_headings(outline, 60) if outline else content.headings(text, 60)
         doc["content"] = piece
         doc["duration_ms"] = ms(start)
         return doc
@@ -475,7 +502,7 @@ class ReadMixin:
             if http_timeout is None and render != "always":
                 try:
                     async with asyncio.timeout(STAND_IN_SECONDS):
-                        doc = await self._stand_in(canon, f, route, want)
+                        doc = await self._stand_in(canon, f, route, want, render)
                 except TimeoutError:
                     route.append({"step": "stand_in", "error": "timeout"})
             if doc:
@@ -485,23 +512,15 @@ class ReadMixin:
             raise
         return await self._remember(canon, doc, route, want, pdf_max_pages, tried)
 
-    async def _stand_in(self, canon: str, failure: Failure, route: list, want: str) -> dict | None:
-        """Something true to offer when the page itself can't be had: the DOI registry's record when a
-        publisher refuses us, or (opt-in) the Internet Archive's copy when the page or host is gone."""
+    async def _stand_in(self, canon: str, failure: Failure, route: list, want: str, render: str) -> dict | None:
+        """Something true to offer when the page itself can't be had: a paper's public copy or its DOI
+        record, or (opt-in) the Internet Archive's copy when the page or host is gone."""
         t, status = time.monotonic(), failure.extra.get("status")
-        name = "doi_registry" if failure.kind in ("access_denied", "needs_browser") else "internet_archive"
+        doi = sources.paper_doi(canon) if failure.kind in PAPER_FAILURES else None
+        name = "doi_registry" if doi else "internet_archive"
         try:
-            if name == "doi_registry":
-                if not (doi := sources.doi_of(canon)):
-                    return None
-                if not (doc := await sources.doi_record(self.fetcher, doi)):
-                    route.append({"step": name, "ms": ms(t), "error": "no_record"})
-                    return None
-                route.append({"step": name, "ms": ms(t), "chars": len(doc["content"])})
-                return {**doc, "incomplete": True, "final_url": f"https://doi.org/{doi}", "http_status": status,
-                        "content_type": "application/json", "backend": "doi-registry",
-                        "warning": f"the publisher refused the page (HTTP {status}); this is the DOI registry's record, "
-                                   f"not the full text; {BROWSER_HINT}"}
+            if doi and (doc := await self._paper(canon, doi, failure, route, render)):
+                return doc
             gone = failure.kind in ("not_found", "timeout", "unreachable", "dns", "tls") or (status or 0) >= 500
             # Query strings can carry tokens or personal details, so those URLs are never sent to a third party.
             if not self.s.archive_fallback or not gone or "?" in canon or not (found := await sources.archived(self.fetcher, canon)):
@@ -526,6 +545,56 @@ class ReadMixin:
         except Exception as e:  # a stand-in must never replace the real error
             route.append({"step": name, "ms": ms(t), "error": getattr(e, "kind", type(e).__name__)})
             return None
+
+    async def _paper(self, canon: str, doi: str, failure: Failure, route: list, render: str) -> dict | None:
+        """A public copy of a paper its publisher won't serve us, or else what the DOI registry says about it."""
+        t, status = time.monotonic(), failure.extra.get("status")
+        said = f"the publisher refused the page (HTTP {status})" if failure.kind in ("access_denied", "needs_browser") \
+            else f"the publisher's page failed ({failure})"
+        asked = [canon, "https://doi.org/", "https://dx.doi.org/", *(s["final_url"] for s in route if s.get("final_url"))]
+        refused = {host_of(u).removeprefix("www.") for u in asked}
+        registry = asyncio.create_task(sources.doi_record(self.fetcher, doi))
+        registry.add_done_callback(lambda t: t.cancelled() or t.exception())  # it may fail unread
+        try:
+            try:
+                title, copies = await sources.open_copies(self.fetcher, doi, refused)
+            except FetchError:
+                title, copies = "", []
+            words = set(content.tokens(title))
+            for url, version in copies[:3]:
+                t_copy, step = time.monotonic(), {"step": "open_copy", "to": url}
+                if not words or (left := STAND_IN_SECONDS - 3 - (t_copy - t)) <= 0:
+                    break
+                route.append(step)
+                try:
+                    async with asyncio.timeout(left):
+                        doc = await self._read_route(self._canon(url), render, [], http_timeout=min(left, 8.0), http_retries=0)
+                except (Failure, TimeoutError) as e:
+                    step.update(ms=ms(t_copy), error=getattr(e, "kind", "timeout"))
+                    continue
+                text = doc.get("content") or ""
+                step.update(ms=ms(t_copy), chars=len(text))
+                # A landing page or some other paper is no stand-in for this one.
+                if doc.get("incomplete") or len(text) < OPEN_COPY_CHARS or \
+                        len(words & set(content.tokens(text[:6000]))) < 0.7 * len(words):
+                    step["error"] = "not_the_paper"
+                    continue
+                doc.pop("raw_sha", None)
+                return {**doc, "title": title, "backend": f"open-copy+{doc['backend']}",
+                        "warning": f"{said}; this is a public copy ({version}) from {host_of(url)} that Unpaywall lists for doi:{doi}"}
+            try:
+                record = await registry
+            except (FetchError, ValueError) as e:
+                record = None
+                route.append({"step": "doi_registry", "ms": ms(t), "error": getattr(e, "kind", "no_record")})
+            if not record:
+                return None
+            route.append({"step": "doi_registry", "ms": ms(t), "chars": len(record["content"])})
+            return {**record, "incomplete": True, "final_url": f"https://doi.org/{doi}", "http_status": status,
+                    "content_type": "application/json", "backend": "doi-registry",
+                    "warning": f"{said}; this is the DOI registry's record, not the full text; {BROWSER_HINT}"}
+        finally:
+            registry.cancel()
 
     async def _remember(self, canon: str, doc: dict, route: list, want: str, pdf_max_pages: int | None,
                         tried: str, *, stand_in: bool = False) -> dict:
@@ -624,7 +693,8 @@ class ReadMixin:
                 except FetchError as e:
                     if e.pdf and http_timeout is None and http_max_bytes is None:
                         return await self._large_pdf(target, route, pdf_max_pages or PDF_MAX_PAGES)
-                    raise Failure.of(e) from None
+                    if http_timeout is not None or not (resp := await self._other_address(target, e, route)):
+                        raise Failure.of(e) from None
                 if raw_rewritten and resp.status in (404, 410) and target != canon:
                     # Deterministic raw-file rewrite (e.g. GitHub /blob/ pointing to a directory)
                     # returned 404/410; fall back to the original public viewer with normal robots check.
@@ -651,7 +721,9 @@ class ReadMixin:
                 parse_start = time.monotonic()
                 waf_challenge = _waf_challenge(resp)
                 if resp.status >= 400 or waf_challenge:
-                    challenge = waf_challenge or (kind == "html" and content.looks_blocked(resp.body, self.s.thin_chars))
+                    # A missing page that only asks for JavaScript is still missing.
+                    blocked = content.is_challenge if resp.status in (404, 410) else content.looks_blocked
+                    challenge = waf_challenge or (kind == "html" and blocked(resp.body, self.s.thin_chars))
                     if not (challenge or resp.status in (401, 403)):
                         raise self._status_failure(resp)
                     # The site said no. A browser is for pages that need JavaScript, not for getting past that.
@@ -719,7 +791,7 @@ class ReadMixin:
                     http_doc = self._doc(doc, resp, doc.pop("backend"))
                     if not challenge and not js_shell:
                         return http_doc
-                    if challenge and http_timeout is None and sources.doi_of(canon):
+                    if challenge and http_timeout is None and sources.paper_doi(canon):
                         raise self._refused(resp, True)  # the DOI registry has more to say than this page
                     why = "an anti-bot challenge" if challenge else "a page that builds its content with JavaScript"
                     http_doc["incomplete"] = True

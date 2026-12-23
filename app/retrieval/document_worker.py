@@ -9,6 +9,7 @@ import os
 import resource
 import sys
 import time
+from itertools import islice
 
 MAX_CHARS = 8_000_000
 OCR_WORKERS = 3
@@ -27,6 +28,8 @@ def pdf_text(body: bytes, max_pages: int, _seconds: float):
     meta = pdf.get_metadata_dict() or {}
     emit(title=(meta.get("Title") or "").strip() or None, author=(meta.get("Author") or "").strip() or None,
          published_at=None, pages=len(pdf))
+    if outline := pdf_outline(pdf):
+        emit(outline=outline)
     chars = 0
     for i in range(min(len(pdf), max_pages)):
         page = pdf[i]
@@ -38,6 +41,20 @@ def pdf_text(body: bytes, max_pages: int, _seconds: float):
         chars += len(text)
         if chars > MAX_CHARS:
             raise MemoryError(f"it has more than {MAX_CHARS:,} characters")
+
+
+def pdf_outline(pdf) -> list[tuple[int, str, int]]:
+    """The file's own table of contents as (level, title, page)."""
+    out = []
+    try:
+        for mark in islice(pdf.get_toc(max_depth=6), 2000):
+            title, dest = " ".join(mark.get_title().split())[:120], mark.get_dest()
+            page = dest.get_index() if dest else None
+            if title and page is not None and 0 <= page < len(pdf):
+                out.append((mark.level + 1, title, page + 1))
+    except Exception:  # damaged bookmarks don't spoil the text
+        pass
+    return out
 
 
 def pdf_ocr(body: bytes, max_pages: int, seconds: float):
