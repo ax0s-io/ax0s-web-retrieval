@@ -33,6 +33,8 @@ class LLM:
             "model": self.s.llm_model, "max_tokens": max_tokens, "reasoning_effort": effort,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
+        if effort == "none":
+            body["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.s.llm_api_key}"} if self.s.llm_api_key else {}
         self.stats["calls"] += 1
         try:

@@ -17,8 +17,8 @@ FIRST_POOL = 40  # one provider request returns up to 50 rows for the same price
 EXTRA_POOL = 25
 PLAN_QUERIES = 2
 PLAN_PAGES = 5
-JUDGED = 48  # candidates one judging call sees
-CARD_CHARS = 420
+JUDGED = 36  # candidates one judging call sees
+CARD_CHARS = 320
 ROUNDS = 2  # judging rounds; the second only when the first says evidence is missing
 DEADLINE = 14.0
 PAGE_SECONDS = 3.0
@@ -122,7 +122,7 @@ class DeepMixin:
             return out or {}
 
         first = asyncio.create_task(find(query, FIRST_POOL))
-        plan = await ask("plan", PLAN.format(today=today), goal, self.s.llm_plan_effort, 1500, 6.0)
+        plan = await ask("plan", PLAN.format(today=today), goal, self.s.llm_plan_effort, 900, 4.0)
         extra = gather(_texts(plan.get("queries"), PLAN_QUERIES), _texts(plan.get("pages"), PLAN_PAGES), EXTRA_POOL)
         try:
             rows, _ = await asyncio.gather(first, extra)
@@ -138,7 +138,7 @@ class DeepMixin:
                 break
             cards = await asyncio.to_thread(lambda: "\n\n".join(_card(i, r, focus) for i, r in enumerate(pool)))
             verdict = await ask("judge", JUDGE.format(today=today, n=max_results), f"{goal}\n\nCandidates:\n{cards}",
-                                self.s.llm_judge_effort, 1500, 7.0)
+                                self.s.llm_judge_effort, 900, 5.0)
             ids = [i for i in dict.fromkeys(verdict.get("best") or []) if isinstance(i, int) and 0 <= i < len(pool)]
             chosen = [pool[i] for i in ids] or chosen
             if verdict.get("complete") is not False or turn == ROUNDS - 1 or left() < 4:
