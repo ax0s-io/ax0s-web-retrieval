@@ -116,7 +116,12 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         result = {**await run(), "searched_at": now_iso()}
         if result["outcome"] in ("ok", "empty", "degraded"):
             ttl = self.s.news_ttl if news else self.s.search_ttl
-            self.cache.set("search", key, result, self.s.degraded_ttl if result["outcome"] == "degraded" else ttl)
+            if result["outcome"] == "degraded":
+                ttl = self.s.degraded_ttl
+            elif any(s.get("backend") == "keenable" and ("error" in s or "skipped" in s) for s in result["route"]):
+                # Good answers from the free engines, kept only until Keenable is due back.
+                ttl = min(ttl, max(self.s.degraded_ttl, self.keenable.cooldown_until - time.monotonic()))
+            self.cache.set("search", key, result, ttl)
         return {**result, "cached": False}
 
     def _web_search(self, query, news, limit, time_range, region, backend, **options):
@@ -469,7 +474,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             return rows
 
         route, merged, seen = [], [], {}
-        engine_failed = False
+        engine_failed = False  # the answer may be missing something
+        no_keenable = False  # the free engines answer in its place, which is not a worse outcome by itself
         refused: set[str] = set()  # engines that refused our IP: DDGS must not hit them again
         errors: list[SearchError] = []
 
@@ -504,7 +510,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             ]
             step_k = {"backend": "keenable", "ms": ms(tk), "results": len(clean_k)}
             if kerrs:
-                engine_failed = True  # Cache fallback briefly; never mistake an outage for a true empty.
+                no_keenable = True
                 step_k["error"] = kerrs[0]
             route.append(step_k)
             if clean_k:
@@ -513,8 +519,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             # legitimate 1-2 result answers on hyper-specific queries should return fast without a 2.5s stall.
             if (clean_k and not kerrs) or len(clean_k) >= 3:
                 keenable_satisfied = True
+                engine_failed = bool(kerrs)
         elif not news and backend == "auto" and self.s.keenable_enabled and not self.keenable.available:
-            engine_failed = True
+            no_keenable = True
             route.append({"backend": "keenable", "skipped": "cooldown", "ms": 0})
 
         reason = "backend=ddgs" if backend == "ddgs" else None
@@ -525,13 +532,14 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                     engine_query, news=news, time_range=time_range, language=lang,
                     objective=objective, on_batch=on_batch,
                 )
-                self.note("searxng", ms(t), True)
+                self.note("searxng", ms(t), bool(rows) or not unresponsive)
                 rows = candidates(rows)
                 add(rows)
                 step = {"backend": "searxng", "ms": ms(t), "results": len(rows)}
                 if unresponsive:
                     step["unresponsive_engines"] = unresponsive
-                    engine_failed = True
+                    # Two engines that answered are a full search, whatever happened to a third.
+                    engine_failed = news or len({e for r in rows for e in r["engines"]}) < 2
                     # "bing news: CAPTCHA" -> "bing", the name DDGS uses for the same upstream
                     refused = {u.split(":", 1)[0].strip().removesuffix(" news") for u in unresponsive if REFUSAL.search(u)}
                 route.append(step)
@@ -576,7 +584,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         for i, r in enumerate(results, 1):
             r["rank"] = i
         res = {"query": query, "results": results, "route": route}
-        trouble = engine_failed or bool(errors)
+        # Without Keenable, finding nothing is never proof that nothing exists.
+        trouble = engine_failed or bool(errors) or (no_keenable and not results)
         if results:
             res["outcome"] = "degraded" if trouble else "ok"
         elif not trouble:

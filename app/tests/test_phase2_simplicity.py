@@ -21,7 +21,7 @@ def test_standby_only_fills_parallel_vacancy_and_original_gets_first_lane():
             calls.append((engines[0], query))
             if len(calls) == 1:
                 await asyncio.sleep(0)
-                assert len(calls) == 2  # both dispatched before the empty reply
+                assert len(calls) >= 2  # both dispatched before the empty reply
             return [], []
 
         client._search = empty
@@ -35,10 +35,19 @@ def test_standby_only_fills_parallel_vacancy_and_original_gets_first_lane():
                 ("duckduckgo web", search.sanitize_query_for_engine(q, "duckduckgo web")),
                 ("yandex", q),
             }
-            assert "yahoo" not in {e for e, _ in calls}
+            assert ("yahoo", q) in calls  # free, so it joins
 
+        client.standby = asyncio.get_running_loop().create_future()  # busy, so nobody waits for it
         calls.clear()
+        await client.search("short question", **opts)
+        assert "yahoo" not in {e for e, _ in calls}
+
         scoped = "site:example.org " + query
+        calls.clear()
+        await client.search(scoped, **opts)
+        assert {e for e, _ in calls} == {"yandex", "duckduckgo web"}
+        client.standby = None
+        calls.clear()
         await client.search(scoped, **opts)
         assert set(calls[:2]) == {("yandex", scoped), ("yahoo", scoped)}
 
@@ -316,6 +325,40 @@ def test_searches_that_fail_together_do_not_queue_for_yahoo():
         await asyncio.wait_for(client.search("forest trails again", **opts), 0.3)
         release.set()
         await asyncio.gather(*waiting)
+
+    asyncio.run(exercise())
+
+
+def test_a_burst_shares_the_engines_and_drops_what_it_did_not_send():
+    async def exercise():
+        client = search.SearXNG(Settings(search_interval=0.001, searxng_text_engines="duckduckgo web,yandex"), None)
+        for engine in client.engines:
+            client._judge(engine, {"ok": True})
+        client._run_engines = lambda q, engines, **kw: asyncio.sleep(0, (
+            [search.result(f"https://{engines[0]}.example/{i}", q, "", "searxng", engines, None) for i in range(8)], []))
+        opts = {"news": False, "time_range": None, "language": None}
+
+        def engines(found):
+            return [{e for r in rows for e in r["engines"]} for rows, _ in found]
+
+        batch = await asyncio.gather(*(client.search(f"q{i}", **opts) for i in range(16)))
+        assert all(len(e) == 2 for e in engines(batch))
+        client.engine_next = dict.fromkeys(client.engines, asyncio.get_running_loop().time() + 5)
+        queued = engines(await asyncio.gather(*(client.search(f"r{i}", **opts) for i in range(4))))
+        assert sorted(map(sorted, queued)) == [["duckduckgo web"]] * 2 + [["yandex"]] * 2
+        client.engine_next = dict.fromkeys(client.engines, asyncio.get_running_loop().time() + 60)
+        rows, errors = await client.search("s", **opts)
+        assert not rows and "already queued" in errors[0]
+
+        # A search given up while it waits gives its start back.
+        del client._run_engines
+        before = client.engine_next["yandex"]
+        waiting = asyncio.create_task(client._run_engines("t", ["yandex"], time_range=None, language=None, page=1))
+        await asyncio.sleep(0)
+        assert client.engine_next["yandex"] > before
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        assert client.engine_next["yandex"] == pytest.approx(before)
 
     asyncio.run(exercise())
 
