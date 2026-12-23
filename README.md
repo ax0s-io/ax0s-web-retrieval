@@ -68,6 +68,14 @@ Connect an MCP client to `http://127.0.0.1:8890/mcp`:
 
 For any deployment reachable beyond localhost, copy `.env.example` to `.env`, generate a random `SEARXNG_SECRET` with `openssl rand -hex 32`, and set `ALLOWED_HOSTS` to the hostnames clients will use.
 
+## Unreleased
+
+- **Ask one document directly:** `site:host/path words` with excerpts now opens that page or file and returns it first, whole when it fits. JSON records stay on one line so values keep their labels.
+- **Faster self-hosted search:** eight queries at once dropped from a median of 1.9 s to 0.7 s on recorded engine answers, and a full self-hosted answer is now `ok` instead of `degraded`.
+- **More pages open:** of 825 addresses that had failed before, 398 now read in full, up from 306. Papers a publisher refuses come from a public copy when Unpaywall lists one.
+- **Fewer Keenable credits:** near-identical requests share one upstream answer, and the keyless pool can go first (`KEENABLE_PUBLIC_FIRST`).
+- **Optional deep search:** `depth: deep` lets a model you run plan searches and order results. Experimental and off by default.
+
 ## What is in v0.2.1
 
 - **Structured RSS and Atom feed parsing:** bounded XML parsing extracts titles, publication dates, links, and summaries from RSS/Atom feeds while keeping XML-declared XHTML routed through HTML extraction.

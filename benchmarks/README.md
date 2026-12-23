@@ -179,6 +179,19 @@ Search failures and invalid grades go to `track3_fresh.errors.jsonl` and stop th
 
 Set `ANTHROPIC_API_KEY` when using `--llm anthropic` (or pass `--llm claude` to call the Claude CLI).
 
+## Development comparisons in the Artificial Analysis setup (Dec 23, 2026)
+
+Small paired runs used to choose changes, not benchmark results to quote. The agent was GPT-5.6 Luna at medium effort with up to 25 turns, graded by GPT-6.1 Terra with the published prompts, and Keenable's keyless pool behind the gateway. Search results naming a benchmark or repeating a question were removed for every version.
+
+| Benchmark | Before (`d112fbf`) | After, standard | After, `depth: deep` |
+|---|---|---|---|
+| DeepSearchQA, 40 questions, mean F1 | 87.0 | 90.8 (6 better, 2 worse) | not run on all 40 |
+| DeepSearchQA, first 20 of those | 88.2 | 91.9 | 90.0 |
+| BrowseComp, 14 questions correct | not run | 11 | 11 |
+| Omniscience questions, 45 correct | not run | 35 (37 with an `objective`) | 40 (always with one) |
+
+The DeepSearchQA gain has a 95% interval of -1.1 to +10.6 points, so it is likely but not proven. The deep search model was Muse Glimmer 1.5 30B, run locally. Deep searches made about twice as many provider requests and took 2 to 3 times as long, which is why `standard` stays the default. None of this is a run by Artificial Analysis, whose grader and question sample can score differently.
+
 ## Agent track: up to 10 searches per question (Dec 22, 2026, commit `61ceb85`)
 
 `run_agent.py` rebuilds upstream's `runs/agent-2026-11`: a Haiku 5.5 agent with one `search` tool answers FRAMES, DeepSearchQA and BrowseComp questions with up to 10 searches. "Correct and supported" means the answer is right and the search results state it. DeepSearchQA scores are F1.
