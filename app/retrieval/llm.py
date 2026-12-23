@@ -18,6 +18,12 @@ class LLM:
         self.sem = asyncio.Semaphore(max(1, s.llm_concurrency))
         self.client = httpx.AsyncClient(proxy=s.llm_proxy or None, trust_env=False)
         self.stats: Counter = Counter()
+        self.running = 0  # including calls waiting for a slot
+
+    @property
+    def busy(self) -> bool:
+        """Half the model's slots are taken: leave the rest to steps that matter more."""
+        return self.running >= max(1, self.s.llm_concurrency // 2)
 
     @property
     def enabled(self) -> bool:
@@ -37,6 +43,7 @@ class LLM:
             body["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.s.llm_api_key}"} if self.s.llm_api_key else {}
         self.stats["calls"] += 1
+        self.running += 1
         try:
             async with asyncio.timeout(timeout), self.sem:
                 r = await self.client.post(f"{self.s.llm_base_url.rstrip('/')}/chat/completions", json=body,
@@ -52,5 +59,7 @@ class LLM:
                 return out
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as e:
             log.warning("model call failed: %s", type(e).__name__)
+        finally:
+            self.running -= 1
         self.stats["errors"] += 1
         return None

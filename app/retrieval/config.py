@@ -60,7 +60,7 @@ class Settings:
     llm_proxy: str = ""  # set to the egress proxy for a public endpoint; a local one is reached directly
     llm_concurrency: int = 4
     llm_plan_effort: str = "low"
-    llm_judge_effort: str = "low"
+    llm_judge_effort: str = "none"
     fused_branch_reserve: bool = False  # opt-in: reserve speculative reads for slower subqueries
     fetch_concurrency: int = 24
     host_concurrency: int = 1  # simultaneous requests to one host

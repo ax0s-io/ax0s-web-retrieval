@@ -20,7 +20,7 @@ PLAN_PAGES = 5
 JUDGED = 36  # candidates one judging call sees
 CARD_CHARS = 320
 ROUNDS = 2  # judging rounds; the second only when the first says evidence is missing
-DEADLINE = 14.0
+DEADLINE = 8.0
 PAGE_SECONDS = 2.5
 EXTRA_SECONDS = 3.0  # extra searches and pages that take longer are dropped
 
@@ -122,7 +122,8 @@ class DeepMixin:
             return out or {}
 
         first = asyncio.create_task(find(query, FIRST_POOL))
-        plan = await ask("plan", PLAN.format(today=today), goal, self.s.llm_plan_effort, 900, 4.0)
+        # An agent that sends several searches at once has already spread out, so planning yields to judging.
+        plan = {} if self.llm.busy else await ask("plan", PLAN.format(today=today), goal, self.s.llm_plan_effort, 900, 3.0)
         extra = gather(_texts(plan.get("queries"), PLAN_QUERIES), _texts(plan.get("pages"), PLAN_PAGES), EXTRA_POOL)
         try:
             rows, _ = await asyncio.gather(first, extra)
@@ -138,10 +139,10 @@ class DeepMixin:
                 break
             cards = await asyncio.to_thread(lambda: "\n\n".join(_card(i, r, focus) for i, r in enumerate(pool)))
             verdict = await ask("judge", JUDGE.format(today=today, n=max_results), f"{goal}\n\nCandidates:\n{cards}",
-                                self.s.llm_judge_effort, 900, 5.0)
+                                self.s.llm_judge_effort, 900, 3.0)
             ids = [i for i in dict.fromkeys(verdict.get("best") or []) if isinstance(i, int) and 0 <= i < len(pool)]
             chosen = [pool[i] for i in ids] or chosen
-            if verdict.get("complete") is not False or turn == ROUNDS - 1 or left() < 4:
+            if verdict.get("complete") is not False or turn == ROUNDS - 1 or left() < 3:
                 break
             lists.clear()
             # Only searches here, never addresses: by now the model has read untrusted text, and a page could
