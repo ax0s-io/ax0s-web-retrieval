@@ -302,7 +302,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
             else:
                 out = await asyncio.gather(*(
                     self._or_failed(q, self._deep_one(q, max_results, time_range, region, backend, fresh, excerpt_chars, policy, obj)
-                                    if deep and not SECRET.search(f"{q} {obj or ''}") else
+                                    if deep and SiteScope.parse(q) is None and not SECRET.search(f"{q} {obj or ''}") else
                                     self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts,
                                                      excerpt_chars, policy, obj))
                     for q in queries
