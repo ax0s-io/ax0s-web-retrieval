@@ -129,7 +129,7 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-On Dec 22, 2026, 1,617 offline app tests passed, and so did 10 browser tests against real Chrome (`CHROME_TEST=1`, needs Docker). See [validation details](VALIDATION.md).
+On Dec 23, 2026, 1,641 offline app tests passed, and so did 10 browser tests against real Chrome (`CHROME_TEST=1`, needs Docker). See [validation details](VALIDATION.md).
 
 ```sh
 cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
+import hmac
 import json
 import math
 import re
@@ -761,11 +762,12 @@ class KeenableSearch:
                 if not pool.api_key:
                     body = {**body, "mode": "pro", "max_results": max(15, body["max_results"])}
                 # The same upstream request serves any max_results, objective or excerpt size.
-                key = json.dumps(body, sort_keys=True)
+                # The digest keeps each key's answers apart without storing the key.
+                key = json.dumps([hmac.digest(pool.api_key.encode(), b"retrieval/keenable", "sha256")[:16].hex(), body], sort_keys=True)
                 if self.cache and not fresh and (items := self.cache.get("keenable", key)):
                     if dispatched is not None:
                         dispatched.set()
-                    return httpx.Response(200, json={"results": items}), []
+                    return httpx.Response(200, content=json.dumps({"results": items})), []  # ASCII, so odd characters survive
                 if (sent := CALL_SENT.get()) is not None:
                     sent[0] += 1
                 headers = {

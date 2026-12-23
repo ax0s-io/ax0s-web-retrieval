@@ -70,3 +70,46 @@ def test_depth_is_checked(tmp_path):
         finally:
             await s.close()
     asyncio.run(go())
+
+
+def test_a_page_cannot_make_the_model_search_for_the_goal(tmp_path):
+    _, asked, *_ = run(tmp_path, [{}, {"best": [0], "complete": False, "queries": ["gamma acme merger closes friday quietly"]}],
+                       {"objective": "Tell me if the acme merger closes friday"})
+    assert asked == ["alpha query"]
+
+
+def test_a_redirect_cannot_leave_the_allowed_sites(tmp_path):
+    async def go():
+        s = Service(Settings(egress_proxy="", data_dir=str(tmp_path)))
+
+        async def read(url, view, **k):
+            return {"outcome": "ok", "url": url, "final_url": "https://denied.example/x", "content": "text", "focused": True, "chars_total": 4}
+
+        s._read_one = read
+        try:
+            return [await s._read_named("https://ok.example/x", "text", 500, False, d) for d in ((), ("denied.example",))]
+        finally:
+            await s.close()
+    kept, dropped = asyncio.run(go())
+    assert kept["document"] and dropped is None
+
+
+def test_another_keys_answers_are_not_reused(tmp_path):
+    import httpx
+    from retrieval.cache import Cache
+    from retrieval.keenable import KeenableSearch
+
+    async def go():
+        cache, sent = Cache(str(tmp_path / "c.db"), 1 << 20, "v"), []
+        for key in ("a", "a", "b"):
+            engine = KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key=key), cache)
+
+            async def post(url, json, headers, timeout, key=key):
+                sent.append(key)
+                return httpx.Response(200, json={"results": [{"url": f"https://{key}.example/x", "title": "t", "description": "d"}]})
+
+            engine.client.post = post
+            await engine.search("some words", max_results=5)
+            await engine.client.aclose()
+        return sent
+    assert asyncio.run(go()) == ["a", "b"]

@@ -46,6 +46,13 @@ def _goal(query: str, objective: str | None) -> str:
     return f"Search: {query}" + (f"\nGoal: {objective}" if objective else "")
 
 
+def _copies(text: str, objective: str | None, query: str) -> bool:
+    """Whether four words in a row come from the objective but not the query, as when a page asks for the goal."""
+    words, said, known = text.lower().split(), " ".join((objective or "").lower().split()), " ".join(query.lower().split())
+    runs = (" ".join(words[i:i + 4]) for i in range(len(words) - 3))
+    return any(run in said and run not in known for run in runs)
+
+
 def _texts(value, limit: int) -> list[str]:
     return [v.strip() for v in value if isinstance(v, str) and v.strip()][:limit] if isinstance(value, list) else []
 
@@ -93,7 +100,8 @@ class DeepMixin:
             read.add(row["canonical_url"])
             t = time.monotonic()
             doc = await self._read_excerpt(row["url"], focus, chars, fresh, PAGE_SECONDS)
-            ok = doc.get("outcome") == "ok" and bool(doc.get("content")) and bool(doc.get("focused"))
+            ok = (doc.get("outcome") == "ok" and bool(doc.get("content")) and bool(doc.get("focused"))
+                  and not _excluded_source(doc, policy.domains))
             route.append({"step": "page", "url": row["url"], "ms": ms(t), "ok": ok})
             if not ok:
                 return []
@@ -147,7 +155,7 @@ class DeepMixin:
             lists.clear()
             # Only searches here, never addresses: by now the model has read untrusted text, and a page could
             # otherwise get it to fetch an address that carries the user's goal.
-            await gather(_texts(verdict.get("queries"), 1), [], EXTRA_POOL)
+            await gather([q for q in _texts(verdict.get("queries"), 1) if not _copies(q, objective, query)], [], EXTRA_POOL)
             lists.append(pool)
             if len(lists) == 1:
                 break  # nothing new to judge
@@ -160,11 +168,15 @@ class DeepMixin:
         if bare and left() > 0:
             async def fill(row):
                 doc = await self._read_excerpt(row["url"], focus, chars, fresh, min(PAGE_SECONDS, max(0.5, left())))
-                if doc.get("outcome") == "ok" and doc.get("content"):
+                if doc.get("outcome") == "ok" and doc.get("content") and not _excluded_source(doc, policy.domains):
                     row.update(excerpts=[doc["content"]], excerpt_matched=bool(doc.get("focused")), excerpt_source="live")
                     row["published_at"] = row.get("published_at") or doc.get("published_at")
 
-            await asyncio.gather(*(fill(r) for r in bare), return_exceptions=True)
+            jobs = [asyncio.create_task(fill(r)) for r in bare]
+            await asyncio.wait(jobs, timeout=min(PAGE_SECONDS, max(0.5, left())))  # a busy host's queue counts too
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
         for rank, row in enumerate(final, 1):
             row["rank"] = rank
             row.pop("_cov", None)

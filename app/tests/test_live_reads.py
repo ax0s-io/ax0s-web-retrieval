@@ -458,8 +458,18 @@ def test_refused_paper_is_read_from_a_public_copy_that_is_that_paper(make, monke
 def test_unreachable_name_is_tried_with_www_over_https(make, monkeypatch):
     svc = make()
     down = FetchError("could not connect to the site", kind="unreachable")
-    serve(svc, monkeypatch, {"http://site.example/a?b=1": down, "https://site.example/a?b=1": down, "https://www.site.example/a?b=1": ARTICLE.encode()})
-    assert read(svc, "http://site.example/a?b=1")["final_url"] == "https://www.site.example/a?b=1"
+    seen = serve(svc, monkeypatch, {"http://site.example/a": down, "https://site.example/a": down, "https://www.site.example/a": ARTICLE.encode(),
+                                    "https://site.example/a?token=1": down})
+    assert read(svc, "http://site.example/a")["final_url"] == "https://www.site.example/a"
+    read(svc, "https://site.example/a?token=1")  # a query may hold a secret for this host alone
+    assert not any("www." in u and "token" in u for u in seen)
+
+
+def test_only_paper_addresses_reach_the_doi_registries():
+    from retrieval.sources import paper_doi
+    assert paper_doi("https://files.example/releases/10.2024/customer-files/ticket") is None
+    assert paper_doi("https://link.springer.com/article/10.1007/s00134-020-05991-x") == "10.1007/s00134-020-05991-x"
+    assert paper_doi("https://pub.example/doi/full/10.1234/abc.5") == "10.1234/abc.5"
 
 
 def test_missing_page_that_asks_for_javascript_is_missing(make, monkeypatch):

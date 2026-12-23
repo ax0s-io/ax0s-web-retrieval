@@ -441,6 +441,12 @@ def youtube_doc(url: str, page: str) -> dict | None:
 # ---- fallbacks ------------------------------------------------------------------------------------
 
 DOI = re.compile(r"/(10\.\d{4,9}/[^?#\s]+)")
+# Only addresses shaped like a paper's go to the registries: "/doi/10...", or a site known to put DOIs in its paths.
+DOI_PATH = re.compile(r"/doi/(?:[a-z]+/)?10\.\d{4,9}/", re.I)
+PAPER_SITE = re.compile(r"(?:^|\.)(?:doi\.org|springer\.com|iop\.org|aps\.org|oup\.com|frontiersin\.org|biorxiv\.org|medrxiv\.org"
+                        r"|degruyter(?:brill)?\.com|karger\.com|aip\.org|aeaweb\.org|copernicus\.org|plos\.org|ssrn\.com|researchsquare\.com"
+                        r"|projecteuclid\.org|annualreviews\.org|dagstuhl\.de|jstor\.org|acm\.org|wiley\.com|biomedcentral\.com"
+                        r"|reference-global\.com|numdam\.org|mathdoc\.fr|ieeecomputersociety\.org)$", re.I)
 # Publishers whose addresses hold the number their DOI is made of.
 DOI_FROM = (
     (re.compile(r"^https?://(?:papers\.|www\.)?ssrn\.com/(?:abstract=|[^#]*[?&]abstract_?id=)(\d+)", re.I), "10.2139/ssrn."),
@@ -457,7 +463,7 @@ CROSSREF = "https://api.crossref.org/works"
 
 def paper_doi(url: str) -> str | None:
     """The DOI in, or worked out from, a doi.org link or a publisher's article URL."""
-    if doi := doi_of(url):
+    if (PAPER_SITE.search(host_of(url)) or DOI_PATH.search(unquote(urlsplit(url).path))) and (doi := doi_of(url)):
         return doi
     if m := AANDA.match(url):
         return f"10.1051/0004-6361/20{m[2]}{m[1]}"

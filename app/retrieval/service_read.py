@@ -236,7 +236,8 @@ class ReadMixin:
             return None
         parts = urlsplit(url)
         host = parts.hostname or ""
-        if parts.port or not re.search(r"[a-z]$", host):  # an IP address has no other name
+        # An IP address has no other name, and a query may hold a token meant for this host alone.
+        if parts.port or parts.query or not re.search(r"[a-z]$", host):
             return None
         twin = host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
 

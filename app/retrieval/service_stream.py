@@ -112,7 +112,7 @@ class StreamingMixin:
                 route.insert(0, {"backend": "scholar", "ms": ms(t0), "results": len(papers)})
             pool = self._combine(query, focus_obj, res["results"], articles, papers, max_results, excerpt_chars, excluded)
             if neural and follow:
-                planner = _Followup(self, query, focus_obj, max_results, excerpt_chars, excluded, route, graph)
+                planner = _Followup(self, query, focus_obj, max_results, excerpt_chars, excluded, route, graph, fresh)
                 pool = await planner.run(pool, _unique([*ready.values(), *articles]))
             rows = [{**r, "rank": i} for i, r in enumerate(pool[:max_results], 1)]
             if rows:
@@ -135,12 +135,12 @@ class StreamingMixin:
 class _Followup:
     """Bounded one-search state. Only rows retained in the visible window can close a gap."""
 
-    def __init__(self, service, query, focus, limit, chars, excluded, route, graph):
+    def __init__(self, service, query, focus, limit, chars, excluded, route, graph, fresh=False):
         self.service, self.query, self.focus = service, query, focus
         self.limit, self.chars, self.route = limit, chars, route
         self.excluded = lambda url: _domain_excluded(url, excluded)
         self.wiki_enabled = service.s.wikipedia_fast_path and "_read_one" not in service.__dict__
-        self.graph = graph
+        self.graph, self.fresh = graph, fresh
 
     def _plan(self):
         # Keep first-hop witnesses available for binding even if a promotion failed.
@@ -258,7 +258,7 @@ class _Followup:
             try:
                 return await self.service.keenable.search(
                     q, mode="realtime", objective=self.plan.target_predicate or self.focus, max_results=6,
-                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True,
+                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True, fresh=self.fresh,
                 )
             except Exception as exc:
                 return [], [type(exc).__name__]

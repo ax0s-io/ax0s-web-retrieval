@@ -365,7 +365,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
                     "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
 
     async def _deep_one(self, query, max_results, time_range, region, backend, fresh, chars, policy, objective) -> dict:
-        key = "deep:" + self._search_cache_key(query, "general", time_range, region, backend, True, chars, objective, policy,
+        key = f"deep:{max_results}:" + self._search_cache_key(query, "general", time_range, region, backend, True, chars, objective, policy,
                                                settings=self.s, max_results=max_results)
 
         def run():
@@ -429,7 +429,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
         named = result("https://" + site, site, "", "direct", ["direct"], None) if excerpts and scope and scope.path and not news else None
         if named and (_excluded_source(named, excluded) or policy.dated):
             named = None
-        reading = asyncio.create_task(self._read_named(named["url"], focus_obj, excerpt_chars, fresh)) if named else None
+        reading = asyncio.create_task(self._read_named(named["url"], focus_obj, excerpt_chars, fresh, excluded)) if named else None
         try:
             res = await self._shared(
                 ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),

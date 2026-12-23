@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from collections import Counter, deque
+from functools import partial
 
 from . import content, multihop, routing, wiki
 from .excerpts import BranchReserve, Start, cap_service
@@ -214,19 +215,21 @@ class ExcerptMixin:
             return {**doc, "content": text, "focused": matched, "_focus_cov": cov}
         return doc
 
-    async def _read_named(self, url, focus, chars, fresh) -> dict | None:
+    async def _read_named(self, url, focus, chars, fresh, excluded=()) -> dict | None:
         """The one document a site: search names: whole if it fits, else a long passage. None if it doesn't match."""
         view = {"objective": focus, "max_chars": min(12_000, chars * DOCUMENT_SHARE), "offset": 0, "section": None, "format": "auto"}
+        # Not the shared read: that one outlives its caller, and would hold the host's slot after we give up.
+        read = partial(self._read_one, url, render="never", http_timeout=DOCUMENT_SECONDS, http_retries=1)
         try:
             async with asyncio.timeout(DOCUMENT_SECONDS):
-                doc = await self._read_one(url, view, "never", fresh)
+                doc = await read(view=view, fresh=fresh)
                 if doc.get("outcome") != "ok" or not doc.get("content") or not doc.get("focused"):
                     return None
                 if len(doc["content"]) < doc.get("chars_total", 0) <= view["max_chars"]:
-                    doc = await self._read_one(url, {**view, "objective": None}, "never", False)
+                    doc = await read(view={**view, "objective": None}, fresh=False)
         except TimeoutError:
             return None
-        if doc.get("outcome") != "ok" or not doc.get("content"):
+        if doc.get("outcome") != "ok" or not doc.get("content") or _excluded_source(doc, excluded):
             return None
         out = {"excerpts": [doc["content"]], "excerpt_matched": True, "excerpt_source": "live", "document": True}
         return {**out, **{k: doc[k] for k in ("title", "published_at") if doc.get(k)}}
