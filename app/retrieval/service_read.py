@@ -580,7 +580,7 @@ class ReadMixin:
                     step["error"] = "not_the_paper"
                     continue
                 doc.pop("raw_sha", None)
-                return {**doc, "title": title, "backend": f"open-copy+{doc['backend']}", "cache_control": "",
+                return {**doc, "title": title, "backend": f"open-copy+{doc['backend']}",
                         "warning": f"{said}; this is a public copy ({version}) from {host_of(url)} that Unpaywall lists for doi:{doi}"}
             try:
                 record = await registry
