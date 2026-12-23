@@ -75,7 +75,7 @@ class DeepMixin:
 
         async def find(q: str, pool: int):
             res = await self._web_search(q, False, pool, time_range, region, backend, objective=focus, excerpts=True,
-                                         excerpt_chars=chars, visible_results=10, policy=policy)
+                                         excerpt_chars=chars, visible_results=10, policy=policy, fresh=fresh)
             route.extend({**step, "query": q} for step in res["route"])
             outcomes.append(res["outcome"])
             rows = clean_rows(res["results"], q)

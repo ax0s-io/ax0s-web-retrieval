@@ -753,7 +753,7 @@ class KeenableSearch:
                 if pool is None:
                     return None, errs or [why]
                 if not pool.api_key:
-                    body = {**body, "mode": "pro", "max_results": 15}
+                    body = {**body, "mode": "pro", "max_results": max(15, body["max_results"])}
                 # The same upstream request serves any max_results, objective or excerpt size.
                 key = json.dumps(body, sort_keys=True)
                 if self.cache and not fresh and (items := self.cache.get("keenable", key)):
