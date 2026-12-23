@@ -86,7 +86,7 @@ class StreamingMixin:
             scholar_task = asyncio.create_task(scholar.search_scholarly(self.fetcher, query, focus_obj, timeout=.85))
         search_task = asyncio.create_task(self._web_search(
             query, False, 20, time_range, region, backend, objective=focus_obj, on_batch=on_local_batch if defer_focus else reads.offer,
-            excerpts=True, excerpt_chars=excerpt_chars, policy=policy, visible_results=max_results,
+            excerpts=True, excerpt_chars=excerpt_chars, policy=policy, visible_results=max_results, fresh=fresh,
         ))
         try:
             done = set()
@@ -244,7 +244,7 @@ class _Followup:
                 evidence.extend(await self._wiki("multihop_wikigraph", links, self.focus, trusted=False))
         used_residual = await self._residual(evidence)
         queries = self.plan.realtime_queries or ([self.plan.realtime_query] if self.plan.realtime_query else [])
-        if queries and self.service.keenable.available:  # Respect a cooldown begun by the initial search.
+        if queries and self.service.keenable.spare:  # Respect a cooldown or a low pool after the initial search.
             hits = await self._realtime(queries[:2])
             self._merge(hits, trusted=self.plan.trusted_followup)
             if hits and not used_residual:
