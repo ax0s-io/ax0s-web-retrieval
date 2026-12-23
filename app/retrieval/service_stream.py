@@ -86,7 +86,7 @@ class StreamingMixin:
             scholar_task = asyncio.create_task(scholar.search_scholarly(self.fetcher, query, focus_obj, timeout=.85))
         search_task = asyncio.create_task(self._web_search(
             query, False, 20, time_range, region, backend, objective=focus_obj, on_batch=on_local_batch if defer_focus else reads.offer,
-            excerpts=True, excerpt_chars=excerpt_chars, policy=policy, visible_results=max_results,
+            excerpts=True, excerpt_chars=excerpt_chars, policy=policy, visible_results=max_results, fresh=fresh,
         ))
         try:
             done = set()
@@ -112,7 +112,7 @@ class StreamingMixin:
                 route.insert(0, {"backend": "scholar", "ms": ms(t0), "results": len(papers)})
             pool = self._combine(query, focus_obj, res["results"], articles, papers, max_results, excerpt_chars, excluded)
             if neural and follow:
-                planner = _Followup(self, query, focus_obj, max_results, excerpt_chars, excluded, route, graph)
+                planner = _Followup(self, query, focus_obj, max_results, excerpt_chars, excluded, route, graph, fresh)
                 pool = await planner.run(pool, _unique([*ready.values(), *articles]))
             rows = [{**r, "rank": i} for i, r in enumerate(pool[:max_results], 1)]
             if rows:
@@ -135,12 +135,12 @@ class StreamingMixin:
 class _Followup:
     """Bounded one-search state. Only rows retained in the visible window can close a gap."""
 
-    def __init__(self, service, query, focus, limit, chars, excluded, route, graph):
+    def __init__(self, service, query, focus, limit, chars, excluded, route, graph, fresh=False):
         self.service, self.query, self.focus = service, query, focus
         self.limit, self.chars, self.route = limit, chars, route
         self.excluded = lambda url: _domain_excluded(url, excluded)
         self.wiki_enabled = service.s.wikipedia_fast_path and "_read_one" not in service.__dict__
-        self.graph = graph
+        self.graph, self.fresh = graph, fresh
 
     def _plan(self):
         # Keep first-hop witnesses available for binding even if a promotion failed.
@@ -244,7 +244,7 @@ class _Followup:
                 evidence.extend(await self._wiki("multihop_wikigraph", links, self.focus, trusted=False))
         used_residual = await self._residual(evidence)
         queries = self.plan.realtime_queries or ([self.plan.realtime_query] if self.plan.realtime_query else [])
-        if queries and self.service.keenable.available:  # Respect a cooldown begun by the initial search.
+        if queries and self.service.keenable.spare:  # Respect a cooldown or a low pool after the initial search.
             hits = await self._realtime(queries[:2])
             self._merge(hits, trusted=self.plan.trusted_followup)
             if hits and not used_residual:
@@ -258,7 +258,7 @@ class _Followup:
             try:
                 return await self.service.keenable.search(
                     q, mode="realtime", objective=self.plan.target_predicate or self.focus, max_results=6,
-                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True,
+                    visible_results=6, excerpts=True, excerpt_chars=min(self.chars, 1600), timeout=.65, allow_rescue=False, followup=True, fresh=self.fresh,
                 )
             except Exception as exc:
                 return [], [type(exc).__name__]

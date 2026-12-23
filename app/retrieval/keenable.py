@@ -2,17 +2,21 @@
 
 Uses Keenable's documented JSON API over persistent HTTP keep-alive connections through the
 Smokescreen egress proxy. Keyless mode uses `/v1/search/public` with `X-Keenable-Title`;
-setting `KEENABLE_API_KEY` switches to `/v1/search` (subject to provider billing).
-Respects `X-RateLimit-Remaining` / `429` cleanly by cooling down until reset so SearXNG serves
-uninterrupted fallback.
+setting `KEENABLE_API_KEY` switches to `/v1/search` (subject to provider billing). The two are
+separate pools (`_Pool`) with their own pacing, quota and cooldown, and either can stand in for the
+other. A pool that is empty or refusing rests until its reset while SearXNG serves the searches.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import Counter
 from collections.abc import Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
+import hmac
+import json
 import math
 import re
 import string
@@ -23,13 +27,22 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import content, routing
+from .cache import Cache
 from .config import Settings
 from .search import RECENCY_QUERY, SiteScope, result
 from .service_common import SourcePolicy, _excluded_source, encodable
 from .net import retry_after_seconds
 
 KEENABLE_BASE = "https://api.keenable.ai"
+NO_CREDITS_SECONDS = 3600  # try the key again hourly, in case someone added credits
 KEENABLE_TITLE = "ax0s-web-retrieval/0.2.1"
+LOW_CREDITS = 20_000  # a fifth of the free monthly allowance: say so in /health while there is time to act
+# Public pool first: spend a credit rather than queue this much longer. With few credits left, wait more.
+SPILL_AFTER_S, SPILL_LOW_S = 0.15, 1.0
+# With only the public pool, ration once fewer than this many requests are left per hour until it resets:
+# each tool call still gets its first few queries, so one big batch can't use up the hour for everyone.
+RATION_BELOW = 400
+RATION_PER_CALL = 2
 MIN_EXCERPT_CHARS = 160
 HEDGE_PRO_AFTER_S = 0.85
 HEDGE_PRO_CAP_S = 1.6
@@ -53,6 +66,8 @@ MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 MD_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\((?:https?://|/)[^)\s]+\)")
 WIKI_NOISE_RE = re.compile(r"Jump to navigation\s*Jump to search|\[edit\]", re.I)
 MULTI_NL_RE = re.compile(r"\n{3,}")
+# How many searches the current tool call has sent upstream. A list, so its parallel queries share one count.
+CALL_SENT: ContextVar[list[int] | None] = ContextVar("keenable_call_sent", default=None)
 TIME_RANGE_DAYS = {"day": 2, "week": 8, "month": 32, "year": 366}
 
 
@@ -359,41 +374,140 @@ def initial_mode(query: str, settings: Settings, mode: str | None = None) -> tup
     return effective, False
 
 
+class _Pool:
+    """One allowance at Keenable: the API key's organization, or the keyless pool of our IP address."""
+
+    def __init__(self, api_key: str = ""):
+        self.api_key = api_key
+        self.url = f"{KEENABLE_BASE}/v1/search" + ("" if api_key else "/public")
+        # Token bucket under Keenable's documented 10 req/s cap for a key. An agent's 1-4 parallel
+        # queries start at once, and sustained load is paced without 429 bursts.
+        self.rate, self.burst = (9.0, 4.0) if api_key else (7.0, 2.0)
+        self.sem = asyncio.Semaphore(8 if api_key else 4)
+        self.pace_lock = asyncio.Lock()
+        self.tokens = self.burst
+        self.last_refill = time.monotonic()
+        self.queued = 0
+        self.cooldown_until = 0.0
+        self.remaining: int | None = None  # this hour (keyless responses only)
+        self.reset_at: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        return time.monotonic() >= self.cooldown_until
+
+    def cool(self, seconds: float) -> None:
+        self.cooldown_until = max(self.cooldown_until, time.monotonic() + seconds)
+
+    def wait(self) -> float:
+        """Seconds a request would queue if it joined now."""
+        tokens = min(self.burst, self.tokens + (time.monotonic() - self.last_refill) * self.rate)
+        return max(0.0, (self.queued + 1 - tokens) / self.rate)
+
+    @asynccontextmanager
+    async def slot(self):
+        """Hold one of the pool's connections, after waiting for its turn."""
+        self.queued += 1
+        waiting = True
+        try:
+            async with self.sem:
+                async with self.pace_lock:
+                    now = time.monotonic()
+                    self.tokens = min(self.burst, self.tokens + (now - self.last_refill) * self.rate)
+                    self.last_refill = now
+                    if self.tokens < 1.0:
+                        await asyncio.sleep((1.0 - self.tokens) / self.rate)
+                        self.last_refill = time.monotonic()
+                        self.tokens = 0.0
+                    else:
+                        self.tokens -= 1.0
+                self.queued -= 1
+                waiting = False
+                yield
+        finally:
+            self.queued -= waiting
+
+    def low(self) -> bool:
+        """Fewer requests left than a fair share of the rest of the hour."""
+        if self.remaining is None or not self.reset_at:
+            return False
+        left = (datetime.fromisoformat(self.reset_at) - datetime.now(timezone.utc)).total_seconds()
+        return 0 < left and self.remaining - self.queued < RATION_BELOW * left / 3600
+
+
 class KeenableSearch:
-    def __init__(self, s: Settings):
+    def __init__(self, s: Settings, cache: Cache | None = None):
         self.s = s
+        self.cache = cache
         self.client = httpx.AsyncClient(
             proxy=s.egress_proxy or None,
             trust_env=False,
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
         )
-        # Token-bucket rate limiter matching Keenable's documented 10 req/s cap: allows an agent's
-        # 1-4 parallel tool calls in one turn to fire immediately (0ms sleep!) while smoothly pacing
-        # sustained load at 9.0 req/s (keyed) / 7 req/s (keyless) with zero 429 burst storms.
-        self.sem = asyncio.Semaphore(8 if (s.keenable_api_key or "").strip() else 4)
-        self.pace_lock = asyncio.Lock()
-        self._tokens: float = 4.0 if (s.keenable_api_key or "").strip() else 2.0
-        self._last_refill: float = time.monotonic()
-        self.cooldown_until: float = 0.0
-        self.last_remaining: int | None = None
+        key = (s.keenable_api_key or "").strip()
+        self.key = _Pool(key) if key else None
+        # Without a key the public pool is the only one. With one, using it is a setting.
+        self.public = _Pool() if not key or s.keenable_public_fallback or s.keenable_public_first else None
+        self.no_credits_until: float = 0.0
+        self.credits_remaining: int | None = None
         self.consecutive_errors: int = 0
-        self.reset_at: str | None = None
         self.dispatches = Counter()
         self.statuses = Counter()
+        self.by_pool = Counter()
 
     def request_stats(self) -> dict:
         sent = self.dispatches.total()
+        shown = self.public or self.key
         return {"dispatched": sent, "in_flight": sent - self.statuses.total(),
-                "by_purpose": dict(self.dispatches), "by_status": dict(self.statuses),
-                "quota_remaining": self.last_remaining, "quota_reset_at": self.reset_at,
-                "cooldown_s": max(0, math.ceil(self.cooldown_until - time.monotonic()))}
+                "by_purpose": dict(self.dispatches), "by_status": dict(self.statuses), "by_pool": dict(self.by_pool),
+                "quota_remaining": shown.remaining, "quota_reset_at": shown.reset_at,
+                "key_out_of_credits": self.out_of_credits, "credits_remaining": self.credits_remaining,
+                "cooldown_s": math.ceil(self.resumes_in)}
 
     async def close(self):
         await self.client.aclose()
 
     @property
+    def pools(self) -> list[_Pool]:
+        return [p for p in (self.key, self.public) if p]
+
+    @property
     def available(self) -> bool:
-        return bool(self.s.keenable_enabled) and time.monotonic() >= self.cooldown_until
+        return bool(self.s.keenable_enabled) and (self._key_ready() or bool(self.public and self.public.ready))
+
+    @property
+    def resumes_in(self) -> float:
+        """Seconds until a pool may take searches again."""
+        ends = [max(p.cooldown_until, self.no_credits_until if p is self.key else 0.0) for p in self.pools]
+        return max(0.0, min(ends) - time.monotonic())
+
+    @property
+    def out_of_credits(self) -> bool:
+        return time.monotonic() < self.no_credits_until
+
+    def _key_ready(self) -> bool:
+        return self.key is not None and self.key.ready and not self.out_of_credits
+
+    @property
+    def spare(self) -> bool:
+        """Whether there is room for optional extra searches."""
+        return self._key_ready() or bool(self.public and self.public.ready and not self.public.low())
+
+    def _pick(self, purpose: str, mode: str, tried: _Pool | None = None) -> tuple[_Pool | None, str]:
+        """The pool for this request, or why there is none. Only the key serves realtime and extra searches."""
+        key = self.key if self._key_ready() and tried is not self.key else None
+        if purpose not in ("primary", "followup"):
+            return key, "keenable: cooling down"
+        public = self.public if self.public and self.public.ready and tried is not self.public else None
+        few = self.credits_remaining is not None and self.credits_remaining < LOW_CREDITS
+        if key and not (self.s.keenable_public_first and public and mode == "pro"
+                        and public.wait() - key.wait() <= (SPILL_LOW_S if few else SPILL_AFTER_S)):
+            return key, ""
+        if public is None:
+            return None, "keenable: cooling down"
+        if key is None and (sent := CALL_SENT.get()) and sent[0] >= RATION_PER_CALL and public.low():
+            return None, "keenable: public pool low, sharing what is left"
+        return public, ""
 
     async def _post_once(
         self,
@@ -406,28 +520,17 @@ class KeenableSearch:
         dispatched: asyncio.Event | None = None,
         purpose: str = "primary",
     ) -> tuple[httpx.Response | None, list[str]]:
-        rate_rps = 9.0 if api_key else 7.0
-        burst_cap = 4.0 if api_key else 2.0
+        pool = self.key if api_key else self.public
         r = None
         for attempt in range(3):
-            async with self.sem:
-                async with self.pace_lock:
-                    now_t = time.monotonic()
-                    self._tokens = min(burst_cap, self._tokens + (now_t - self._last_refill) * rate_rps)
-                    self._last_refill = now_t
-                    if self._tokens < 1.0:
-                        wait = (1.0 - self._tokens) / rate_rps
-                        await asyncio.sleep(wait)
-                        self._last_refill = time.monotonic()
-                        self._tokens = 0.0
-                    else:
-                        self._tokens -= 1.0
+            async with pool.slot():
                 # Other in-flight calls can exhaust quota while we wait for a slot.
-                if not self.available:
+                if not pool.ready:
                     return None, ["keenable: cooling down"]
                 if dispatched is not None:
                     dispatched.set()
                 self.dispatches["retry" if attempt else purpose] += 1
+                self.by_pool["key" if api_key else "public"] += 1
                 status = "error"
                 try:
                     r = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
@@ -439,7 +542,8 @@ class KeenableSearch:
                     status = "timeout" if isinstance(e, httpx.TimeoutException) else "http_error"
                     self.consecutive_errors += 1
                     if self.consecutive_errors >= (3 if isinstance(e, httpx.TimeoutException) else 5):
-                        self.cooldown_until = max(self.cooldown_until, time.monotonic() + 30.0)
+                        for p in self.pools:
+                            p.cool(30)
                     return None, [f"keenable: {type(e).__name__}"]
                 finally:
                     self.statuses[status] += 1
@@ -447,16 +551,20 @@ class KeenableSearch:
             rem_hdr = r.headers.get("x-ratelimit-remaining")
             reset_hdr = r.headers.get("x-ratelimit-reset")
             retry_hdr = r.headers.get("retry-after")
-            self.reset_at = _quota_reset(reset_hdr)
+            pool.reset_at = _quota_reset(reset_hdr)
             try:
-                self.last_remaining = int(rem_hdr) if rem_hdr else None
+                pool.remaining = int(rem_hdr) if rem_hdr else None
             except ValueError:
-                self.last_remaining = None
+                pool.remaining = None
+            if r.status_code == 402 and api_key:
+                self.no_credits_until = time.monotonic() + NO_CREDITS_SECONDS
+                self.credits_remaining = 0
+                return None, ["keenable: HTTP 402 (out of credits)"]
             if r.status_code in (401, 402, 403):
-                self.cooldown_until = max(self.cooldown_until, time.monotonic() + 300)
+                pool.cool(300)
                 return None, [f"keenable: HTTP {r.status_code} (cooldown 300s)"]
 
-            depleted = self.last_remaining is not None and self.last_remaining <= 1
+            depleted = pool.remaining is not None and pool.remaining <= 1
             if r.status_code == 429:
                 try:
                     error = r.json()
@@ -468,7 +576,7 @@ class KeenableSearch:
                 limit = error.get("limit")
                 if isinstance(limit, dict):
                     reset_hdr = reset_hdr or str(limit.get("resets_at") or "")
-                    self.reset_at = _quota_reset(reset_hdr)
+                    pool.reset_at = _quota_reset(reset_hdr)
                     depleted |= limit.get("window") == "hour"
                 retry = str(retry_hdr or error.get("retry_after_seconds") or "")
                 try:
@@ -479,20 +587,20 @@ class KeenableSearch:
                     wait = 0.35 * (attempt + 1)
                 if depleted or wait > 2.5:
                     delay = max(wait, _reset_delay_seconds(reset_hdr, 180) if depleted else 0)
-                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
+                    pool.cool(delay)
                     return None, [f"keenable: HTTP 429 quota exhausted (cooldown {delay:.0f}s)"]
                 # One quick retry handles a transient burst. A second unexplained
                 # refusal should not start a three-POST storm on every new query.
                 if attempt and not (retry_hdr or error.get("retry_after_seconds") or rem_hdr or reset_hdr):
-                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + 60)
+                    pool.cool(60)
                     return None, ["keenable: repeated HTTP 429 (cooldown 60s)"]
                 if attempt < 2:
                     await asyncio.sleep(max(0.25, wait))
                     continue
-                self.cooldown_until = max(self.cooldown_until, time.monotonic() + max(0.25, wait))
+                pool.cool(max(0.25, wait))
                 return None, ["keenable: HTTP 429 burst"]
             if depleted:
-                self.cooldown_until = max(self.cooldown_until, time.monotonic() + _reset_delay_seconds(reset_hdr, 180))
+                pool.cool(_reset_delay_seconds(reset_hdr, 180))
             break
         return r, []
 
@@ -590,25 +698,19 @@ class KeenableSearch:
         allow_hedge: bool = True,
         policy: SourcePolicy | None = None,
         followup: bool = False,
+        fresh: bool = False,
     ) -> tuple[list[dict], list[str]]:
         """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
             return [], ["keenable: cooling down"]
-        api_key = (self.s.keenable_api_key or "").strip()
-        url = f"{KEENABLE_BASE}/v1/search" if api_key else f"{KEENABLE_BASE}/v1/search/public"
-        headers = {
-            "Content-Type": "application/json",
-            "X-Keenable-Title": KEENABLE_TITLE,
-            "User-Agent": KEENABLE_TITLE,
-        }
-        if api_key:
-            headers["X-API-KEY"] = api_key
-        eff_mode, routed_realtime = initial_mode(query, self.s, mode)
+        keyed = self._key_ready()
+        eff_mode, routed_realtime = initial_mode(query, self.s, mode) if keyed else ("pro", False)
 
         if visible_results is None:
             visible_results = 10
         vis_n = min(visible_results or max_results, max_results)
-        req_n = 15 if eff_mode == "pro" else max(10, min(int(max_results) + 2, 15))
+        # One request costs the same for 1 or 50 rows. Deep searches ask for a large pool.
+        req_n = min(int(max_results), 50) if max_results > 20 else 15 if eff_mode == "pro" else max(10, min(int(max_results) + 2, 15))
         # Cards are pages Keenable writes itself with AI. Some expire within a day, and some answer public benchmark
         # questions. Ordinary web pages take their place.
         payload: dict = {"query": query, "mode": eff_mode, "max_results": req_n, "disable_cards": True}
@@ -619,7 +721,7 @@ class KeenableSearch:
             if policy.end:
                 payload["published_before"] = policy.end
         if time_range and (days := TIME_RANGE_DAYS.get(time_range)):
-            after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:00:00Z")
             payload["published_after"] = after
 
         parse_pool = partial(
@@ -637,7 +739,11 @@ class KeenableSearch:
         def parse(response: httpx.Response) -> list[dict] | None:
             # Each contender owns its dedup state. Distinguish malformed from a valid empty pool.
             try:
-                items = response.json().get("results")
+                data = response.json()
+                items = data.get("results")
+                credits = (data.get("usage") or {}).get("credits_remaining")
+                if isinstance(credits, (int, float)):
+                    self.credits_remaining = int(credits)
                 if items is None:
                     return []
                 if not isinstance(items, list):
@@ -646,23 +752,57 @@ class KeenableSearch:
             except (ValueError, TypeError, AttributeError, RecursionError):
                 return None
 
-        def post(body, purpose, seconds=timeout, dispatched=None):
-            try:
-                return self._post_once(url, body, headers, api_key=api_key, timeout=seconds,
-                                       dispatched=dispatched, purpose=purpose)
-            except TypeError as e:
-                # Legacy overrides have no pacing or dispatch hooks.
-                if "unexpected keyword argument" not in str(e):
-                    raise
-                if dispatched is not None:
-                    dispatched.set()
-                return self._post_once(url, body, headers, api_key=api_key, timeout=seconds)
+        async def post(body, purpose, seconds=timeout, dispatched=None):
+            """Send to the best pool, and once more to the other if the first refuses."""
+            pool, errs = None, []
+            for _ in range(2):
+                pool, why = self._pick(purpose, body["mode"], pool)
+                if pool is None:
+                    return None, errs or [why]
+                if not pool.api_key:
+                    body = {**body, "mode": "pro", "max_results": max(15, body["max_results"])}
+                # The same upstream request serves any max_results, objective or excerpt size.
+                # The digest keeps each key's answers apart without storing the key.
+                key = json.dumps([hmac.digest(pool.api_key.encode(), b"retrieval/keenable", "sha256")[:16].hex(), body], sort_keys=True)
+                if self.cache and not fresh and (items := self.cache.get("keenable", key)):
+                    if dispatched is not None:
+                        dispatched.set()
+                    return httpx.Response(200, content=json.dumps({"results": items})), []  # ASCII, so odd characters survive
+                if (sent := CALL_SENT.get()) is not None:
+                    sent[0] += 1
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Keenable-Title": KEENABLE_TITLE,
+                    "User-Agent": KEENABLE_TITLE,
+                    **({"X-API-KEY": pool.api_key} if pool.api_key else {}),
+                }
+                try:
+                    sending = self._post_once(pool.url, body, headers, api_key=pool.api_key, timeout=seconds,
+                                              dispatched=dispatched, purpose=purpose)
+                except TypeError as e:
+                    # Legacy overrides have no pacing or dispatch hooks.
+                    if "unexpected keyword argument" not in str(e):
+                        raise
+                    if dispatched is not None:
+                        dispatched.set()
+                    sending = self._post_once(pool.url, body, headers, api_key=pool.api_key, timeout=seconds)
+                r, errs = await sending
+                if r is not None or errs[0].endswith(("Timeout", "Error")):
+                    break  # An answer, or Keenable itself is unreachable. Anything else is this pool refusing.
+            if self.cache and r is not None and r.status_code == 200:
+                try:
+                    items = r.json().get("results")
+                except (ValueError, AttributeError, RecursionError):
+                    items = None
+                if items and isinstance(items, list):
+                    self.cache.set("keenable", key, items, self.s.search_ttl)
+            return r, errs
 
         # Start the upstream timer after local pacing. Keep an absolute deadline for a stalled queue.
         primary = "followup" if followup else "primary"
         hedged_realtime = False
         parsed = None
-        if allow_hedge and self.s.keenable_hedge_enabled and api_key and eff_mode == "pro":
+        if allow_hedge and self.s.keenable_hedge_enabled and keyed and eff_mode == "pro":
             dispatched = asyncio.Event()
             pro = asyncio.create_task(post(payload, primary, dispatched=dispatched))
             pending = {pro, asyncio.create_task(_hedge_delay(dispatched))}
@@ -711,7 +851,8 @@ class KeenableSearch:
         if r.status_code != 200:
             self.consecutive_errors += 1
             if self.consecutive_errors >= 3:
-                self.cooldown_until = max(self.cooldown_until, time.monotonic() + 60.0)
+                for p in self.pools:
+                    p.cool(60)
             return [], [f"keenable: HTTP {r.status_code}"]
 
         if parsed is None:
@@ -722,7 +863,7 @@ class KeenableSearch:
 
         self.consecutive_errors = 0
         out = _rank_candidates(parsed)
-        if not (allow_rescue and self.s.keenable_rescue_enabled and api_key and self._tokens >= 1.5 and self.available):
+        if not (allow_rescue and self.s.keenable_rescue_enabled and self._key_ready() and self.key.tokens >= 1.5):
             return out, []
 
         # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
@@ -742,7 +883,7 @@ class KeenableSearch:
                     if pro_rows:
                         complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
                         out = _rank_candidates(pro_rows, realtime=complementary)
-            if self._tokens < 1.5 or not self.available:
+            if self.key.tokens < 1.5 or not self._key_ready():
                 return out, []
 
         plan = _rescue(_straight_quotes(query), out, vis_n, hedged_realtime=hedged_realtime)

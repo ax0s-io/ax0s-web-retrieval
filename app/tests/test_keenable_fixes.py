@@ -31,7 +31,7 @@ def _search(query, primary, rescue=(), *, api_key="test-key", tokens=4.0, excerp
 
     async def run():
         engine = _client(api_key)
-        engine._tokens = tokens
+        engine.pools[0].tokens = tokens
         engine._post_once = post
         try:
             rows, errors = await engine.search(query, max_results=20, excerpts=excerpts, **kwargs)
@@ -444,7 +444,7 @@ def test_hedge_clock_excludes_local_pacing(monkeypatch):
         engine._post_once = observe
         engine.client.post = AsyncMock(return_value=httpx.Response(200, json={"results": [_item(1)]}))
         try:
-            async with engine.pace_lock:
+            async with engine.key.pace_lock:
                 search = asyncio.create_task(engine.search("archive"))
                 await asyncio.wait_for(started.wait(), 1)
                 await asyncio.sleep(0.04)

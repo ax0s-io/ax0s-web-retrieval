@@ -22,9 +22,10 @@ from .urls import URLRejected, host_of, normalize
 TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 # Upstream families: pairing engines from distinct families gives independent indices per query.
 ENGINE_FAMILY = {"duckduckgo": "ddg", "duckduckgo web": "ddg"}
-# Per-engine pacing (scaled proportionally by search_interval; 0 in tests stays 0)
-# and per-engine concurrency caps so parallel agent tool calls never queue behind one lock.
-ENGINE_PACE_SCALE = {"yahoo": 100.0, "yandex": 1.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 1.5}
+# Per-engine pacing (scaled by search_interval; 0 in tests stays 0). DuckDuckGo and Yandex take two
+# full batches at once, then 2.5 a second, about what they were already serving at full load.
+ENGINE_PACE_SCALE = {"yahoo": 100.0, "yandex": 20.0, "brave": 20.0, "duckduckgo": 4.0, "duckduckgo web": 20.0}
+ENGINE_BURST = {"yandex": 16, "duckduckgo web": 16}
 ENGINE_CONCURRENCY = {"yandex": 8, "duckduckgo web": 8, "yahoo": 1, "brave": 1, "duckduckgo": 1}
 QUOTED_PHRASE_RE = re.compile(r'"([^"]{2,80})"')
 SITE_EXTRACT_RE = re.compile(r"(?<![-\w])site:([^\s]+)", re.I)
@@ -44,7 +45,11 @@ ECHO_QUERY_SPACE_RE = re.compile(r"%20[^&]*%20[^&]*%20", re.I)
 
 
 SITE_URL_RE = re.compile(r'(?<!\S)site:([\w.-]+\.[\w-]{2,}\.?(?:/[^\s"]*)?)(?=\s|$)', re.I)
-STRAGGLER_SECONDS = 0.60
+STRAGGLER_SECONDS = 0.60  # for the second engine, once the first has answered well
+SPARSE_SECONDS = 2.0  # for the second engine, when the first found only a few pages
+EXTRA_SECONDS = 0.15  # for optional engines, once the main ones have answered
+SPLIT_SECONDS = 2.0  # past this queue, give each query one engine and serve twice as many
+MAX_QUEUE_SECONDS = 30.0  # past this queue, say so instead of waiting
 # Longer inputs can yield an unparseable Yandex response or be skipped by DDG d.js.
 QUERY_LIMITS = {"yandex": 400, "duckduckgo web": 499}
 GENERAL_QUERY_LIMIT = min(QUERY_LIMITS.values())
@@ -425,9 +430,8 @@ class SearXNG:
         self.engine_sems: dict[str, asyncio.Semaphore] = {
             e: asyncio.Semaphore(ENGINE_CONCURRENCY.get(e, 1)) for e in self.engines
         }
-        self.standby: asyncio.Task | None = None  # the last request that filled in for a failed engine
-        self.engine_pace_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.engines}
-        self.engine_next: dict[str, float] = {}
+        self.standby: asyncio.Task | None = None  # the last Yahoo request
+        self.engine_next: dict[str, float] = {}  # when an engine's booked requests will have paid off their pacing
         self.soft_errors: dict[str, int] = {}
         self.verdicts: dict[str, dict] = {}  # engine -> its latest canary or live verdict
         self.recheck_at: dict[str, float] = {}  # engine -> loop time its canary is due
@@ -543,9 +547,8 @@ class SearXNG:
                 cands = filtered
         if len(cands) <= limit:
             return cands
-        now = asyncio.get_running_loop().time()
         order = {e: i for i, e in enumerate(self.engines)}
-        ranked = sorted(cands, key=lambda e: (max(0.0, self.engine_next.get(e, 0.0) - now), order.get(e, 999)))
+        ranked = sorted(cands, key=lambda e: (self._wait(e), order.get(e, 999)))
         chosen: list[str] = []
         families: set[str] = set()
         for e in ranked:
@@ -563,14 +566,37 @@ class SearXNG:
                     break
         return chosen
 
+    def _pace(self, engine: str) -> float:
+        return self.s.search_interval * ENGINE_PACE_SCALE.get(engine, 1.0)
+
+    def _wait(self, engine: str) -> float:
+        """Seconds until this engine could start one more request."""
+        credit = (ENGINE_BURST.get(engine, 1) - 1) * self._pace(engine)
+        return max(0.0, self.engine_next.get(engine, 0.0) - credit - asyncio.get_running_loop().time())
+
+    def _book(self, engine: str) -> float:
+        """Take the engine's next start and return the wait for it, so that searches arriving together see each other."""
+        wait = self._wait(engine)
+        self.engine_next[engine] = max(self.engine_next.get(engine, 0.0), asyncio.get_running_loop().time()) + self._pace(engine)
+        return wait
+
     def _yahoo_free(self) -> bool:
         """Whether a request could start now. A standby task that hasn't reached the slot yet counts as busy."""
         sem = self.engine_sems.get("yahoo")
         return (self.verdicts["yahoo"]["ok"] and not (sem and sem.locked()) and (self.standby is None or self.standby.done())
-                and self.engine_next.get("yahoo", 0.0) <= asyncio.get_running_loop().time())
+                and self._wait("yahoo") == 0)
 
-    async def _run_engines(self, query: str, chosen: list[str], *, time_range: str | None, language: str | None, page: int) -> tuple[list[dict], list[str]]:
-        """Acquire per-engine concurrency slot, apply brief start pacing, query SearXNG, and update verdicts."""
+    async def _run_engines(self, query: str, chosen: list[str], *, time_range: str | None, language: str | None, page: int, wait: float | None = None) -> tuple[list[dict], list[str]]:
+        """Wait for the booked start and a concurrency slot, query SearXNG, and update verdicts."""
+        if wait is None:
+            wait = max(self._book(e) for e in chosen)
+        if wait > 0:
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
+                for e in chosen:  # never sent, so give the starts back
+                    self.engine_next[e] -= self._pace(e)
+                raise
         async with AsyncExitStack() as stack:
             for e in sorted(chosen):
                 await stack.enter_async_context(self.engine_sems.setdefault(e, asyncio.Semaphore(ENGINE_CONCURRENCY.get(e, 1))))
@@ -581,14 +607,6 @@ class SearXNG:
             ]
             if not active:
                 return [], benched_now
-            if self.s.search_interval > 0:
-                loop = asyncio.get_running_loop()
-                for e in sorted(active):
-                    async with self.engine_pace_locks.setdefault(e, asyncio.Lock()):
-                        wait = self.engine_next.get(e, 0.0) - loop.time()
-                        if wait > 0:
-                            await asyncio.sleep(wait)
-                        self.engine_next[e] = loop.time() + self.s.search_interval * ENGINE_PACE_SCALE.get(e, 1.0)
             eff_query = sanitize_query_for_engine(query, active[0]) if len(active) == 1 else query
             rows, unresponsive = await self._search(
                 eff_query, news=False, time_range=time_range, language=language, page=page, engines=active, paced=False,
@@ -662,14 +680,20 @@ class SearXNG:
             healthy = [e for e in healthy if e not in QUERY_LIMITS or len(primary_query) <= QUERY_LIMITS[e]]
             if not healthy:
                 return [], errors + ["search: query too long for configured engines"]
-        # Yahoo fills a vacancy in parallel, never a spare distilled or serial
-        # recovery lane when two distinct non-Yahoo upstream families can serve.
+        # Yahoo allows one request every 2 s. It joins a search as an optional third voice, or fills a
+        # vacancy, only when it can start now. Nothing queues for it while two other families can serve.
         standby = "yahoo" in healthy
         primary_pool = [e for e in healthy if e != "yahoo"]
         if not SITE_OP.search(query) and len({ENGINE_FAMILY.get(e, e) for e in primary_pool}) >= 2:
             healthy = primary_pool
             errors = [err for err in errors if not err.startswith("yahoo:")]
+        elif standby and not self._yahoo_free() and "duckduckgo web" in healthy and len(healthy) > 2:
+            healthy.remove("yahoo")  # DuckDuckGo, asked for the bare domain, stands in on a site: query
         chosen = self._pick_engines(healthy, query)
+        soonest = min(chosen, key=self._wait)
+        if (queue := self._wait(soonest)) > MAX_QUEUE_SECONDS:
+            return [], errors + [f"search: {queue:.0f} s of searches are already queued"]
+        chosen = [e for e in chosen if e == soonest or self._wait(e) <= SPLIT_SECONDS]
         tried = set(chosen)
         primary_queries = [primary_query] * len(chosen)
         sub_queries = variants[1:]
@@ -679,29 +703,35 @@ class SearXNG:
         # Request engines independently: one slow engine must not hold the entire
         # SearXNG response, and only DDG should receive a sanitized query.
         scope = SiteScope.parse(query)
-        tasks = [
-            asyncio.create_task(self._run_engines(q, [e], time_range=time_range, language=language, page=page))
-            for e, q in zip(chosen, primary_queries, strict=True)
-        ]
+
+        def launch(q, engine):
+            return asyncio.create_task(self._run_engines(
+                q, [engine], time_range=time_range, language=language, page=page, wait=self._book(engine)))
+
+        tasks = [launch(q, e) for e, q in zip(chosen, primary_queries, strict=True)]
         # On `site:` queries where only 1 non-DDG engine was picked (e.g. yandex), fire a companion
         # sanitized domain query on `duckduckgo web` when healthy so English/US recall stays high.
         if SITE_OP.search(query) and len(chosen) == 1 and "duckduckgo web" in healthy and "duckduckgo web" not in chosen:
             ddg_q = sanitize_query_for_engine(query, "duckduckgo web")
             if ddg_q and ddg_q != query:
                 tried.add("duckduckgo web")
-                tasks.append(asyncio.create_task(self._run_engines(ddg_q, ["duckduckgo web"], time_range=time_range, language=language, page=page)))
+                tasks.append(launch(ddg_q, "duckduckgo web"))
         primary = set(tasks)
+        extra = None
+        if standby and "yahoo" not in tried and self._yahoo_free():
+            tried.add("yahoo")
+            extra = self.standby = launch(primary_query, "yahoo")
+            tasks.append(extra)
         used_for_subs = set(tried)
-        now_t = asyncio.get_running_loop().time()
         for sq in sub_queries:
             # Only fire optional distilled sub-queries on an engine that isn't mid-cooldown, so
             # pacing waits on a companion engine never stall primary query latency.
-            avail = [e for e in healthy if e not in used_for_subs and self.engine_next.get(e, 0.0) - now_t <= 0.35]
+            avail = [e for e in healthy if e not in used_for_subs and self._wait(e) <= 0.35]
             if not avail:
                 break
             sub_eng = self._pick_engines(avail, sq, limit=1)
             used_for_subs.update(sub_eng)
-            tasks.append(asyncio.create_task(self._run_engines(sq, sub_eng, time_range=time_range, language=language, page=page)))
+            tasks.append(launch(sq, sub_eng[0]))
 
         pending = set(tasks)
         deadline = None
@@ -728,27 +758,29 @@ class SearXNG:
                             raise backend_errors[0]
                         batch, failures = [], [f"searxng: {exc}"]
                     else:
-                        # An engine that fails or is benched mid-search leaves the same vacancy. Fill it
-                        # only when Yahoo can start now, so its long pacing never delays the answer.
-                        if (task in primary and failures and not batch and standby and "yahoo" not in tried
-                                and self._yahoo_free()):
-                            tried.add("yahoo")
-                            extra = asyncio.create_task(self._run_engines(
-                                primary_query, ["yahoo"], time_range=time_range, language=language, page=page))
-                            self.standby = extra
-                            tasks.append(extra)
-                            primary.add(extra)
-                            pending.add(extra)
+                        # An engine that fails or is benched mid-search leaves the same vacancy. A Yahoo
+                        # request already running takes its place. Otherwise start one only when Yahoo is
+                        # free now, so its long pacing never delays the answer.
+                        if task in primary and failures and not batch and standby:
+                            if "yahoo" not in tried and self._yahoo_free():
+                                tried.add("yahoo")
+                                extra = self.standby = launch(primary_query, "yahoo")
+                                tasks.append(extra)
+                                pending.add(extra)
+                            if extra:
+                                primary.add(extra)
                     batch = scoped(batch, scope)
                     batches[task] = (batch, failures)
                     clean = clean_rows(batch, query)
-                    if task in primary and deadline is None:
+                    if task in primary and clean and len(primary_urls) < 6:
                         # A sparse first batch still needs its companion and recovery wave.
                         primary_urls.update(r["canonical_url"] for r in clean)
-                        if len(primary_urls) >= 6:
-                            deadline = loop.time() + STRAGGLER_SECONDS
+                        cut = loop.time() + (STRAGGLER_SECONDS if len(primary_urls) >= 6 else SPARSE_SECONDS)
+                        deadline = cut if deadline is None else min(deadline, cut)
                     if clean and on_batch is not None:
                         on_batch(clean)
+                if len(primary_urls) >= 6 and not primary & pending:
+                    deadline = min(deadline, loop.time() + EXTRA_SECONDS)
         finally:
             for task in pending:
                 task.cancel()
@@ -774,6 +806,7 @@ class SearXNG:
         single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
         if not rows or (live_err and len(rows) < 3) or single_engine_collapse:
             still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
+            still_healthy = [e for e in still_healthy if self._wait(e) <= SPLIT_SECONDS]  # a long queue is no rescue
             backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
             if backup:
                 fallback_q = sub_queries[0] if (not rows and sub_queries) else primary_query

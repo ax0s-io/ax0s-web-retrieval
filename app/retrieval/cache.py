@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import zlib
+from collections import Counter
 from collections.abc import Awaitable, Callable, Hashable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -36,16 +37,16 @@ class Cache:
             "create table if not exists kv (k text primary key, v blob not null, expires real not null, created real not null)"
         )
         self.db.execute("create index if not exists kv_created on kv(created)")
-        self.hits = 0
-        self.misses = 0
+        self.hits = Counter()  # by kind of entry
+        self.misses = Counter()
 
     def get(self, ns: str, key: str) -> Any | None:
         with self.lock:
             row = self.db.execute("select v, expires from kv where k = ?", (f"{self.version}:{ns}:{key}",)).fetchone()
         if not row or row[1] < time.time():
-            self.misses += 1
+            self.misses[ns] += 1
             return None
-        self.hits += 1
+        self.hits[ns] += 1
         value = json.loads(zlib.decompress(row[0]))
         if ns == "doc" and isinstance(value, dict):
             for name, text in (value.get("variants") or {}).items():
@@ -132,14 +133,16 @@ class Cache:
         with self.lock:
             rows = self.db.execute("select count(*) from kv").fetchone()[0]
         size = os.path.getsize(self.path)
-        total = self.hits + self.misses
+        hits, misses = self.hits.total(), self.misses.total()
+        total = hits + misses
         return {
             "rows": rows,
             "code_version": self.version,
             "mb": round(size / 1048576, 1),
-            "hits": self.hits,
-            "misses": self.misses,
-            "hit_rate": round(self.hits / total, 3) if total else None,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": round(hits / total, 3) if total else None,
+            "by_kind": {ns: {"hits": self.hits[ns], "misses": self.misses[ns]} for ns in sorted({*self.hits, *self.misses})},
         }
 
 

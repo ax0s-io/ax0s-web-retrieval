@@ -137,6 +137,7 @@ class FusionMixin:
                 return await self._cached_search(key, news, fresh, lambda: self._web_search(
                     q, news, 16, time_range, region, backend, objective=focus, on_batch=on_batch if excerpts else None,
                     excerpts=excerpts, excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy,
+                    fresh=fresh,
                 ))
             finally:
                 if reserve:

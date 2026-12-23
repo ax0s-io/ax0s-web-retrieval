@@ -74,7 +74,8 @@ def test_filters_apply_before_limit_and_partition_cache(tmp_path, monkeypatch, k
             assert len(sent) == 2
             await ask(**{**FILTERS, "start_date": None})
             await ask(**{**FILTERS, "include_domains": ["docs.example.org", "news.example.org"]})
-            assert len(sent) == 6
+            # The provider sees the same request for the site: query; only our own filter changed.
+            assert len(sent) == (5 if keyed else 6)
         finally:
             await svc.close()
 
@@ -223,12 +224,44 @@ def test_keenable_cooldown_and_fallback(tmp_path, monkeypatch, status):
                 assert q["results"][0]["url"].endswith("/fallback")
                 if i == 0:
                     assert q["route"][0]["error"].startswith("keenable:")
-                assert q["outcome"] == "degraded"
+                assert q["outcome"] == "ok"  # the free engines answered in full; the route says Keenable didn't
                 if i == count:
                     assert "cooldown" in q["route"][0]["skipped"]
             assert attempts == count and not svc.keenable.available
         finally:
             await svc.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_out_of_credits_uses_public_pool_when_allowed(fallback):
+    async def run():
+        engine = keenable.KeenableSearch(Settings(
+            egress_proxy="", keenable_enabled=True, keenable_api_key="k", keenable_public_fallback=fallback))
+        sent = []
+
+        async def post(url, json, headers, timeout):
+            sent.append((url.rsplit("/v1/", 1)[1], "X-API-KEY" in headers, json["mode"]))
+            if "X-API-KEY" in headers:
+                return httpx.Response(402, json={"code": "insufficient_credits"})
+            return httpx.Response(200, json={"results": [hit("example.org/b")]})
+
+        engine.client.post = post
+        try:
+            rows, errs = await engine.search("compare long keyword query", mode="pro")
+            assert engine.out_of_credits and engine.request_stats()["key_out_of_credits"]
+            if not fallback:
+                assert not rows and "402" in errs[0] and not engine.available and len(sent) == 1
+                return
+            assert rows and not errs and engine.available
+            await engine.search("second")
+            assert sent == [("search", True, "pro"), ("search/public", False, "pro"), ("search/public", False, "pro")]
+            engine.no_credits_until = 0
+            await engine.search("third", mode="pro")
+            assert sent[3][:2] == ("search", True)
+        finally:
+            await engine.close()
 
     asyncio.run(run())
 

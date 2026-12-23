@@ -15,9 +15,9 @@ from urllib.parse import urlsplit
 
 import certifi
 from cryptography import x509
-from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.hazmat.primitives.serialization import Encoding, pkcs7
 from cryptography.x509.oid import AuthorityInformationAccessOID
-from cryptography.x509.verification import PolicyBuilder, Store
+from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 
 MAX_BUNDLES = 64  # about 250 KB each, on a memory-backed /tmp
 MISSING_ISSUER = "unable to get local issuer certificate"
@@ -51,6 +51,16 @@ def _issuer_url(cert: x509.Certificate) -> str | None:
     return next((u for u in urls if u.startswith("http://")), None)
 
 
+def _certificates(data: bytes) -> list[x509.Certificate]:
+    """An issuer address serves one certificate or, like Sectigo's, a PKCS #7 bundle of them (.p7c)."""
+    if data.startswith(b"-----"):
+        return x509.load_pem_x509_certificates(data)
+    try:
+        return [x509.load_der_x509_certificate(data)]
+    except ValueError:
+        return pkcs7.load_der_pkcs7_certificates(data)
+
+
 def _verified_bundle(host: str, leaf: x509.Certificate, chain: list[x509.Certificate], folder: str) -> str:
     with open(certifi.where(), "rb") as f:
         roots = f.read()
@@ -82,9 +92,12 @@ async def complete(url: str, proxy: str, download, folder: str) -> str | None:
             for _ in range(3):
                 if cert.issuer == cert.subject or not (issuer := _issuer_url(cert)):
                     break
-                data = await download(issuer)
-                cert = x509.load_pem_x509_certificate(data) if data.startswith(b"-----") else x509.load_der_x509_certificate(data)
-                chain.append(cert)
-            return await asyncio.to_thread(_verified_bundle, p.hostname, leaf, chain, folder) if chain else None
+                found = _certificates(await download(issuer))
+                chain += found
+                try:  # often the first one is all that was missing
+                    return await asyncio.to_thread(_verified_bundle, p.hostname, leaf, chain, folder)
+                except VerificationError:
+                    cert = next((c for c in found if c.subject == cert.issuer), found[0])
+            return None
     except Exception:  # any doubt at all leaves the original TLS failure in place
         return None

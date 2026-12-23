@@ -124,9 +124,9 @@ def test_warm_stream_preserves_enrichment_and_reads_cache_once(gateway, monkeypa
         assert first["outcome"] == "degraded" and store.call_args.args[-1] == gateway.s.degraded_ttl
         assert {r["backend"] for r in first["results"]} == {"wikipedia", "scholar", "searxng"}
         assert "full_text" not in str(first)
-        before = gateway.cache.hits
+        before = gateway.cache.hits["search"]
         assert await ask() == {**first, "cached": True}
-        assert gateway.cache.hits == before + 1 and len(calls) == 1
+        assert gateway.cache.hits["search"] == before + 1 and len(calls) == 1
         assert len((await ask(max_results=1))["results"]) == 1
         assert not (await ask(fresh=True))["cached"]
         assert len(calls) == 3

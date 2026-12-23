@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ import pytest
 
 from retrieval import keenable
 from retrieval.config import Settings
+from retrieval.search import SearXNG
 from retrieval.service import Service
 
 
@@ -89,6 +91,103 @@ def test_count_escalation_and_rescue(tmp_path, monkeypatch):
             stats = svc.stats()["keenable_requests"]
             assert stats["by_purpose"] == {"primary": 1, "escalation": 1, "rescue": 1}
             assert stats["by_status"] == {"200": 2, "500": 1}
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def answer(url, headers, *, remaining=900, reset_in=3600):
+    """What Keenable sends back: quota headers without a key, a balance with one."""
+    body = json.loads(SUCCESS.content)
+    if "X-API-KEY" in headers:
+        return httpx.Response(200, json={**body, "usage": {"credits_remaining": 19_000}})
+    reset = datetime.now(timezone.utc) + timedelta(seconds=reset_in)
+    return httpx.Response(200, json=body, headers={"X-RateLimit-Remaining": str(remaining),
+                                                   "X-RateLimit-Reset": reset.isoformat()})
+
+
+def test_one_upstream_request_serves_every_display_option(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        sent = []
+
+        async def post(url, *, json, headers, **kwargs):
+            sent.append(json["query"])
+            return answer(url, headers)
+
+        svc.keenable.client.post = post
+        try:
+            await svc.search(["report"], max_results=5)
+            for options in ({"max_results": 9}, {"objective": "totals"}, {"max_results": 3, "excerpt_chars": 900}):
+                assert (await svc.search(["report"], **options))["queries"][0]["results"]
+            assert sent == ["report"]
+            await svc.search(["report"], max_results=5, fresh=True)
+            await svc.search(["report"], max_results=5, time_range="week")
+            assert len(sent) == 3
+            assert "19,000 credits left" in (await svc.health())["backends"]["keenable"]["note"]
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_public_first_spends_the_key_on_overflow_and_refusals(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_public_first=True, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        engine, refuse = svc.keenable, None
+        sent = []
+
+        async def post(url, *, json, headers, **kwargs):
+            pool = "key" if "X-API-KEY" in headers else "public"
+            sent.append(pool)
+            if pool == refuse:
+                return httpx.Response(429, json={"code": "keyless_monthly_budget_exhausted", "retryable": True},
+                                      headers={"Retry-After": "500000"})
+            return answer(url, headers)
+
+        engine.client.post = post
+        try:
+            await engine.search("one")
+            assert sent == ["public"]
+            rows = await asyncio.gather(*(engine.search(f"burst {i}") for i in range(16)))
+            assert all(r for r, _ in rows) and sent.count("key") >= 4 and sent.count("public") >= 4
+            await asyncio.sleep(.3)
+            sent.clear()
+            refuse = "public"
+            assert (await engine.search("refused"))[0] and (await engine.search("after"))[0]
+            assert sent == ["public", "key", "key"] and engine.available
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_low_public_pool_is_shared_between_calls(tmp_path, monkeypatch):
+    async def run():
+        svc = Service(Settings(data_dir=str(tmp_path), egress_proxy="http://proxy.invalid", keenable_enabled=True))
+        sent, local, left = [], [], 900
+
+        async def post(url, *, json, headers, **kwargs):
+            sent.append(json["query"])
+            return answer(url, headers, remaining=left, reset_in=1800)
+
+        async def web(self, query, **kwargs):
+            local.append(query)
+            return [], ["other: timeout"]
+
+        monkeypatch.setattr(SearXNG, "search", web)
+        svc.keenable.client.post = post
+        svc.keenable.public.rate = 1000
+        try:
+            await svc.search([f"plenty {i}" for i in range(5)])
+            assert len(sent) == 5 and not local
+            left = 150  # under 400 an hour with half an hour to go
+            await svc.search(["last"])
+            sent.clear()
+            for call in "ab":
+                await svc.search([f"{call}{i}" for i in range(5)])
+            assert sorted(sent) == ["a0", "a1", "b0", "b1"] and len(local) == 6
         finally:
             await svc.close()
 

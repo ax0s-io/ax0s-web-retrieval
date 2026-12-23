@@ -169,8 +169,17 @@ def test_tracking_parameters_go_and_unsafe_characters_are_encoded():
     assert urls.normalize('http://a.example/?utm_source=x&q=é "b"&&fbclid=1&UTM_Medium=y') == "http://a.example/?q=%C3%A9%20%22b%22"
 
 
-def test_json_is_indented_like_before():
-    value = {"a": [1, {"b": []}, {}], "ü": "x: {y}, [z] \\ \"q\"", "n": None, "s": "tab\tline\n", "e": "é"}
-    want = json.dumps(value, indent=1, ensure_ascii=False)
+def test_json_keeps_short_records_on_one_line():
+    value = {"rows": [{"country": "Côte d'Ivoire", "value": 1.5, "tags": ["a", "x: {y}, [z] \\ \"q\""]}, {"country": "B", "value": None}], "note": "n" * 500, "e": []}
+    want = "\n".join([
+        "{",
+        ' "rows": ' + json.dumps(value["rows"], ensure_ascii=False) + ",",
+        ' "note": "' + "n" * 500 + '",',
+        ' "e": []',
+        "}"])
     for text in (json.dumps(value), json.dumps(value, indent=4), json.dumps(value, separators=(",", ":"))):
         assert content.json_doc(text.encode())["content"] == f"```json\n{want}\n```"
+    many = {"rows": [{"id": i, "name": "x" * 90} for i in range(9)]}
+    lines = content.json_doc(json.dumps(many).encode())["content"].splitlines()
+    assert lines[3:12] == ["  " + json.dumps(r) + ("," if r["id"] < 8 else "") for r in many["rows"]]
+    assert json.loads("\n".join(lines[1:-1])) == many

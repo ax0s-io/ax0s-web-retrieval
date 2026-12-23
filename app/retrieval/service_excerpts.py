@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from collections import Counter, deque
+from functools import partial
 
 from . import content, multihop, routing, wiki
 from .excerpts import BranchReserve, Start, cap_service
@@ -11,13 +12,15 @@ from .search import is_query_echo_spam, site_query as _site_query
 from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
 from .service_common import (
-    EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
+    DOCUMENT_SHARE, EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
     _domain_excluded, _excluded_source, _phrase_hits, _quoted_phrases, ms,
 )
 
 
+FACT_QUESTION = re.compile(r"\s*(?:who|whom|whose|what|which|when|where|how (?!to\b|do\b|can\b|should\b))", re.I)
 WIDE_PAGES = 9
+DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
 
 
@@ -212,6 +215,25 @@ class ExcerptMixin:
             return {**doc, "content": text, "focused": matched, "_focus_cov": cov}
         return doc
 
+    async def _read_named(self, url, focus, chars, fresh, excluded=()) -> dict | None:
+        """The one document a site: search names: whole if it fits, else a long passage. None if it doesn't match."""
+        view = {"objective": focus, "max_chars": min(12_000, chars * DOCUMENT_SHARE), "offset": 0, "section": None, "format": "auto"}
+        # Not the shared read: that one outlives its caller, and would hold the host's slot after we give up.
+        read = partial(self._read_one, url, render="never", http_timeout=DOCUMENT_SECONDS, http_retries=1)
+        try:
+            async with asyncio.timeout(DOCUMENT_SECONDS):
+                doc = await read(view=view, fresh=fresh)
+                if doc.get("outcome") != "ok" or not doc.get("content") or not doc.get("focused"):
+                    return None
+                if len(doc["content"]) < doc.get("chars_total", 0) <= view["max_chars"]:
+                    doc = await read(view={**view, "objective": None}, fresh=False)
+        except TimeoutError:
+            return None
+        if doc.get("outcome") != "ok" or not doc.get("content") or _excluded_source(doc, excluded):
+            return None
+        out = {"excerpts": [doc["content"]], "excerpt_matched": True, "excerpt_source": "live", "document": True}
+        return {**out, **{k: doc[k] for k in ("title", "published_at") if doc.get(k)}}
+
     @staticmethod
     def _clean_wiki_row(r: dict) -> dict:
         return {
@@ -263,6 +285,12 @@ class ExcerptMixin:
         if cov < min_cov or pred_cov < min_pred:
             return False
         names = wiki._wiki_names(best)
+        # The article must be about the question's subject. Beyond its name, allow a fact question or one
+        # attribute ("mercury density"). "css container queries syntax" needs its manual, not the CSS article.
+        q_toks = set(content.tokens(query))
+        subjects = [t for nm in names if (t := set(content.tokens(re.sub(r"\(.*?\)", " ", nm)))) and t <= q_toks]
+        if not subjects or (not FACT_QUESTION.match(query) and min(len(q_toks - t) for t in subjects) > 1):
+            return False
         ex_text_l = " ".join(
             ex for r in non_dab[:2] for ex in (r.get("excerpts") or [])
         ).lower()

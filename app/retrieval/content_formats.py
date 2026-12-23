@@ -344,6 +344,7 @@ def markdown_doc(body: bytes, content_type: str = "") -> dict:
 # either limit, in characters, the JSON is shown as it came.
 JSON_MAX = 1_000_000
 INDENTED_MAX = 4_000_000
+JSON_LINE = 400  # an object or list this short stays on one line, so a focused passage keeps whole records
 INDENT = ["\n" + " " * depth for depth in range(51)]
 JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*+"|[{}\[\],:]|[^\s{}\[\],:"]++')
 
@@ -354,6 +355,7 @@ def _indent_json(text: str) -> str:
         raise ValueError("too long to indent")
     json.loads(text)
     out, depth, last, size = [], 0, "", 0
+    opened = []  # where each open container starts in `out`
     for m in JSON_TOKEN.finditer(text):
         token = m[0]
         if token in "}]":
@@ -366,6 +368,7 @@ def _indent_json(text: str) -> str:
             size += len(out[-1])
         if token in "{[":
             depth += 1
+            opened.append(len(out))
         elif token == ":":
             token = ": "
         elif "\\u" in token:
@@ -374,6 +377,12 @@ def _indent_json(text: str) -> str:
         out.append(token)
         last = token
         size += len(token)
+        # A collapsed container is one part, so a long one is never joined again.
+        if token in "}]" and len(out) - (start := opened.pop()) <= JSON_LINE:
+            parts = out[start:]
+            line = "".join(" " if p[0] == "\n" and parts[i - 1] == "," else "" if p[0] == "\n" else p for i, p in enumerate(parts))
+            if len(line) <= JSON_LINE:
+                out[start:] = [line]
         if size > INDENTED_MAX:
             raise ValueError("too long when indented")
     return "".join(out)
@@ -416,6 +425,42 @@ def headings(text: str, limit: int = 80) -> list[dict]:
 def plain(md: str) -> str:
     """Heading text without link targets or permalink marks: "[Task groups](https://…)¶" -> "Task groups"."""
     return drop_targets(md).replace("[", "").replace("]", "").rstrip("¶ ").strip()
+
+
+def pdf_outline(text: str, marks: list) -> list[dict]:
+    """A PDF's bookmarks as headings with offsets into its text: the title's own line when its page has
+    one, else the top of the page. Bookmarks to pages that weren't read are left out."""
+    pages, starts = {}, [(int(m[1]), m.start()) for m in re.finditer(r"^\[page (\d+)\]$", text, re.M)]
+    for (n, start), (_, end) in zip(starts, starts[1:] + [(0, len(text))]):
+        pages.setdefault(n, (start, end))
+    out, last = [], 0
+    for level, title, page in marks:
+        if page not in pages:
+            continue
+        start, end = pages[page]
+        words = re.findall(r"\w+", title)
+        # Numbering is often in the text and not in the bookmark, or the other way round.
+        line = words and re.compile(r"^(?:[\dA-Z.]{1,8}[^\S\n]+)?" + r"\W+".join(map(re.escape, words)), re.M | re.I).search(
+            text, max(start, last) if last < end else start, end)
+        offset = line.start() if line else start
+        last = max(last, offset)
+        out.append({"level": level, "title": title, "offset": offset})
+    return out
+
+
+def outline_headings(outline: list[dict], limit: int) -> list[dict]:
+    """The most levels of a table of contents that fit, so that it covers the whole document."""
+    depth = max((n for n in range(1, 7) if sum(h["level"] <= n for h in outline) <= limit), default=0)
+    return [h for h in outline if h["level"] <= depth] if depth else outline[:limit]
+
+
+def outline_section(text: str, outline: list[dict], name: str) -> str | None:
+    want = name.strip().lower()
+    for i, h in enumerate(outline):
+        if want and want in h["title"].lower():
+            end = next((n["offset"] for n in outline[i + 1:] if n["level"] <= h["level"] and n["offset"] > h["offset"]), len(text))
+            return re.sub(r"\s+\[page \d+\]\s*$", "", text[h["offset"]:end]).strip()
+    return None
 
 
 def section(text: str, name: str) -> str | None:

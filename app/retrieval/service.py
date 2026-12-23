@@ -21,7 +21,7 @@ from . import content, extract, feeds, multihop, routing, scholar, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .excerpts import BranchReserve, Start, cap_service
-from .keenable import KeenableSearch, initial_mode
+from .keenable import CALL_SENT, LOW_CREDITS, KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .documents import Documents
 from .render import OLD_BROWSER, Chrome, RenderError
@@ -33,18 +33,20 @@ from .search import (
 
 # Re-export the original helpers and error types alongside the service facade.
 from .service_common import (
-    log, SKIP_EXCERPT_HOSTS, SKIP_EXCERPT_EXT, EXCERPT_FETCH_TIMEOUT, EXCERPT_EARLY_TIMEOUT,
+    DOCUMENT_HINT, DOCUMENT_SHARE, log, SKIP_EXCERPT_HOSTS, SKIP_EXCERPT_EXT, EXCERPT_FETCH_TIMEOUT, EXCERPT_EARLY_TIMEOUT,
     EXCERPT_QUORUM_OK, EXCERPT_MAX_PAGES, EXCERPT_MAX_BYTES, EXCERPT_PDF_MAX_PAGES, PDF_MAX_PAGES,
     QUOTED_PHRASE_RE, QUESTION_START, DIRECT_FILE_EXT, _is_direct_file_site_target,
     _is_structured_doc, _phrase_text, _quoted_phrases, _phrase_hits, _can_append_wiki, _can_excerpt,
     _normalize_exclude_domains, check_length, _EMBEDDED_HTTP_RE, _WAYBACK_PATH_RE, _PROXY_URL_PARAMS,
-    _unwrap_proxy_urls, _domain_excluded, _excluded_source, NOTICE, MODES, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
+    _unwrap_proxy_urls, _domain_excluded, _excluded_source, NOTICE, MODES, DEPTHS, BACKENDS, RENDER, FORMATS, RAW_CACHE_MAX,
     REFUSAL, BROWSER_HINT, SECRET, SourcePolicy, now_iso, ms, BadRequest, Failure,
 )
 from .service_fusion import FusionMixin, wiki_hygiene
 from .search_focus import SearchFocus
 from .service_stream import StreamingMixin
 from .service_read import ReadMixin, _compact_urls
+from .llm import LLM
+from .service_deep import DeepMixin
 from .service_excerpts import ExcerptMixin
 
 
@@ -101,7 +103,7 @@ def code_version() -> str:
     return h.hexdigest()[:12]
 
 
-class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
+class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
     _search_cache_key = staticmethod(_search_cache_key)
 
     async def _shared(self, key, run):
@@ -116,7 +118,12 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         result = {**await run(), "searched_at": now_iso()}
         if result["outcome"] in ("ok", "empty", "degraded"):
             ttl = self.s.news_ttl if news else self.s.search_ttl
-            self.cache.set("search", key, result, self.s.degraded_ttl if result["outcome"] == "degraded" else ttl)
+            if result["outcome"] == "degraded":
+                ttl = self.s.degraded_ttl
+            elif any(s.get("backend") == "keenable" and ("error" in s or "skipped" in s) for s in result["route"]):
+                # Good answers from the free engines, kept only until Keenable is due back.
+                ttl = min(ttl, max(self.s.degraded_ttl, self.keenable.resumes_in))
+            self.cache.set("search", key, result, ttl)
         return {**result, "cached": False}
 
     def _web_search(self, query, news, limit, time_range, region, backend, **options):
@@ -137,8 +144,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         self.fetcher = Fetcher(s, self.cache)
         self.internal = httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=32))
         self.searxng = SearXNG(s, self.internal)
-        self.keenable = KeenableSearch(s)
+        self.keenable = KeenableSearch(s, self.cache)
         self.ddgs = DDGSearch(s)
+        self.llm = LLM(s)
         self.documents = Documents()
         self.renderer = Chrome(s, self.internal, self.fetcher) if s.browser_url else None
         self.recent: deque[dict] = deque(maxlen=500)
@@ -147,6 +155,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
 
     async def close(self):
         await self.keenable.close()
+        await self.llm.close()
         await self.searxng.close()
         await self.fetcher.close()
         await self.internal.aclose()
@@ -199,7 +208,17 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             backends["browser"] = {"ok": True, "enabled": False, "note": OLD_BROWSER if self.s.crawl4ai_url.strip()
                                    else "optional render profile is off"}
         backends["ddgs"] = {"ok": True, "role": "news dates and news fallback; not probed", "news": self.ddgs.news_backends}
-        return {"ok": all(v["ok"] for v in backends.values()), "backends": backends}
+        if self.s.keenable_enabled:
+            keenable = {"ok": self.keenable.available, "key_out_of_credits": self.keenable.out_of_credits}
+            left = self.keenable.credits_remaining
+            if self.keenable.out_of_credits:
+                keenable["note"] = "add credits at the provider; " + (
+                    "using the slower-paced public pool" if self.keenable.public else "searches use the free engines")
+            elif left is not None and left < LOW_CREDITS:
+                keenable["note"] = f"{left:,} credits left at the provider"
+            backends["keenable"] = keenable
+        # Searches still work without Keenable, so it is reported but doesn't fail the check.
+        return {"ok": all(v["ok"] for k, v in backends.items() if k != "keenable"), "backends": backends}
 
     async def _probe_browser(self):
         start = time.monotonic()
@@ -237,6 +256,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             "tools": {k[5:]: v for k, v in self.counts.items() if k.startswith("tool.")},
             "backends": backends,
             "keenable_requests": self.keenable.request_stats(),
+            "llm": dict(self.llm.stats),
             "cache": self.cache.stats(),
             "http": {"requests": self.fetcher.requests, "retries": self.fetcher.retries, "pending": self.fetcher.pending,
                      "hosts_tracked": len(self.fetcher.host_next)},
@@ -253,7 +273,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                      excerpts: bool = False, excerpt_chars: int | None = None,
                      exclude_domains: list[str] | None = None, include_domains: list[str] | None = None,
                      start_date: str | None = None, end_date: str | None = None,
-                     fuse: bool = False, compact: bool = False,
+                     fuse: bool = False, compact: bool = False, depth: str = "standard",
                      fresh: bool = False, client: str = "?") -> dict:
         start = time.monotonic()
         if mode not in MODES:
@@ -273,8 +293,12 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         explicit_cap = excerpts and excerpt_chars is not None
         excerpt_chars = 2200 if excerpt_chars is None else max(500, min(int(excerpt_chars), 12000))
         obj = (objective or "").strip() or None
+        if depth not in DEPTHS:
+            raise BadRequest(f"depth must be one of {DEPTHS}")
+        deep = depth == "deep" and self.llm.enabled and mode == "general" and not fuse
         policy = SourcePolicy.parse(include_domains, exclude_domains, start_date, end_date, time_range)
         excluded = policy.domains
+        CALL_SENT.set([0])  # this request's own context, shared by its queries
         with restrict_destinations((lambda url: _domain_excluded(url, excluded)) if excluded else None):
             if fuse and len(queries) > 1:
                 options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, policy, obj)
@@ -282,8 +306,10 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                     ("fused", tuple(queries), *options), lambda: self._search_fused(queries, *options)))]
             else:
                 out = await asyncio.gather(*(
-                    self._or_failed(q, self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts,
-                                                        excerpt_chars, policy, obj))
+                    self._or_failed(q, self._deep_one(q, max_results, time_range, region, backend, fresh, excerpt_chars, policy, obj)
+                                    if deep and SiteScope.parse(q) is None and not SECRET.search(f"{q} {obj or ''}") else
+                                    self._search_one(q, mode, max_results, time_range, region, backend, fresh, excerpts,
+                                                     excerpt_chars, policy, obj))
                     for q in queries
                 ))
         if policy.dated:
@@ -305,7 +331,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                 for query in out:
                     focus = focus_of(query, obj)
                     for row in query["results"]:
-                        cap_passages(row, excerpt_chars, focus)
+                        cap_passages(row, excerpt_chars * DOCUMENT_SHARE if row.get("document") else excerpt_chars, focus)
 
             await asyncio.to_thread(cap)
         if excerpts:
@@ -327,7 +353,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         })
         # The oldest answer in the batch, so a cached one never looks new.
         searched_at = min([q.pop("searched_at") for q in out if "searched_at" in q], default=now_iso())
-        return {"notice": NOTICE, "searched_at": searched_at, "duration_ms": took, "queries": out}
+        return {"notice": NOTICE + (DOCUMENT_HINT if excerpts and mode == "general" else ""), "searched_at": searched_at, "duration_ms": took, "queries": out}
 
     async def _or_failed(self, query: str, search) -> dict:
         """A bug or an odd upstream answer fails this query, not the whole batch."""
@@ -337,6 +363,17 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             log.exception("search failed")
             return {"query": query, "outcome": "failed", "results": [], "route": [], "cached": False,
                     "error": {"kind": "internal_error", "message": f"{type(e).__name__}: {str(e)[:160]}"}}
+
+    async def _deep_one(self, query, max_results, time_range, region, backend, fresh, chars, policy, objective) -> dict:
+        key = f"deep:{max_results}:" + self._search_cache_key(query, "general", time_range, region, backend, True, chars, objective, policy,
+                                               settings=self.s, max_results=max_results)
+
+        def run():
+            return self._search_deep(query, max_results, time_range, region, backend, fresh, chars, policy, objective)
+
+        res = await self._shared(("search", key, fresh), lambda: self._cached_search(key, False, fresh, run))
+        res["query"] = query
+        return res
 
     async def _search_one(self, query, mode, max_results, time_range, region, backend, fresh,
                           excerpts: bool = False, excerpt_chars: int = 2500,
@@ -385,12 +422,25 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             return self._web_search(
                 query, news, 20, time_range, region, backend,
                 objective=focus_obj if objective or site else None, excerpts=excerpts,
-                excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy,
+                excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy, fresh=fresh,
             )
 
-        res = await self._shared(
-            ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),
-        )
+        # site:<one document> asks what that document says, so read it alongside the search.
+        named = result("https://" + site, site, "", "direct", ["direct"], None) if excerpts and scope and scope.path and not news else None
+        if named and (_excluded_source(named, excluded) or policy.dated):
+            named = None
+        reading = asyncio.create_task(self._read_named(named["url"], focus_obj, excerpt_chars, fresh, excluded)) if named else None
+        try:
+            res = await self._shared(
+                ("search", key, fresh, max_results, query, objective, excerpt_chars), lambda: self._cached_search(key, news, fresh, run),
+            )
+            # If the search found only pages below the address, it is a section rather than a document.
+            hits = {r.get("canonical_url") for r in scoped(res["results"], scope)}
+            exact = named and (not hits or named["canonical_url"] in hits or site.lower().endswith(DIRECT_FILE_EXT))
+            document = await reading if exact else None
+        finally:
+            if reading:
+                reading.cancel()
         res["query"] = query
         if can_wiki:
             if res["cached"]:
@@ -416,12 +466,19 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         if free:
             raw_results = wiki_hygiene(raw_results, query)
         raw_results = policy.dated_rows(raw_results, recover=excerpts)
-        rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 1)]
+        if document:
+            document = {**next((r for r in raw_results if r["canonical_url"] == named["canonical_url"]), named), **document, "rank": 1}
+            raw_results = [r for r in raw_results if r["canonical_url"] != named["canonical_url"]]
+            max_results -= 1
+        rows = [{**r, "rank": i} for i, r in enumerate(raw_results[:max_results], 2 if document else 1)]
         if excerpts and rows:
             local = free and (not self._can_keenable(news, backend) or any(r.get("backend") == "searxng" for r in rows))
             evidence = SearchFocus.for_query(focus_obj) if local and not objective else None
             rows = await self._attach_excerpts(query, rows, excerpt_chars, res["route"], fresh, objective=focus_obj,
                                                excluded=excluded, evidence=evidence)
+        if document:
+            rows = [document, *(({**r, "rank": i}) for i, r in enumerate(rows, 2))]
+            res["route"].append({"step": "document", "chars": len(document["excerpts"][0])})
         res["results"] = rows
         if not rows and res["outcome"] == "ok":
             res["outcome"] = "empty"
@@ -449,6 +506,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         excerpt_chars: int = 1600,
         policy: SourcePolicy = SourcePolicy(),
         visible_results: int | None = None,
+        fresh: bool = False,
     ) -> dict:
         scope = SiteScope.parse(query)
         excluded = policy.domains
@@ -462,7 +520,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             return rows
 
         route, merged, seen = [], [], {}
-        engine_failed = False
+        engine_failed = False  # the answer may be missing something
+        no_keenable = False  # the free engines answer in its place, which is not a worse outcome by itself
         refused: set[str] = set()  # engines that refused our IP: DDGS must not hit them again
         errors: list[SearchError] = []
 
@@ -487,6 +546,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                 time_range=time_range,
                 excerpts=excerpts,
                 excerpt_chars=excerpt_chars,
+                fresh=fresh,
                 **({"policy": policy} if excluded or policy.dated else {}),
             )
             self.note("keenable", ms(tk), bool(krows) or not kerrs)
@@ -497,7 +557,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             ]
             step_k = {"backend": "keenable", "ms": ms(tk), "results": len(clean_k)}
             if kerrs:
-                engine_failed = True  # Cache fallback briefly; never mistake an outage for a true empty.
+                no_keenable = True
                 step_k["error"] = kerrs[0]
             route.append(step_k)
             if clean_k:
@@ -506,8 +566,9 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             # legitimate 1-2 result answers on hyper-specific queries should return fast without a 2.5s stall.
             if (clean_k and not kerrs) or len(clean_k) >= 3:
                 keenable_satisfied = True
+                engine_failed = bool(kerrs)
         elif not news and backend == "auto" and self.s.keenable_enabled and not self.keenable.available:
-            engine_failed = True
+            no_keenable = True
             route.append({"backend": "keenable", "skipped": "cooldown", "ms": 0})
 
         reason = "backend=ddgs" if backend == "ddgs" else None
@@ -518,13 +579,14 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                     engine_query, news=news, time_range=time_range, language=lang,
                     objective=objective, on_batch=on_batch,
                 )
-                self.note("searxng", ms(t), True)
+                self.note("searxng", ms(t), bool(rows) or not unresponsive)
                 rows = candidates(rows)
                 add(rows)
                 step = {"backend": "searxng", "ms": ms(t), "results": len(rows)}
                 if unresponsive:
                     step["unresponsive_engines"] = unresponsive
-                    engine_failed = True
+                    # Two engines that answered are a full search, whatever happened to a third.
+                    engine_failed = news or len({e for r in rows for e in r["engines"]}) < 2
                     # "bing news: CAPTCHA" -> "bing", the name DDGS uses for the same upstream
                     refused = {u.split(":", 1)[0].strip().removesuffix(" news") for u in unresponsive if REFUSAL.search(u)}
                 route.append(step)
@@ -569,7 +631,8 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         for i, r in enumerate(results, 1):
             r["rank"] = i
         res = {"query": query, "results": results, "route": route}
-        trouble = engine_failed or bool(errors)
+        # Without Keenable, finding nothing is never proof that nothing exists.
+        trouble = engine_failed or bool(errors) or (no_keenable and not results)
         if results:
             res["outcome"] = "degraded" if trouble else "ok"
         elif not trouble:
