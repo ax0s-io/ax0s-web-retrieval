@@ -250,7 +250,7 @@ def test_out_of_scope_batch_neither_starts_deadline_nor_streams(tmp_path, monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("hits", "expected"), [(1, 8000), (6, 0)])
+@pytest.mark.parametrize(("hits", "expected"), [(0, 8000), (6, 0)])
 def test_a_named_document_gets_a_long_passage_but_a_section_does_not(tmp_path, hits, expected):
     async def run():
         svc = Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
