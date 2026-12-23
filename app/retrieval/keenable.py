@@ -29,6 +29,7 @@ from .service_common import SourcePolicy, _excluded_source, encodable
 from .net import retry_after_seconds
 
 KEENABLE_BASE = "https://api.keenable.ai"
+NO_CREDITS_SECONDS = 3600  # try the key again hourly, in case someone added credits
 KEENABLE_TITLE = "ax0s-web-retrieval/0.2.1"
 MIN_EXCERPT_CHARS = 160
 HEDGE_PRO_AFTER_S = 0.85
@@ -375,6 +376,7 @@ class KeenableSearch:
         self._tokens: float = 4.0 if (s.keenable_api_key or "").strip() else 2.0
         self._last_refill: float = time.monotonic()
         self.cooldown_until: float = 0.0
+        self.no_credits_until: float = 0.0
         self.last_remaining: int | None = None
         self.consecutive_errors: int = 0
         self.reset_at: str | None = None
@@ -386,6 +388,7 @@ class KeenableSearch:
         return {"dispatched": sent, "in_flight": sent - self.statuses.total(),
                 "by_purpose": dict(self.dispatches), "by_status": dict(self.statuses),
                 "quota_remaining": self.last_remaining, "quota_reset_at": self.reset_at,
+                "key_out_of_credits": self.out_of_credits,
                 "cooldown_s": max(0, math.ceil(self.cooldown_until - time.monotonic()))}
 
     async def close(self):
@@ -394,6 +397,16 @@ class KeenableSearch:
     @property
     def available(self) -> bool:
         return bool(self.s.keenable_enabled) and time.monotonic() >= self.cooldown_until
+
+    @property
+    def out_of_credits(self) -> bool:
+        return time.monotonic() < self.no_credits_until
+
+    def _api_key(self) -> str:
+        """The key to send now: none while its credits are used up and the public pool may stand in."""
+        if self.s.keenable_public_fallback and self.out_of_credits:
+            return ""
+        return (self.s.keenable_api_key or "").strip()
 
     async def _post_once(
         self,
@@ -452,6 +465,10 @@ class KeenableSearch:
                 self.last_remaining = int(rem_hdr) if rem_hdr else None
             except ValueError:
                 self.last_remaining = None
+            if r.status_code == 402 and api_key:
+                self.no_credits_until = time.monotonic() + NO_CREDITS_SECONDS
+                if self.s.keenable_public_fallback:
+                    return None, ["keenable: HTTP 402 (out of credits; using the public pool)"]
             if r.status_code in (401, 402, 403):
                 self.cooldown_until = max(self.cooldown_until, time.monotonic() + 300)
                 return None, [f"keenable: HTTP {r.status_code} (cooldown 300s)"]
@@ -594,7 +611,7 @@ class KeenableSearch:
         """Return the full overfetch pool, ranking for visible_results (default min(max_results, 10))."""
         if not self.available:
             return [], ["keenable: cooling down"]
-        api_key = (self.s.keenable_api_key or "").strip()
+        api_key = self._api_key()
         url = f"{KEENABLE_BASE}/v1/search" if api_key else f"{KEENABLE_BASE}/v1/search/public"
         headers = {
             "Content-Type": "application/json",
@@ -604,6 +621,8 @@ class KeenableSearch:
         if api_key:
             headers["X-API-KEY"] = api_key
         eff_mode, routed_realtime = initial_mode(query, self.s, mode)
+        if not api_key:
+            eff_mode, routed_realtime = "pro", False
 
         if visible_results is None:
             visible_results = 10
@@ -706,6 +725,11 @@ class KeenableSearch:
             r, errs = await post(payload, primary)
 
         if errs and r is None:
+            if api_key and not self._api_key():
+                return await self.search(
+                    query, mode=mode, objective=objective, max_results=max_results, visible_results=visible_results,
+                    time_range=time_range, excerpts=excerpts, excerpt_chars=excerpt_chars, timeout=timeout,
+                    allow_rescue=allow_rescue, allow_hedge=allow_hedge, policy=policy, followup=followup)
             return [], errs
         assert r is not None
         if r.status_code != 200:

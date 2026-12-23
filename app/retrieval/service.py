@@ -199,7 +199,14 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             backends["browser"] = {"ok": True, "enabled": False, "note": OLD_BROWSER if self.s.crawl4ai_url.strip()
                                    else "optional render profile is off"}
         backends["ddgs"] = {"ok": True, "role": "news dates and news fallback; not probed", "news": self.ddgs.news_backends}
-        return {"ok": all(v["ok"] for v in backends.values()), "backends": backends}
+        if self.s.keenable_enabled:
+            keenable = {"ok": self.keenable.available, "key_out_of_credits": self.keenable.out_of_credits}
+            if self.keenable.out_of_credits:
+                keenable["note"] = "add credits at the provider; " + (
+                    "using the slower-paced public pool" if self.s.keenable_public_fallback else "searches use the free engines")
+            backends["keenable"] = keenable
+        # Searches still work without Keenable, so it is reported but doesn't fail the check.
+        return {"ok": all(v["ok"] for k, v in backends.items() if k != "keenable"), "backends": backends}
 
     async def _probe_browser(self):
         start = time.monotonic()

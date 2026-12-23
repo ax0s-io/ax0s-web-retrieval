@@ -46,6 +46,7 @@ class Settings:
     wikipedia_fast_path: bool = True  # parallel MediaWiki API fast-path when excerpts=True
     keenable_enabled: bool = False  # opt in to Keenable (keyless public or optional API key)
     keenable_api_key: str = ""  # optional free-tier key (100k req/mo); empty uses keyless public endpoint
+    keenable_public_fallback: bool = False  # key out of credits (HTTP 402) -> use the keyless public pool for an hour
     keenable_mode: str = "auto"  # auto (single-hop questions -> realtime + pro escalation; keyword/agent/multi-hop -> pro) | pro | realtime
     keenable_hedge_enabled: bool = True  # race slow keyed Pro against realtime
     keenable_rescue_enabled: bool = True  # query variants and automatic Pro escalation
