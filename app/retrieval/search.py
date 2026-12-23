@@ -49,7 +49,7 @@ STRAGGLER_SECONDS = 0.60  # for the second engine, once the first has answered w
 SPARSE_SECONDS = 2.0  # for the second engine, when the first found only a few pages
 EXTRA_SECONDS = 0.15  # for optional engines, once the main ones have answered
 SPLIT_SECONDS = 2.0  # past this queue, give each query one engine and serve twice as many
-MAX_QUEUE_SECONDS = 20.0  # past this queue, say so instead of waiting
+MAX_QUEUE_SECONDS = 30.0  # past this queue, say so instead of waiting
 # Longer inputs can yield an unparseable Yandex response or be skipped by DDG d.js.
 QUERY_LIMITS = {"yandex": 400, "duckduckgo web": 499}
 GENERAL_QUERY_LIMIT = min(QUERY_LIMITS.values())
