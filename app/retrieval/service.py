@@ -21,7 +21,7 @@ from . import content, extract, feeds, multihop, routing, scholar, sources, wiki
 from .cache import Cache, SingleFlight
 from .config import Settings
 from .excerpts import BranchReserve, Start, cap_service
-from .keenable import KeenableSearch, initial_mode
+from .keenable import CALL_SENT, LOW_CREDITS, KeenableSearch, initial_mode
 from .net import FetchError, Fetcher, Response, restrict_destinations, retry_after_seconds
 from .documents import Documents
 from .render import OLD_BROWSER, Chrome, RenderError
@@ -137,7 +137,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         self.fetcher = Fetcher(s, self.cache)
         self.internal = httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=32))
         self.searxng = SearXNG(s, self.internal)
-        self.keenable = KeenableSearch(s)
+        self.keenable = KeenableSearch(s, self.cache)
         self.ddgs = DDGSearch(s)
         self.documents = Documents()
         self.renderer = Chrome(s, self.internal, self.fetcher) if s.browser_url else None
@@ -201,9 +201,12 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         backends["ddgs"] = {"ok": True, "role": "news dates and news fallback; not probed", "news": self.ddgs.news_backends}
         if self.s.keenable_enabled:
             keenable = {"ok": self.keenable.available, "key_out_of_credits": self.keenable.out_of_credits}
+            left = self.keenable.credits_remaining
             if self.keenable.out_of_credits:
                 keenable["note"] = "add credits at the provider; " + (
-                    "using the slower-paced public pool" if self.s.keenable_public_fallback else "searches use the free engines")
+                    "using the slower-paced public pool" if self.keenable.public else "searches use the free engines")
+            elif left is not None and left < LOW_CREDITS:
+                keenable["note"] = f"{left:,} credits left at the provider"
             backends["keenable"] = keenable
         # Searches still work without Keenable, so it is reported but doesn't fail the check.
         return {"ok": all(v["ok"] for k, v in backends.items() if k != "keenable"), "backends": backends}
@@ -282,6 +285,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         obj = (objective or "").strip() or None
         policy = SourcePolicy.parse(include_domains, exclude_domains, start_date, end_date, time_range)
         excluded = policy.domains
+        CALL_SENT.set([0])  # this request's own context, shared by its queries
         with restrict_destinations((lambda url: _domain_excluded(url, excluded)) if excluded else None):
             if fuse and len(queries) > 1:
                 options = (mode, max_results, time_range, region, backend, fresh, excerpts, excerpt_chars, policy, obj)
@@ -392,7 +396,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
             return self._web_search(
                 query, news, 20, time_range, region, backend,
                 objective=focus_obj if objective or site else None, excerpts=excerpts,
-                excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy,
+                excerpt_chars=excerpt_chars, visible_results=max_results, policy=policy, fresh=fresh,
             )
 
         res = await self._shared(
@@ -456,6 +460,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
         excerpt_chars: int = 1600,
         policy: SourcePolicy = SourcePolicy(),
         visible_results: int | None = None,
+        fresh: bool = False,
     ) -> dict:
         scope = SiteScope.parse(query)
         excluded = policy.domains
@@ -494,6 +499,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin):
                 time_range=time_range,
                 excerpts=excerpts,
                 excerpt_chars=excerpt_chars,
+                fresh=fresh,
                 **({"policy": policy} if excluded or policy.dated else {}),
             )
             self.note("keenable", ms(tk), bool(krows) or not kerrs)

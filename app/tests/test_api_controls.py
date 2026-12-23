@@ -74,7 +74,8 @@ def test_filters_apply_before_limit_and_partition_cache(tmp_path, monkeypatch, k
             assert len(sent) == 2
             await ask(**{**FILTERS, "start_date": None})
             await ask(**{**FILTERS, "include_domains": ["docs.example.org", "news.example.org"]})
-            assert len(sent) == 6
+            # The provider sees the same request for the site: query; only our own filter changed.
+            assert len(sent) == (5 if keyed else 6)
         finally:
             await svc.close()
 
