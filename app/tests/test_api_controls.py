@@ -224,7 +224,7 @@ def test_keenable_cooldown_and_fallback(tmp_path, monkeypatch, status):
                 assert q["results"][0]["url"].endswith("/fallback")
                 if i == 0:
                     assert q["route"][0]["error"].startswith("keenable:")
-                assert q["outcome"] == "degraded"
+                assert q["outcome"] == "ok"  # the free engines answered in full; the route says Keenable didn't
                 if i == count:
                     assert "cooldown" in q["route"][0]["skipped"]
             assert attempts == count and not svc.keenable.available

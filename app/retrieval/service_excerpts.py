@@ -17,6 +17,7 @@ from .service_common import (
 )
 
 
+FACT_QUESTION = re.compile(r"\s*(?:who|whom|whose|what|which|when|where|how (?!to\b|do\b|can\b|should\b))", re.I)
 WIDE_PAGES = 9
 DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
@@ -281,6 +282,12 @@ class ExcerptMixin:
         if cov < min_cov or pred_cov < min_pred:
             return False
         names = wiki._wiki_names(best)
+        # The article must be about the question's subject. Beyond its name, allow a fact question or one
+        # attribute ("mercury density"). "css container queries syntax" needs its manual, not the CSS article.
+        q_toks = set(content.tokens(query))
+        subjects = [t for nm in names if (t := set(content.tokens(re.sub(r"\(.*?\)", " ", nm)))) and t <= q_toks]
+        if not subjects or (not FACT_QUESTION.match(query) and min(len(q_toks - t) for t in subjects) > 1):
+            return False
         ex_text_l = " ".join(
             ex for r in non_dab[:2] for ex in (r.get("excerpts") or [])
         ).lower()
