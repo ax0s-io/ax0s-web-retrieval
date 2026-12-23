@@ -158,3 +158,28 @@ def test_empty_dns_is_not_a_usable_pin(dial):
     with pytest.raises(FetchError) as exc:
         asyncio.run(dial.fetcher.get("https://example.org/"))
     assert exc.value.kind == "dns" and not dial.calls
+
+
+def test_a_redirect_gives_the_first_host_back_and_doi_org_is_not_asked_for_markdown(dial):
+    dial.responses += [(302, {"location": "https://pub.example/a"}), (200, {})]
+    held = []
+
+    async def go():
+        once = dial.fetcher._once
+
+        async def spy(url, *args, **kwargs):
+            held.append(sorted(h for h, lock in dial.fetcher.host_slots.items() if lock.locked()))
+            return await once(url, *args, **kwargs)
+        dial.fetcher._once = spy
+        await dial.fetcher.get("https://doi.org/10.1234/x")
+
+    asyncio.run(go())
+    assert held == [["doi.org"], ["pub.example"]]
+    assert "markdown" not in dial.calls[0][2]["headers"]["Accept"]
+
+
+def test_a_site_that_refuses_browsers_is_asked_again_under_our_own_name(dial):
+    dial.responses += [(403, {}), (403, {}), (200, {})]
+    fetcher = Fetcher(Settings(egress_proxy="", domain_interval=0, retries=1), None)
+    assert asyncio.run(fetcher.get("https://zenodo.org/records/1")).status == 200
+    assert dial.calls[2][2]["headers"]["User-Agent"].startswith("ax0s-web-retrieval/")

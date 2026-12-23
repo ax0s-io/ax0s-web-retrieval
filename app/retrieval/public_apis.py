@@ -5,7 +5,9 @@ API's stated rate. Everything else on these hosts still follows robots.txt."""
 import re
 from urllib.parse import parse_qs, urlsplit
 
-HEADERS = {"User-Agent": "ax0s-web-retrieval/0.2.1 (mailto:open@ax0s.io)", "Accept": "application/json, application/xml;q=0.9, */*;q=0.8"}
+CONTACT = "open@ax0s.io"
+USER_AGENT = f"ax0s-web-retrieval/0.2.1 (mailto:{CONTACT})"
+HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json, application/xml;q=0.9, */*;q=0.8"}
 # Seconds between requests. arXiv: 1 per 3 s, one connection. Zenodo: 30 searches a minute.
 # dblp: 2 per second for apps that name themselves. PyPI: no fixed limit, asks for serial requests.
 APIS = (

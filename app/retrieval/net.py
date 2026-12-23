@@ -227,6 +227,8 @@ def describe(err: Exception) -> FetchError:
         return FetchError("timed out", kind="timeout")
     if isinstance(err, cx.DNSError) or "resolve" in low:
         return FetchError("host name did not resolve", kind="dns")
+    if "closed abruptly" in low:  # hung up during the handshake, which may be passing
+        return FetchError("the site closed the connection", kind="network")
     if isinstance(err, cx.CertificateVerifyError) or "certificate" in low or "ssl" in low:
         return FetchError(f"TLS error: {text[:160]}", kind="tls")
     if isinstance(err, cx.TooManyRedirects):
@@ -323,6 +325,9 @@ class Fetcher:
         if timeout is None:  # an ordinary read: a slow download may finish, a silent site may not
             kwargs["arriving"] = self.s.slow_fetch_timeout
         timeout, max_bytes = timeout or self.s.fetch_timeout, max_bytes or self.s.max_bytes
+        if host_of(url) in ("doi.org", "dx.doi.org"):
+            # Asked for Markdown, doi.org sends us to Crossref's converter, which takes seconds to answer 406.
+            kwargs.setdefault("headers", HTML_HEADERS)
         if self.pending >= self.s.max_pending:
             raise FetchError(f"{self.pending} fetches already queued; try again shortly", kind="busy", retry_after=5)
         for attempt in range(retries + 1):
@@ -342,18 +347,20 @@ class Fetcher:
                 self.pending -= 1
             if (resp.status in (403, 406) and attempt == 0 and retries > 0
                     and not public_apis.interval(url) and not public_apis.interval(resp.final_url)):
-                # Some WAFs reject non-browser `Accept: text/markdown` or newest Chrome fingerprints;
-                # retry once inside the host slot with standard HTML Accept and Chrome 136 TLS.
-                # doi.org answers 406 to Markdown for every Crossref DOI, so there the retry's
-                # answer is the real one even when the publisher then refuses us.
+                # Some sites reject a non-browser `Accept: text/markdown` or the newest Chrome fingerprint.
+                # Others (Zenodo) turn away anything posing as a browser but serve a program that says its name.
                 self.retries += 1
-                try:
-                    retry_resp = await self._follow(url, timeout, max_bytes, check=check, exclusive=True, paced=paced,
-                                                    **{**kwargs, "headers": HTML_HEADERS}, impersonate="chrome136")
-                    if retry_resp.status < 400 or resp.status == 406:
-                        return retry_resp
-                except FetchError:
-                    pass
+                for extra in ({"headers": HTML_HEADERS, "impersonate": "chrome136"},
+                              {"headers": {**HTML_HEADERS, "User-Agent": public_apis.USER_AGENT}}):
+                    try:
+                        again = await self._follow(url, timeout, max_bytes, check=check, exclusive=True, paced=paced,
+                                                   **{**kwargs, **extra})
+                    except FetchError:
+                        break
+                    if again.status < 400 or resp.status == 406:
+                        return again
+                    if again.status != 403 or "cf-mitigated" in again.headers:
+                        break
             if resp.status in RETRY_STATUS and attempt < retries:
                 wait = retry_after_seconds(resp.headers.get("retry-after"))
                 if wait is not None and wait > self.s.retry_after_cap:
@@ -366,7 +373,7 @@ class Fetcher:
     async def _follow(self, url: str, timeout: float, max_bytes: int, *, check=None, exclusive: bool = False,
                       paced: bool = False, **kwargs) -> Response:
         """One request and the redirects after it, each checked before it is sent."""
-        first, blocked = url, _destination_blocked.get()
+        first, blocked, held = url, _destination_blocked.get(), None
         try:
             async with AsyncExitStack() as turn:
                 for hop in range(MAX_REDIRECTS + 1):
@@ -376,12 +383,13 @@ class Fetcher:
                     if hop and check:
                         await check(url)
                     gap = public_apis.interval(url)
-                    # A redirect stays in the first host's turn, except into an API with its own pace.
-                    if gap or (exclusive and not hop):
+                    # A redirect to another host gives this one back, so doi.org isn't held while a publisher answers.
+                    if gap or (exclusive and host_of(url) != held):
                         await turn.aclose()  # never wait for one host while holding another
-                        await turn.enter_async_context(self.host_slots[host_of(url)])
+                        held = host_of(url)
+                        await turn.enter_async_context(self.host_slots[held])
                         if gap or paced:
-                            await self.pace(host_of(url), gap or 0.0)
+                            await self.pace(held, gap or 0.0)
                     if hop:  # curl has encoded a redirect; encoding it again could break a signed query
                         kwargs.update(cookies=resp.cookies, quote=False)
                     resp = await self._hop(url, timeout, max_bytes, **{**kwargs, **({"headers": public_apis.HEADERS} if gap else {})})

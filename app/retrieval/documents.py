@@ -14,6 +14,8 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from . import content
+
 KINDS = ("docx", "xlsx", "pptx", "epub", "notebook")
 # Two children at most, one per lane, so the worst case is 1 GB beside the gateway in its 2 GB container.
 MEMORY = 512 * 1024 * 1024
@@ -105,4 +107,6 @@ class Documents:
         if texts:
             doc["content"] = "\n\n".join(f"[page {n}]\n{t}" for n, t in texts if t)
         doc.setdefault("content", "")
+        if marks := doc.pop("outline", None):
+            doc["outline"] = content.pdf_outline(doc["content"], marks)
         return {**doc, "read": len(texts), "stopped": stopped[1] if stopped else None}

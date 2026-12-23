@@ -9,7 +9,8 @@ Deterministic URL rules, each visible in the route:
   the /tree/ pages to crawlers and points at the API)
 - PubMed Central articles and PubMed records  ->  NCBI E-utilities (the pages answer with a script check)
 - YouTube videos  ->  the title, channel, date and description the page itself carries
-- DOIs whose publisher refuses us  ->  the DOI registry's record: authors, journal, abstract
+- papers whose publisher refuses us  ->  a public copy that Unpaywall lists, or else the DOI
+  registry's record: authors, journal, abstract
 - pages that are gone (opt-in)  ->  the Internet Archive's latest copy
 - StackOverflow / StackExchange question pages  ->  the public StackExchange API (question plus the
   top answers). The HTML pages sit behind a Cloudflare challenge that no plain HTTP client passes.
@@ -30,6 +31,7 @@ from . import public_apis
 from .content_page import page_markdown
 from .net import Fetcher, FetchError, Response
 from .service_common import encodable
+from .urls import host_of
 
 GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)$")
 GITHUB_ISSUE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/(issues|pull)/(\d+)/?(?:[?#].*)?$")
@@ -439,21 +441,64 @@ def youtube_doc(url: str, page: str) -> dict | None:
 # ---- fallbacks ------------------------------------------------------------------------------------
 
 DOI = re.compile(r"/(10\.\d{4,9}/[^?#\s]+)")
+# Publishers whose addresses hold the number their DOI is made of.
+DOI_FROM = (
+    (re.compile(r"^https?://(?:papers\.|www\.)?ssrn\.com/(?:abstract=|[^#]*[?&]abstract_?id=)(\d+)", re.I), "10.2139/ssrn."),
+    (re.compile(r"^https?://(?:www\.)?nber\.org/(?:papers|system/files/working_papers)/(w\d+)", re.I), "10.3386/"),
+    (re.compile(r"^https?://(?:www\.)?ams\.org/[^?#]*/(S\d{4}-\d{3}[\dX]-\d{2,4}-\d{5,7}-[\dX])(?=[/?#]|$)", re.I), "10.1090/"),
+    (re.compile(r"^https?://(?:www\.)?jstor\.org/stable/(?:pdf/)?(\d+)", re.I), "10.2307/"),
+)
+# Until about 2002 Elsevier's DOI was its article number, which is still in the address. Newer ones can't
+# be worked out, and Crossref's search by article number takes 4 to 20 seconds.
+PII = re.compile(r"/(?:pii|article|fulltext|pdf)/(S?\d{4})-?(\d{3}[\dX])\(?(\d\d)\)?(\d{5})-?([\dX])(?=[/.?#]|$)", re.I)
+AANDA = re.compile(r"^https?://(?:www\.)?aanda\.org/articles/aa/[^?#]*/aa(\d{5})-(\d\d)(?=[/.]|$)", re.I)
+CROSSREF = "https://api.crossref.org/works"
+
+
+def paper_doi(url: str) -> str | None:
+    """The DOI in, or worked out from, a doi.org link or a publisher's article URL."""
+    if doi := doi_of(url):
+        return doi
+    if m := AANDA.match(url):
+        return f"10.1051/0004-6361/20{m[2]}{m[1]}"
+    if (m := PII.search(unquote(urlsplit(url).path))) and (m[1][0] not in "Ss" or m[3] >= "90" or m[3] <= "01"):
+        return f"10.1016/{m[1]}-{m[2]}({m[3]}){m[4]}-{m[5]}".upper()
+    return next((prefix + m[1] for pattern, prefix in DOI_FROM if (m := pattern.match(url))), None)
 
 
 def doi_of(url: str) -> str | None:
     """The DOI in a doi.org link or in a publisher's article URL."""
     if not (m := DOI.search(unquote(urlsplit(url).path))):
         return None
-    return re.sub(r"(?:/(?:full|pdf|epdf|abstract|html|fulltext|meta)|\.pdf|\.full)?/*$", "", m[1])
+    doi = re.sub(r"(?:/(?:full|pdf|epdf|abstract|html|fulltext|meta)|\.pdf|\.full)?/*$", "", m[1])
+    return re.sub(r"/\d+$", "", doi) if host_of(url).endswith("oup.com") else doi  # OUP adds its own number
+
+
+async def open_copies(fetcher: Fetcher, doi: str, refused: set[str]) -> tuple[str, list[tuple[str, str]]]:
+    """The paper's title and the copies authors and libraries have made public, as (url, version), from Unpaywall."""
+    d = await _json_api(fetcher, f"https://api.unpaywall.org/v2/{quote(doi, safe='/')}?email={public_apis.CONTACT}", "Unpaywall")
+    out = {}
+    try:
+        for loc in d.get("oa_locations") or []:
+            pdf, page = loc.get("url_for_pdf"), loc.get("url_for_landing_page")
+            url = page if page and ncbi_target(page) else pdf or page
+            if url and host_of(url).removeprefix("www.") not in refused:
+                out.setdefault(url, {"publishedVersion": "published version", "acceptedVersion": "accepted manuscript",
+                                     "submittedVersion": "preprint"}.get(loc.get("version"), "version not stated"))
+        return d.get("title") or "", list(out.items())
+    except (AttributeError, TypeError, ValueError):
+        return "", []
 
 
 async def doi_record(fetcher: Fetcher, doi: str) -> dict | None:
-    """The registered metadata of a DOI, through the registry's own content negotiation."""
-    r = await fetcher.get(f"https://doi.org/{quote(doi, safe='/')}", timeout=12,
-                          headers={"Accept": "application/vnd.citationstyles.csl+json"})
+    """The registered metadata of a DOI: from Crossref, or for other agencies through doi.org."""
     try:
+        d = (await _json_api(fetcher, f"{CROSSREF}/{quote(doi, safe='/')}?mailto={public_apis.CONTACT}", "Crossref"))["message"]
+    except (FetchError, KeyError, TypeError):
+        r = await fetcher.get(f"https://doi.org/{quote(doi, safe='/')}", timeout=12,
+                              headers={"Accept": "application/vnd.citationstyles.csl+json"})
         d = json.loads(r.body) if r.status == 200 else None
+    try:
         title = d["title"][0] if isinstance(d["title"], list) else d["title"]
         names = [" ".join(filter(None, (a.get("given"), a.get("family")))) or a.get("literal") or a.get("name") or "" for a in d.get("author") or []]
         date = "-".join(f"{int(n):02}" for n in ((d.get("issued") or {}).get("date-parts") or [[]])[0] if n)

@@ -440,6 +440,34 @@ def test_refused_doi_gives_the_registry_record_as_incomplete(make, monkeypatch, 
     assert "Seals leak." in doc["content"] and "not the full text" in doc["warning"]
 
 
+def test_refused_paper_is_read_from_a_public_copy_that_is_that_paper(make, monkeypatch):
+    svc = make()
+    url, listed = "https://www.ams.org/journals/tran/1997-349-06/S0002-9947-97-01741-8/", "https://api.unpaywall.org/v2/10.1090/*"
+    copies = [{"url_for_pdf": f"https://{h}/p", "version": "acceptedVersion"} for h in ("www.ams.org", "wrong.example", "right.example")]
+    paper = f"<article><h1>Discrete tomography of sets</h1>{'<p>Line sums along four directions determine the set, as the next lemma shows in detail.</p>' * 90}</article>"
+    pages = {url: (403, "text/html", "no"), listed: (200, "application/json", json.dumps({"title": "Discrete tomography of sets", "oa_locations": copies})),
+             "https://wrong.example/p": paper.replace("Discrete tomography", "Gardening tips"), "https://right.example/p": paper.encode()}
+    pages["https://wrong.example/p"] = pages["https://wrong.example/p"].encode()
+    seen = serve(svc, monkeypatch, pages)
+    doc = read(svc, url)
+    assert (doc["outcome"], doc["final_url"]) == ("ok", "https://right.example/p") and doc["backend"].startswith("open-copy+")
+    assert "accepted manuscript" in doc["warning"] and "HTTP 403" in doc["warning"]
+    assert "https://www.ams.org/p" not in seen and "https://wrong.example/p" in seen
+
+
+def test_unreachable_name_is_tried_with_www_over_https(make, monkeypatch):
+    svc = make()
+    down = FetchError("could not connect to the site", kind="unreachable")
+    serve(svc, monkeypatch, {"http://site.example/a?b=1": down, "https://site.example/a?b=1": down, "https://www.site.example/a?b=1": ARTICLE.encode()})
+    assert read(svc, "http://site.example/a?b=1")["final_url"] == "https://www.site.example/a?b=1"
+
+
+def test_missing_page_that_asks_for_javascript_is_missing(make, monkeypatch):
+    svc = make()
+    serve(svc, monkeypatch, {URL: (404, "text/html", "<html><body><noscript>Please enable JavaScript to view this page.</noscript></body></html>")})
+    assert read(svc)["error"]["kind"] == "not_found"
+
+
 def archive(url=URL):
     shot = {"archived_snapshots": {"closest": {"timestamp": "20200102030405", "status": "200"}}}
     return {"https://archive.org/wayback/available*": (200, "application/json", json.dumps(shot)),
@@ -636,10 +664,18 @@ def test_browser_asks_before_it_requests_another_document():
     assert [p["requestId"] for m, p in calls if m == "Fetch.failRequest"] == [hop]
 
 
+def test_pdf_outline_points_into_the_text_and_covers_the_whole_file():
+    text = "[page 1]\nContents\n1 Intro 1\n\n[page 2]\n1 Intro\nWhales.\n1.1 Scope\nBlue.\n\n[page 3]\n2. End of it\nBye."
+    marks = content.pdf_outline(text, [(1, "Intro", 2), (2, "Scope", 2), (1, "End of it", 3), (1, "Unread", 9)])
+    assert [text[h["offset"]:].split("\n")[0] for h in marks] == ["1 Intro", "1.1 Scope", "2. End of it"]
+    assert content.outline_section(text, marks, "intro").endswith("Blue.")
+    assert [h["title"] for h in content.outline_headings(marks, 2)] == ["Intro", "End of it"]
+
+
 # ---- incomplete certificate chains -----------------------------------------------------------------
 
 
-def certificates(tmp_path, *, days=30, host="fixture.example", trusted=True):
+def certificates(tmp_path, *, days=30, host="fixture.example", trusted=True, bundled=False):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -670,10 +706,12 @@ def certificates(tmp_path, *, days=30, host="fixture.example", trusted=True):
     (tmp_path / "roots.pem").write_bytes((root if trusted else cert("Other", keys[3], "Other", keys[3], True)).public_bytes(pem))
     (tmp_path / "leaf.pem").write_bytes(leaf.public_bytes(pem) + keys[2].private_bytes(
         pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    if bundled:
+        return serialization.pkcs7.serialize_certificates([root, middle], serialization.Encoding.DER)
     return middle.public_bytes(serialization.Encoding.DER)
 
 
-@pytest.mark.parametrize("over,completes", [({}, True), ({"days": -1}, False), ({"host": "other.example"}, False), ({"trusted": False}, False)])
+@pytest.mark.parametrize("over,completes", [({}, True), ({"bundled": True}, True), ({"days": -1}, False), ({"host": "other.example"}, False), ({"trusted": False}, False)])
 def test_missing_intermediate_is_fetched_and_verified(tmp_path, monkeypatch, over, completes):
     middle = certificates(tmp_path, **over)
     monkeypatch.setattr(tls_chain.certifi, "where", lambda: str(tmp_path / "roots.pem"))
