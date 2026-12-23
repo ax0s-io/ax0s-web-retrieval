@@ -461,7 +461,7 @@ class KeenableSearch:
                 "by_purpose": dict(self.dispatches), "by_status": dict(self.statuses), "by_pool": dict(self.by_pool),
                 "quota_remaining": shown.remaining, "quota_reset_at": shown.reset_at,
                 "key_out_of_credits": self.out_of_credits, "credits_remaining": self.credits_remaining,
-                "cooldown_s": max(0, math.ceil(min(p.cooldown_until for p in self.pools) - time.monotonic()))}
+                "cooldown_s": math.ceil(self.resumes_in)}
 
     async def close(self):
         await self.client.aclose()
@@ -473,6 +473,12 @@ class KeenableSearch:
     @property
     def available(self) -> bool:
         return bool(self.s.keenable_enabled) and (self._key_ready() or bool(self.public and self.public.ready))
+
+    @property
+    def resumes_in(self) -> float:
+        """Seconds until a pool may take searches again."""
+        ends = [max(p.cooldown_until, self.no_credits_until if p is self.key else 0.0) for p in self.pools]
+        return max(0.0, min(ends) - time.monotonic())
 
     @property
     def out_of_credits(self) -> bool:

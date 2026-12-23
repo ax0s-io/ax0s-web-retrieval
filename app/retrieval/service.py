@@ -122,7 +122,7 @@ class Service(ReadMixin, ExcerptMixin, FusionMixin, StreamingMixin, DeepMixin):
                 ttl = self.s.degraded_ttl
             elif any(s.get("backend") == "keenable" and ("error" in s or "skipped" in s) for s in result["route"]):
                 # Good answers from the free engines, kept only until Keenable is due back.
-                ttl = min(ttl, max(self.s.degraded_ttl, self.keenable.cooldown_until - time.monotonic()))
+                ttl = min(ttl, max(self.s.degraded_ttl, self.keenable.resumes_in))
             self.cache.set("search", key, result, ttl)
         return {**result, "cached": False}
 
