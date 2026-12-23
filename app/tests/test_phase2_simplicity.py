@@ -211,6 +211,10 @@ def test_early_commit_requires_focus_even_when_the_query_has_no_named_entity():
     assert accept("mercury density", "mercury density", rows)
     assert not accept("mercury density", "density", rows)
     assert not accept("Mercury density", "density", rows)
+    # Every word is in the article, but a how-to belongs to the product's own manual.
+    howto = [{**rows[0], "wiki_title": "React (software)", "wiki_aliases": [], "wiki_coverage": 1.0,
+              "excerpts": ["In React, a useEffect function may return a cleanup function."]}]
+    assert not accept("react useEffect cleanup function", "react useEffect cleanup function", howto)
 
 
 @pytest.mark.parametrize("batching", [False, True])
