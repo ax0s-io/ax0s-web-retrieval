@@ -57,7 +57,8 @@ class Settings:
     llm_base_url: str = ""
     llm_model: str = ""
     llm_api_key: str = ""
-    llm_proxy: str = ""  # set to the egress proxy for a public endpoint; a local one is reached directly
+    llm_proxy: str = ""  # set to the egress proxy for a public endpoint
+    llm_socket: str = ""  # or the Unix socket of a model on the host (compose profile `model`)
     llm_concurrency: int = 4
     llm_plan_effort: str = "low"
     llm_judge_effort: str = "none"

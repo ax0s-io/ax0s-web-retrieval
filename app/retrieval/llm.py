@@ -16,7 +16,9 @@ class LLM:
     def __init__(self, s: Settings):
         self.s = s
         self.sem = asyncio.Semaphore(max(1, s.llm_concurrency))
-        self.client = httpx.AsyncClient(proxy=s.llm_proxy or None, trust_env=False)
+        # A model on the host is reached through a socket, so the app's network jail stays closed.
+        transport = httpx.AsyncHTTPTransport(uds=s.llm_socket) if s.llm_socket else None
+        self.client = httpx.AsyncClient(proxy=None if transport else s.llm_proxy or None, transport=transport, trust_env=False)
         self.stats: Counter = Counter()
         self.running = 0  # including calls waiting for a slot
 
