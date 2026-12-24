@@ -143,3 +143,20 @@ def test_a_site_search_for_one_short_page_returns_it_first(svc):
     svc.searxng.search = AsyncMock(return_value=([], []))
     first = asyncio.run(svc.search(["site:example.org/festival list all editions"], excerpts=True))["queries"][0]["results"][0]
     assert first["document"] and "sixth edition" in first["excerpts"][0]
+
+
+def test_a_whole_page_never_loses_its_article(svc):
+    story = PROSE.replace("festival", "museum") * 2
+    serve(svc, {URL: ("text/html", f"<html><body><main><div class='entry-content' id='sidebar-main'>{story}</div><h2>Related</h2>{CARDS * 4}</main></body></html>")})
+    page = read(svc, format="page")["content"]
+    assert "museum returned to the harbour for its sixth" in page and "Shekhinah" in page
+    assert "sixth edition" in read(svc, objective="which edition of the museum came sixth")["content"]
+
+
+@pytest.mark.parametrize("fmt", ["auto", "page"])
+def test_headings_point_into_the_text_an_offset_continues(svc, fmt):
+    parts = "".join(f"<h2>Part {n}</h2>{PROSE}" for n in range(12))
+    serve(svc, {URL: ("text/html", f"<html><body><main>{CARDS * 3}<article><h1>Festival</h1>{parts}</article></main></body></html>")})
+    whole, cut = read(svc, format=fmt, max_chars=100_000)["content"], read(svc, format=fmt, max_chars=1000)
+    assert cut["truncated"] and len(cut["headings"]) >= 12
+    assert all(whole[h["offset"]:].lstrip("# ").startswith(h["title"]) for h in cut["headings"])

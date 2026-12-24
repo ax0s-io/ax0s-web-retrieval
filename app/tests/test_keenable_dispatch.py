@@ -261,3 +261,24 @@ def test_a_credit_check_without_an_answer_is_repeated_soon():
     assert engine._pick("primary", "pro")[0] is engine.public
     assert engine.no_credits_until - time.monotonic() <= 60
     asyncio.run(engine.close())
+
+
+def test_a_slow_reply_is_waited_for_on_the_resend(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        waits = []
+
+        async def post(url, *, timeout, **kwargs):
+            waits.append(timeout)
+            if timeout < 4:
+                raise httpx.ReadTimeout("slow")
+            return SUCCESS
+
+        svc.keenable.client.post = post
+        try:
+            rows, errors = await svc.keenable.search("report")
+            assert rows and not errors and len(waits) == 2 and svc.keenable.available
+        finally:
+            await svc.close()
+
+    asyncio.run(run())

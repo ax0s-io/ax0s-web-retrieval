@@ -147,6 +147,10 @@ def _materialize(doc: dict, want: str, html: str, url: str) -> None:
         text = content._trafilatura_text(content.XML_DECLARATION.sub("", html, count=1), url)
     else:
         text = content.page_markdown(html, url)
+        if article := doc["variants"].get("article"):
+            missing, known = content.left_out(text, article)
+            if missing > max(300, 0.4 * known):  # about 1 page in 50: the article sat in what looked like a sidebar
+                text = f"{article}\n\n{text}"
     doc["variants"][want] = text
 
 
@@ -461,7 +465,7 @@ class ReadMixin:
         elif left_out and not view["section"]:
             warn(left_out)
         if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
-            text = variants[view["format"]]
+            text = default = variants[view["format"]]  # headings and offsets count the text shown
             prefix = next((p for p in ("browser+", "archive+", "open-copy+") if doc["backend"].startswith(p)), "")
             doc["backend"] = prefix + {"article": "trafilatura", "page": "page-markdown"}[view["format"]]
         elif view["format"] == "article" and variants and "article" not in variants:

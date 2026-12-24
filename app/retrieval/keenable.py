@@ -534,7 +534,8 @@ class KeenableSearch:
                 self.by_pool["key" if api_key else "public"] += 1
                 status = "error"
                 try:
-                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
+                    # If the resend is slow too, replies are late rather than lost, so wait for it.
+                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout * 2 if attempt else timeout)
                     status = str(r.status_code)
                 except asyncio.CancelledError:
                     status = "cancelled"
