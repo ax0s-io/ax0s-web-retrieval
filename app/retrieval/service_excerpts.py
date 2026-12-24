@@ -5,6 +5,7 @@ import re
 import time
 from collections import Counter, deque
 from functools import partial
+from urllib.parse import urlsplit
 
 from . import content, multihop, routing, wiki
 from .excerpts import BranchReserve, Start, cap_service
@@ -19,6 +20,7 @@ from .service_common import (
 
 
 FACT_QUESTION = re.compile(r"\s*(?:who|whom|whose|what|which|when|where|how (?!to\b|do\b|can\b|should\b))", re.I)
+LOGIN_PATH = re.compile(r"/(?:wp-)?(?:log[-_]?in|sign[-_]?in|sso)(?:[/.]|$)", re.I)
 WIDE_PAGES = 9
 DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
@@ -202,6 +204,16 @@ class Speculation:
             self._start(self.reserve.finish(index))
 
 
+def _sent_elsewhere(asked: str, final: str | None) -> bool:
+    """True when a page's address led to the site's front page or a login form instead."""
+    old, new = urlsplit(asked), urlsplit(final or asked)
+    if new.path.rstrip("/") == old.path.rstrip("/"):
+        return False
+    same_site = (new.hostname or "").removeprefix("www.") == (old.hostname or "").removeprefix("www.")  # example.com/docs may move to docs.example.com
+    front = same_site and new.path in ("", "/") and not re.fullmatch(r"/(?:index|default)\.\w+", old.path)
+    return front or bool(LOGIN_PATH.search(new.path)) and not LOGIN_PATH.search(old.path)
+
+
 class ExcerptMixin:
     async def _read_excerpt(self, url, focus, chars, fresh, timeout):
         view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
@@ -223,13 +235,13 @@ class ExcerptMixin:
         try:
             async with asyncio.timeout(DOCUMENT_SECONDS):
                 doc = await read(view=view, fresh=fresh)
-                if doc.get("outcome") != "ok" or not doc.get("content") or not doc.get("focused"):
-                    return None
-                if len(doc["content"]) < doc.get("chars_total", 0) <= view["max_chars"]:
-                    doc = await read(view={**view, "objective": None}, fresh=False)
         except TimeoutError:
             return None
-        if doc.get("outcome") != "ok" or not doc.get("content") or _excluded_source(doc, excluded):
+        text = doc.get("content")
+        if doc.get("outcome") != "ok" or not text or _excluded_source(doc, excluded) or _sent_elsewhere(url, doc.get("final_url")):
+            return None
+        # A page that fits comes back whole, without a word on whether it matches.
+        if not (doc["focused"] if "focused" in doc else content.focus(text, focus, view["max_chars"])[1]):
             return None
         out = {"excerpts": [doc["content"]], "excerpt_matched": True, "excerpt_source": "live", "document": True}
         return {**out, **{k: doc[k] for k in ("title", "published_at") if doc.get(k)}}

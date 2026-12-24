@@ -103,3 +103,28 @@ def test_offset_never_hides_text_from_an_objective(svc):
                                         ("Please enable JavaScript to continue.", True), ("Our viewer requires JavaScript to run.", True)])
 def test_only_a_plea_for_javascript_is_one(text, asks):
     assert content.only_asks_for_js(text) is asks
+
+
+@pytest.mark.parametrize("paragraphs", [3, 60, 400])  # fits an excerpt, fits a document's share, and too long
+def test_a_named_document_comes_back_only_when_it_matches(svc, paragraphs):
+    filler = "".join(f"<p>Paragraph {i} covers shipping schedules and warehouse staffing in the northern region.</p>" for i in range(paragraphs))
+    serve(svc, {URL: ("text/html", f"<html><body><article>{filler}<p>The blue widget tariff was 17 percent.</p></article></body></html>")})
+    found, missed = (asyncio.run(svc._read_named(URL, focus, 1600, True)) for focus in ("blue widget tariff", "zebra migration"))
+    assert found["document"] and "17 percent" in found["excerpts"][0]
+    assert missed is None
+
+
+@pytest.mark.parametrize(("final", "kept"), [("https://example.org/", False), ("https://example.org/user/login?next=/festival", False),
+                                             ("https://example.org/en/festival", True), ("https://example.org/festival/", True),
+                                             ("https://festival.example.org/", True), ("https://example.org/docs/auth/festival", True)])
+def test_a_named_document_is_not_the_page_a_dead_address_leads_to(svc, final, kept):
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, final, 200, "text/html", f"<html><body><article>{PROSE}</article></body></html>".encode()))
+    assert bool(asyncio.run(svc._read_named(URL, "harbour festival", 1600, True))) is kept
+
+
+def test_a_site_search_for_one_short_page_returns_it_first(svc):
+    """Through search itself, with a page that fits whole and a question that asks for a list."""
+    serve(svc, {URL: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    svc.searxng.search = AsyncMock(return_value=([], []))
+    first = asyncio.run(svc.search(["site:example.org/festival list all editions"], excerpts=True))["queries"][0]["results"][0]
+    assert first["document"] and "sixth edition" in first["excerpts"][0]
