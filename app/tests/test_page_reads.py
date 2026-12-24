@@ -189,3 +189,20 @@ def test_headings_point_into_the_text_an_offset_continues(svc, fmt):
     whole, cut = read(svc, format=fmt, max_chars=100_000)["content"], read(svc, format=fmt, max_chars=1000)
     assert cut["truncated"] and len(cut["headings"]) >= 12
     assert all(whole[h["offset"]:].lstrip("# ").startswith(h["title"]) for h in cut["headings"])
+
+
+def test_excerpts_from_a_cached_page_use_all_of_it(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><main><article><h1>Festival</h1>{PROSE * 3}</article>{CARDS}</main></body></html>")})
+    read(svc)
+    rows = [{"url": URL, "canonical_url": URL, "title": "Festival", "snippet": ""}]
+    out = asyncio.run(svc._attach_excerpts("Zoe Modiga harbour stage", rows, 800, [], False, objective="when does Zoe Modiga play"))
+    assert "Zoe Modiga" in out[0]["excerpts"][0] and out[0]["excerpt_source"] == "cached"
+
+
+def test_a_paper_is_cached_even_when_its_dates_cannot_be_read(svc):
+    abstract, paper = "https://arxiv.org/abs/2502.18222", "https://arxiv.org/html/2502.18222"
+    serve(svc, {abstract: ("text/html", "<html><body>Rate exceeded.</body></html>"),
+                paper: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    read(svc, abstract)
+    before = svc.fetcher.get.await_count
+    assert read(svc, abstract)["cached"] and svc.fetcher.get.await_count == before

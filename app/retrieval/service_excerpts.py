@@ -12,6 +12,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .search import is_query_echo_spam, site_query as _site_query
 from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
+from .service_read import whole_text
 from .service_common import (
     DOCUMENT_SHARE, EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
@@ -434,9 +435,9 @@ class ExcerptMixin:
                             or _excluded_source(doc, excluded)):
                         continue
                     if isinstance(focus, SearchFocus):
-                        text, matched, cov = focus.page(doc["content"], chars)
+                        text, matched, cov = focus.page(whole_text(doc), chars)
                     else:
-                        text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
+                        text, matched, cov = content.focus_with_coverage(whole_text(doc), focus, chars)
                     if text.strip():
                         hits.add(i)
                         if attach(rows[i], text, matched, cov, doc.get("published_at")):

@@ -381,23 +381,31 @@ def _quick_page_reason(tree, page, p, links, hub_threshold, prose_chars, pricing
 PICTURE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
-def left_out(article: str, page: str) -> tuple[int, int]:
-    """(characters of the page's prose and table rows missing from the article, all of them), not counting
-    link lists or pictures."""
-    words = WORD_RUN.findall(drop_targets(article).lower())
+def _blocks(text: str, other: str):
+    """(block, its size, whether `other` lacks it). Size is 0 for link lists, pictures and short lines."""
+    words = WORD_RUN.findall(drop_targets(other).lower())
     kept = set(zip(words, words[1:], words[2:], words[3:]))
-    lost = total = 0
-    for block in re.split(r"\n\s*\n|\n(?=\s*(?:[-*|#]|\d+\.)\s)", page):
+    for block in re.split(r"\n\s*\n|\n(?=\s*(?:[-*|#]|\d+\.)\s)", text):
         words = WORD_RUN.findall(drop_targets(PICTURE.sub("", block)).lower())
         size = sum(map(len, words)) + len(words)
         if size < 60 or len(words) < 4 or link_share(block) > 0.5:
+            yield block, 0, False
             continue
-        total += size
         # The two converters differ at the edges of a block and at footnote marks, so look in three places.
         last = len(words) - 4
-        if not any(tuple(words[i:i + 4]) in kept for i in (last // 4, last // 2, 3 * last // 4)):
-            lost += size
-    return lost, total
+        yield block, size, not any(tuple(words[i:i + 4]) in kept for i in (last // 4, last // 2, 3 * last // 4))
+
+
+def left_out(article: str, page: str) -> tuple[int, int]:
+    """(characters of the page's prose and table rows missing from the article, all of them), not counting
+    link lists or pictures."""
+    sizes = [(size, lost) for _, size, lost in _blocks(page, article)]
+    return sum(size for size, lost in sizes if lost), sum(size for size, _ in sizes)
+
+
+def only_in(article: str, page: str) -> str:
+    """The article without the prose that the page has too."""
+    return "\n\n".join(block for block, size, lost in _blocks(article, page) if lost or not size)
 
 
 def _lost_structure(article, page, a, p, has_main, is_article_meta):

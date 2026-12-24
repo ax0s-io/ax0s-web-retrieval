@@ -522,7 +522,7 @@ class KeenableSearch:
         purpose: str = "primary",
     ) -> tuple[httpx.Response | None, list[str]]:
         pool = self.key if api_key else self.public
-        r = None
+        r, timed_out = None, False
         for attempt in range(3):
             async with pool.slot():
                 # Other in-flight calls can exhaust quota while we wait for a slot.
@@ -535,7 +535,7 @@ class KeenableSearch:
                 status = "error"
                 try:
                     # If the resend is slow too, replies are late rather than lost, so wait for it.
-                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout * 2 if attempt else timeout)
+                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout * 2 if timed_out else timeout)
                     status = str(r.status_code)
                 except asyncio.CancelledError:
                     status = "cancelled"

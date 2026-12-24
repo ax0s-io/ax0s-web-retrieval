@@ -150,7 +150,7 @@ def _materialize(doc: dict, want: str, html: str, url: str) -> None:
         if article := doc["variants"].get("article"):
             missing, known = content.left_out(text, article)
             if missing > max(300, 0.4 * known):  # about 1 page in 50: the article sat in what looked like a sidebar
-                text = f"{article}\n\n{text}"
+                text = f"{content.only_in(article, text)}\n\n{text}"
     doc["variants"][want] = text
 
 
@@ -172,6 +172,7 @@ def _weigh_article(doc: dict) -> None:
 
 
 EXCERPT_PAGE_SOURCE = 1_000_000  # characters of HTML; converting that much takes about 0.05 s
+BURST_READS = 16  # excerpt reads at once; past this, converting whole pages makes others miss the clock
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
 PAPER_FAILURES = ("access_denied", "needs_browser", "timeout", "unreachable", "dns", "tls", "network", "http_error", "rate_limited", "not_found")
 OPEN_COPY_CHARS = 5000  # shorter than any paper
@@ -191,7 +192,16 @@ def _same_site(url: str, target: str) -> str:
     return target
 
 
+def whole_text(doc: dict) -> str:
+    """What passages of a cached document are chosen from: the whole page, when it is known and says more."""
+    text, variants = doc.get("content") or "", doc.get("variants") or {}
+    page = variants.get("page") or ""
+    return page if text == variants.get("article") and len(page) > len(text) else text
+
+
 class ReadMixin:
+    _excerpt_reads = 0
+
     @one_large_body
     async def _on_text(self, size: int, fn, *args, **kwargs):
         """Work on text that is already here, one large text at a time."""
@@ -388,7 +398,8 @@ class ReadMixin:
                 tried = doc and doc.pop("tried", None)
                 if tried and http_timeout is None and tried != render:
                     return None  # it failed or fell short, and this request may try more, such as OCR or the browser
-                if direct and doc and doc.get("backend") == "arxiv-html" and not doc.get("published_at"):
+                if (direct and doc and doc.get("backend") == "arxiv-html"
+                        and not any(s.get("step") == "arxiv_record" for s in doc.get("route") or ())):
                     return None  # read for a search excerpt, which skips the paper's dates
                 usable = doc and (doc.get("error") or render != "always" or "browser" in doc["backend"])
                 return doc if usable else None
@@ -409,11 +420,15 @@ class ReadMixin:
                 if http_timeout is not None:
                     # Fast excerpt fetches use a bounded socket timeout and zero retries so a
                     # cancelled straggler can never hold a Fetcher slot for 20-40s in the background.
-                    doc = await self._read_uncached(
-                        canon, render, want=want,
-                        http_timeout=http_timeout, http_retries=http_retries,
-                        http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
-                    )
+                    self._excerpt_reads += 1
+                    try:
+                        doc = await self._read_uncached(
+                            canon, render, want=want,
+                            http_timeout=http_timeout, http_retries=http_retries,
+                            http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
+                        )
+                    finally:
+                        self._excerpt_reads -= 1
                     shared = False
                 else:
                     doc, shared = await self.flight.do(
@@ -558,9 +573,10 @@ class ReadMixin:
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
                 await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
-        # A search excerpt is on a tight clock, so it leaves the few huge pages at the article alone.
+        # A search excerpt is on a tight clock. In a burst, or on a huge page, it settles for the article.
         source = doc.get("_page_source")
-        if want == "auto" and source is not None and (http_timeout is None or len(source) <= EXCERPT_PAGE_SOURCE):
+        if want == "auto" and source is not None and (
+                http_timeout is None or len(source) <= EXCERPT_PAGE_SOURCE and self._excerpt_reads <= BURST_READS):
             del doc["_page_source"]
             await _claim_large(len(source))
             await _in_thread(_materialize, doc, "page", source, doc["final_url"])
