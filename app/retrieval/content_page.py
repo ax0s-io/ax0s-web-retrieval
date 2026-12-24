@@ -395,8 +395,9 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     if root is None:
         root = tree
     _trim_edge_nav(root)
-    # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic.
-    for value in root.xpath(".//@*[contains(., '<!--')]"):
+    # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic. A file
+    # written into an address as data: is only thousands of characters of base64.
+    for value in root.xpath(".//@*[contains(., '<!--') or starts-with(normalize-space(.), 'data:')]"):
         del value.getparent().attrib[value.attrname]
     return lxml.html.tostring(root, encoding="unicode")
 
