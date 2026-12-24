@@ -115,7 +115,8 @@ def test_a_named_document_comes_back_only_when_it_matches(svc, paragraphs):
 
 
 @pytest.mark.parametrize(("final", "kept"), [("https://example.org/", False), ("https://example.org/user/login?next=/festival", False),
-                                             ("https://example.org/en/festival", True)])
+                                             ("https://example.org/en/festival", True), ("https://example.org/festival/", True),
+                                             ("https://festival.example.org/", True), ("https://example.org/docs/auth/festival", True)])
 def test_a_named_document_is_not_the_page_a_dead_address_leads_to(svc, final, kept):
     svc.fetcher.get = AsyncMock(return_value=Response(URL, final, 200, "text/html", f"<html><body><article>{PROSE}</article></body></html>".encode()))
     assert bool(asyncio.run(svc._read_named(URL, "harbour festival", 1600, True))) is kept
@@ -134,3 +135,11 @@ def test_a_search_excerpt_does_not_cost_a_later_read_the_papers_dates(svc):
                 paper: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
     asyncio.run(svc._read_excerpt(abstract, "harbour festival", 800, False, 1.0))
     assert "Submitted on 25 Feb 2025" in read(svc, abstract)["content"]
+
+
+def test_a_site_search_for_one_short_page_returns_it_first(svc):
+    """Through search itself, with a page that fits whole and a question that asks for a list."""
+    serve(svc, {URL: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    svc.searxng.search = AsyncMock(return_value=([], []))
+    first = asyncio.run(svc.search(["site:example.org/festival list all editions"], excerpts=True))["queries"][0]["results"][0]
+    assert first["document"] and "sixth edition" in first["excerpts"][0]
