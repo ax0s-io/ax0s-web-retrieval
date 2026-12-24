@@ -162,12 +162,15 @@ def _weigh_article(doc: dict) -> None:
     article, page = variants.get("article"), variants.get("page")
     if not article or not page or doc.get("content") != article or len(page) <= len(article):
         return
-    doc["_whole"] = page
     lost, total = content.left_out(article, page)
+    missing, size = content.left_out(page, article)
+    if missing > max(200, 0.5 * size):  # the page view dropped the body with the menus around it
+        page = f"{article}\n\n{page}"
+    doc["_whole"] = page
     if lost > max(1000, 0.6 * total, 0.5 * len(article)):
         doc["content"] = page
         doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
-    elif lost > max(500, 0.3 * total, 0.25 * len(article)):
+    elif lost > max(500, 0.25 * total, 0.25 * len(article)):
         doc["_left_out"] = f"about {lost} characters of other text on this page are left out; format=page has all of it"
 
 

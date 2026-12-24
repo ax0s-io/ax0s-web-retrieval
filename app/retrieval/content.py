@@ -378,19 +378,24 @@ def _quick_page_reason(tree, page, p, links, hub_threshold, prose_chars, pricing
     return None
 
 
+PICTURE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+
+
 def left_out(article: str, page: str) -> tuple[int, int]:
-    """(characters of the page's prose and table rows missing from the article, all of them), not counting link lists."""
+    """(characters of the page's prose and table rows missing from the article, all of them), not counting
+    link lists or pictures."""
     words = WORD_RUN.findall(drop_targets(article).lower())
     kept = set(zip(words, words[1:], words[2:], words[3:]))
     lost = total = 0
     for block in re.split(r"\n\s*\n|\n(?=\s*(?:[-*|#]|\d+\.)\s)", page):
-        words = WORD_RUN.findall(drop_targets(block).lower())
+        words = WORD_RUN.findall(drop_targets(PICTURE.sub("", block)).lower())
         size = sum(map(len, words)) + len(words)
         if size < 60 or len(words) < 4 or link_share(block) > 0.5:
             continue
         total += size
-        middle = len(words) // 2 - 2
-        if tuple(words[middle:middle + 4]) not in kept:  # the two converters differ at the edges of a block
+        # The two converters differ at the edges of a block and at footnote marks, so look in three places.
+        last = len(words) - 4
+        if not any(tuple(words[i:i + 4]) in kept for i in (last // 4, last // 2, 3 * last // 4)):
             lost += size
     return lost, total
 

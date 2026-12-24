@@ -9,6 +9,7 @@ from retrieval import content, sources
 from retrieval.config import Settings
 from retrieval.net import Response
 from retrieval.service import Service
+from retrieval.service_read import _weigh_article
 
 URL = "https://example.org/festival"
 PROSE = "".join(f"<p>The festival returned to the harbour for its {n} edition with a wide programme of music.</p>" for n in
@@ -63,6 +64,42 @@ def test_an_objective_reaches_what_the_article_left_out(svc):
     serve(svc, {URL: ("text/html", f"<html><body><article>{PROSE}</article>{CARDS}</body></html>")})
     assert "Shekhinah" not in read(svc, format="article")["content"]
     assert "Shekhinah" in read(svc, objective="when does Shekhinah play")["content"]
+
+
+def test_an_objective_keeps_an_article_the_page_view_lost():
+    article = " ".join(f"The {n} festival returned to the harbour with a wide programme of music." for n in range(1, 9))
+    page = "\n\n".join(f"## Related story {i}\n\nA teaser about shipping schedules, number {i}, for you to read next." for i in range(60))
+    doc = {"content": article, "backend": "trafilatura", "variants": {"article": article, "page": page}}
+    _weigh_article(doc)
+    assert article in doc["_whole"] and page in doc["_whole"]
+
+
+def test_scattered_losses_get_a_note(svc):
+    text = ["The first long quotation keeps its place because it runs on for a while, " * 6] + [
+        f"Short quotation number {i} says something else entirely about topic {i * 7}." for i in range(9)]
+    article, page = text[0], "\n\n".join(text)
+    doc = {"content": article, "backend": "trafilatura", "variants": {"article": article, "page": page}}
+    _weigh_article(doc)
+    assert doc["content"] == article and "left out" in doc["_left_out"]
+
+
+def test_a_difference_in_footnote_marks_or_pictures_is_not_a_loss():
+    article = "The committee met on Tuesday to review the harbour budget and voted to delay the final decision until next spring."
+    page = article.replace("budget and", "budget[[4]](https://example.org/#n4) and") + "\n\n![A photograph of the harbour committee sitting around a long table](https://example.org/a.jpg)"
+    assert content.left_out(article, page)[0] == 0
+
+
+def test_a_picture_written_into_the_page_is_not_text():
+    data = "data:image/png;base64," + "A" * 5000
+    page = content.page_markdown(f"<html><body><main><h1>Chart</h1><p>Rent rose. <img src='{data}' alt='Rent by year'></p><a href='{data}'>Save</a>{PROSE}</main></body></html>", URL)
+    assert "base64" not in page and "Rent by year" in page and "Save" in page
+
+
+def test_a_short_list_answer_leaves_room_for_the_rest():
+    heads = "\n\n".join(f"**{h} Art**" for h in ("Symbolic", "Classical", "Romantic"))
+    body = "\n\n".join(f"Section {i}. The Romantic arts occupied Hegel's lectures, and this part covers point {i} in detail." for i in range(200))
+    text, matched, _ = content.focus_with_coverage(f"{heads}\n\n{body}\n\n- Romantic arts: painting, music and poetry", "What are the three Romantic arts?", 4000, fill=True)
+    assert matched and 2000 < len(text) <= 4000
 
 
 def test_a_page_that_fits_is_not_cut_to_its_matching_passages(svc):
