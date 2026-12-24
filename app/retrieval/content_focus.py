@@ -55,8 +55,10 @@ def focus_with_coverage(
     budget: int,
     *,
     include_lead: bool = False,
+    fill: bool = False,
 ) -> tuple[str, bool, float]:
-    """Rank once, then pack ordinary passages, explicit sets or dated sections."""
+    """Rank once, then pack ordinary passages, explicit sets or dated sections. `fill` uses the budget that
+    is left when few passages match on the text around them."""
     if budget < 0:
         raise ValueError("negative budget")
     raw = text
@@ -74,7 +76,7 @@ def focus_with_coverage(
             rank = _rank(raw, objective)
         if not rank:
             return (raw[:budget] if raw.strip() else ""), False, 0.0
-        return _stock_focus(raw, rank, budget, include_lead)
+        return _stock_focus(raw, rank, budget, include_lead, fill)
 
     if enum:
         out = _set_excerpt(text, objective, budget, include_lead, rank)
@@ -89,7 +91,7 @@ def focus_with_coverage(
         out = _vintage(text, objective, budget, rank.lead_prefix(budget, include_lead) + rank.primary)
         if out is not None:
             return out, True, _salient_coverage(out, rank.salient_eval)
-    return _stock_focus(text, rank, budget, include_lead)
+    return _stock_focus(text, rank, budget, include_lead, fill)
 
 
 def _set_excerpt(text: str, objective: str, budget: int, include_lead: bool, rank: _FocusRank) -> str:
@@ -198,7 +200,7 @@ def _rank(text: str, objective: str) -> _FocusRank | None:
     return _FocusRank(parts, chunk_heading, docs, scores, ranked, q, q_salient, salient_eval, q_phrases, score_unit)
 
 
-def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool) -> tuple[str, bool, float]:
+def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool, fill: bool = False) -> tuple[str, bool, float]:
     """Original series, lead and coverage-aware passage packing for ordinary queries."""
     parts, chunk_heading, docs = rank.parts, rank.chunk_heading, rank.docs
     scores, ranked, score_unit = rank.scores, rank.ranked, rank.score_unit
@@ -277,6 +279,10 @@ def _stock_focus(text: str, rank: _FocusRank, budget: int, include_lead: bool) -
         if is_structured:
             try_add(best + 2)
         try_add(best - 1)
+    if fill and used < 0.7 * budget:
+        near = sorted(keep)
+        for i in sorted(range(len(parts)), key=lambda i: min(abs(i - k) for k in near[:50])):
+            try_add(i)
 
     ordered = sorted(keep)
     # If chunk 0 ended up selected anyway, drop redundant lead_prefix.

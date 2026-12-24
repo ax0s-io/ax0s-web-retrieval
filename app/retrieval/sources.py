@@ -28,7 +28,7 @@ import lxml.etree
 import lxml.html
 
 from . import public_apis
-from .content_page import page_markdown
+from .content_page import page_markdown, parse_tree
 from .net import Fetcher, FetchError, Response
 from .service_common import encodable
 from .urls import host_of
@@ -153,6 +153,27 @@ def arxiv_html_url(url: str) -> str | None:
     if m := ARXIV_PAPER.match(url):
         return f"https://arxiv.org/html/{m.group(1)}"
     return None
+
+
+def arxiv_record(html: bytes | str) -> dict:
+    """What only a paper's abstract page says: its authors, dates, versions, comments and journal reference."""
+    tree = parse_tree(html)
+    if tree is None or not (dates := tree.xpath("//div[@class='dateline']")):
+        return {}
+
+    def text(node) -> str:
+        return " ".join(node.text_content().split())
+
+    authors = ", ".join(text(a) for a in tree.xpath("//div[@class='authors']/a"))
+    lines = [f"Authors: {authors}", text(dates[0]).strip("[]")]
+    for row in tree.xpath("//div[@class='metatable']//tr"):
+        cells = [text(td) for td in row.iterchildren("td")]
+        if len(cells) == 2 and cells[0].startswith(("Comments", "Subjects", "Journal", "Related DOI")):
+            lines.append(" ".join(cells))
+    for history in tree.xpath("//div[@class='submission-history']"):
+        lines += re.findall(r"\[v\d+\] .*?\)", text(history).replace("[view email]", ""))
+    day = next(iter(tree.xpath("//meta[@name='citation_date']/@content")), "").replace("/", "-")
+    return {"author": authors or None, "published_at": day or None, "lines": "\n".join(f"- {line}" for line in lines)}
 
 
 async def github_issue(fetcher: Fetcher, owner: str, repo: str, kind: str, number: str, comments: int = 30) -> dict:

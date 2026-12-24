@@ -172,11 +172,12 @@ def test_focused_refresh_decodes_each_html_once_and_replaces_stale_text(gateway,
             body = b'<meta http-equiv="refresh" content="0; url=/report">'
         else:
             assert target == "https://d1.example/report"
-            body = f"<html><body><p>Satellite café revision {version}.</p></body></html>".encode("latin-1")
+            filler = "<p>The harbour ledger lists cargo by berth and by tide.</p>" * 12
+            body = f"<html><body><p>Satellite café revision {version}.</p>{filler}</body></html>".encode("latin-1")
         return Response(target, target, 200, "text/html", body, {"content-type": "text/html; charset=iso-8859-1"})
 
     async def read(**kwargs):
-        return (await gateway.read([url], objective="Satellite café", render="never", **kwargs))["results"][0]
+        return (await gateway.read([url], objective="Satellite café", max_chars=500, render="never", **kwargs))["results"][0]
 
     async def run():
         nonlocal version
