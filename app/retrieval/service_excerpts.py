@@ -27,43 +27,19 @@ DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
 
 
+MATCH_LIFT = 3.5  # places
+
+
 def _rerank(rows, query):
+    """Keep the search order, but let a page whose text matches pass up to three others, and as many again
+    with a phrase the query quotes. Sorting by matching words put the page with the answer lower."""
     phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
-
-    def score(row):
-        passages = row.get("excerpts") or []
-        text = (" ".join(passages) if passages else row.get("snippet") or "").lower()
-        hits = sum(phrase in text for phrase in phrases)
-        if row.get("excerpt_matched"):
-            tier = 0 if hits else 1
-        else:
-            tier = 2 if passages else 3
-        return tier, -hits, -round(float(row.get("_cov") or 0.0), 2)
-
-    rows.sort(key=score)
-    # Keep the best answer and the existing match/quote tiers. Within a
-    # tier prefer a new clue to another copy of evidence already displayed.
-    terms = set(content.tokens(query))
-
-    def evidence(row):
+    place = {}
+    for i, row in enumerate(rows):
         text = " ".join(row.get("excerpts") or []).lower()
-        words = set(content.tokens(text))
-        covered = words & terms
-        if covered and words.intersection({"never", "not", "without", "neither", "no"}):
-            covered.add("<negative>")
-        if covered and re.search(r"\b(?:1\d{3}|20\d\d)\b", text):
-            covered.add("<dated>")
-        return covered
-
-    ranked = [(score(row)[:2], evidence(row), row) for row in rows if row.get("excerpt_matched")]
-    seen = set()
-    for i in range(len(ranked)):
-        # Stable on ties, including when there are no new clues.
-        best = 0
-        if i:
-            best = min(range(len(ranked)), key=lambda j: (ranked[j][0], -len(ranked[j][1] - seen)))
-        _, clues, rows[i] = ranked.pop(best)
-        seen.update(clues)
+        matched = bool(row.get("excerpt_matched"))
+        place[id(row)] = i - MATCH_LIFT * (matched + any(phrase in text for phrase in phrases))
+    rows.sort(key=lambda row: place[id(row)])
 
 
 def _excerpt_counts(rows):
