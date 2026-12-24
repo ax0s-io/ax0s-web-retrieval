@@ -149,6 +149,24 @@ def _materialize(doc: dict, want: str, html: str, url: str) -> None:
         text = content.page_markdown(html, url)
     doc["variants"][want] = text
 
+
+def _weigh_article(doc: dict) -> None:
+    """Article extraction can drop real content: tables, cards, facts beside the text. Passages for an
+    objective come from the whole page. Without one, use the page when the article is a small part of it,
+    and otherwise say how much is missing."""
+    variants = doc.get("variants") or {}
+    article, page = variants.get("article"), variants.get("page")
+    if not article or not page or doc.get("content") != article or len(page) <= len(article):
+        return
+    doc["_whole"] = page
+    lost, total = content.left_out(article, page)
+    if lost > max(1000, 0.6 * total, 0.5 * len(article)):
+        doc["content"] = page
+        doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
+    elif lost > max(500, 0.3 * total, 0.25 * len(article)):
+        doc["_left_out"] = f"about {lost} characters of other text on this page are left out; format=page has all of it"
+
+
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
 PAPER_FAILURES = ("access_denied", "needs_browser", "timeout", "unreachable", "dns", "tls", "network", "http_error", "rate_limited", "not_found")
 OPEN_COPY_CHARS = 5000  # shorter than any paper
@@ -356,6 +374,7 @@ class ReadMixin:
                         http_max_bytes: int | None = None, pdf_max_pages: int | None = None) -> dict:
         start = time.monotonic()
         want = view["format"]
+        direct = want == "auto" and http_timeout is None
         try:
             canon = self._canon(url)
 
@@ -374,6 +393,8 @@ class ReadMixin:
                 return {"url": url, "outcome": "failed", **doc, "cached": True, "duration_ms": ms(start)}
             if doc and _needs_variant(doc, want):
                 doc = await self._cached_variant(doc, canon, want)
+            elif doc and direct and _needs_variant(doc, "page"):  # first read for a search excerpt
+                await self._cached_variant(doc, canon, "page")
             if doc:
                 doc["cached"] = True
             else:
@@ -404,6 +425,9 @@ class ReadMixin:
             source = doc.pop("_page_source", None)
             if source is not None and _needs_variant(doc, want):
                 await self._on_text(len(source), _materialize, doc, want, source, doc["final_url"])
+            if direct:
+                size = len(doc.get("content") or "")
+                await (self._on_text(size, _weigh_article, doc) if size >= 64_000 else _in_thread(_weigh_article, doc))
             doc["url"] = url
             cache_focus = not doc.pop("_no_store", False) and not fresh
             if view["objective"]:
@@ -426,7 +450,13 @@ class ReadMixin:
             doc["warning"] = f"{doc['warning']}; {message}" if doc.get("warning") else message
 
         variants = doc.pop("variants", None)
-        text = doc.pop("content", None) or ""
+        whole, left_out = doc.pop("_whole", None), doc.pop("_left_out", None)
+        text = default = doc.pop("content", None) or ""
+        if view["objective"] and whole:
+            text = whole
+            doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
+        elif left_out and not view["section"]:
+            warn(left_out)
         if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
             text = variants[view["format"]]
             prefix = next((p for p in ("browser+", "archive+", "open-copy+") if doc["backend"].startswith(p)), "")
@@ -441,7 +471,8 @@ class ReadMixin:
             doc["outcome"] = "incomplete"
             warn(cut)
         if view["section"]:
-            part = (outline and content.outline_section(text, outline, view["section"])) or content.section(text, view["section"])
+            part = (outline and content.outline_section(text, outline, view["section"])) or content.section(text, view["section"]) \
+                or (whole and content.section(whole, view["section"]))
             if part is None:
                 doc.update(outcome="incomplete", selection_miss="section", content="",
                            chars_total=len(text), truncated=False, headings=content.outline_headings(outline, 80) if outline else content.headings(text))
@@ -452,7 +483,8 @@ class ReadMixin:
         budget = view["max_chars"]
         doc["chars_total"] = len(text)
         piece = ""
-        if view["objective"]:
+        fits = len(text) <= budget and not view.get("_track_cov")  # then there is nothing to choose
+        if view["objective"] and not (fits and text):
             piece, matched, cov = _focused_view(text, doc["content_sha256"] if cache_focus else None, view)
             if not piece and text:
                 matched = False
@@ -466,6 +498,9 @@ class ReadMixin:
                     warn("offset does not apply to an objective's passages; leave the objective out to page through the document")
             else:
                 piece = ""  # nothing matched, so page through the document as usual
+                if text is whole:
+                    text = default
+                    doc.update(chars_total=len(text), content_sha256=hashlib.sha256(text.encode()).hexdigest())
         if not piece:
             off = min(view.get("offset", 0), len(text))
             piece = text[off:off + budget]
@@ -476,7 +511,8 @@ class ReadMixin:
             if doc["truncated"]:
                 doc["next_offset"] = end
         if (doc["truncated"] or doc.get("focused")) and not view["section"]:
-            doc["headings"] = content.outline_headings(outline, 60) if outline else content.headings(text, 60)
+            # Offsets into the text a read without an objective pages through.
+            doc["headings"] = content.outline_headings(outline, 60) if outline else content.headings(default, 60)
         doc["content"] = piece
         doc["duration_ms"] = ms(start)
         return doc
@@ -511,6 +547,10 @@ class ReadMixin:
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
                 await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
+        if want == "auto" and http_timeout is None and "_page_source" in doc:
+            source = doc.pop("_page_source")
+            await _claim_large(len(source))
+            await _in_thread(_materialize, doc, "page", source, doc["final_url"])
         return await self._remember(canon, doc, route, want, pdf_max_pages, tried)
 
     async def _stand_in(self, canon: str, failure: Failure, route: list, want: str, render: str) -> dict | None:
@@ -661,11 +701,31 @@ class ReadMixin:
                         doc, step = await _in_thread(self._html, html_txt, ax_resp.final_url, want=want)
                         if content.text_len(doc.get("content") or "") >= self.s.thin_chars:
                             route.append({**step, "step": "arxiv_html", "to": ax_html, "ms": ms(t)})
+                            if http_timeout is None and want == "auto":
+                                await self._add_arxiv_record(doc, canon, ax_resp.final_url, route)
                             return self._doc(doc, ax_resp, "arxiv-html")
                     route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "status": ax_resp.status, "fallback": True})
             except (FetchError, Failure) as e:
                 route.append({"step": "arxiv_html", "to": ax_html, "ms": ms(t), "error": e.kind, "fallback": True})
         return None
+
+    async def _add_arxiv_record(self, doc: dict, canon: str, url: str, route: list) -> None:
+        """The paper's HTML has no submission dates, versions or comments. Put the abstract page's above it."""
+        if (source := doc.pop("_page_source", None)) is not None:
+            await _in_thread(_materialize, doc, "page", source, url)
+        _release_large()
+        t = time.monotonic()
+        try:
+            resp = await self.fetcher.get(canon, timeout=4.0, retries=0, check=self._redirect_check(canon, route))
+            record = sources.arxiv_record(resp.body) if resp.status == 200 else {}
+        except (FetchError, Failure) as e:
+            route.append({"step": "arxiv_record", "ms": ms(t), "error": e.kind})
+            return
+        route.append({"step": "arxiv_record", "ms": ms(t), "status": resp.status})
+        if lines := record.pop("lines", ""):
+            doc["content"] = f"{lines}\n\n{doc['content']}"
+            doc["variants"] = {k: v and f"{lines}\n\n{v}" for k, v in doc["variants"].items()}
+            doc.update({k: v for k, v in record.items() if v and not doc.get(k)})
 
     async def _read_route(self, canon: str, render: str, route: list, *, want: str = "auto",
                           http_timeout: float | None = None, http_retries: int | None = None,
@@ -767,6 +827,11 @@ class ReadMixin:
                             return self._doc(feed, resp, "feed")
                     fn = {"markdown": content.markdown_doc, "json": content.json_doc, "text": content.text_doc}[kind]
                     doc = await _in_thread(fn, resp.body, resp.headers.get("content-type", ""))
+                    if kind == "markdown" and (stub := content.MARKDOWN_STUB.fullmatch(doc["content"])) \
+                            and self._canon(stub[1]) != target and not any(s["step"] == "markdown_redirect" for s in route):
+                        route.append({"step": "markdown_redirect", "to": stub[1]})
+                        return await self._read_route(self._canon(stub[1]), render, route, want=want, http_timeout=http_timeout,
+                                                      http_retries=http_retries, http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages)
                     route.append({"step": f"native {kind}", "ms": ms(parse_start), "chars": len(doc["content"])})
                     return self._doc(doc, resp, f"native-{kind}")
                 elif kind == "binary":
@@ -783,7 +848,8 @@ class ReadMixin:
                         n_chars = content.text_len(d.get("content") or "")
                         # Text recovered from the page's own data settles a passing plea, but not one in its heading.
                         js_shell = not ch and (content.looks_blocked(resp.body, 0) if plea and n_chars >= self.s.thin_chars
-                                               else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars))
+                                               else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
+                                               or content.only_asks_for_js(d.get("content") or "", self.s.thin_chars))
                         d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 

@@ -78,13 +78,12 @@ def test_warm_page_after_auto_without_raw_html(svc, monkeypatch, url):
         monkeypatch.setattr(service_read, "RAW_CACHE_MAX", len(HTML) - 1)
     svc.fetcher.get = AsyncMock(return_value=Response(target, target, 200, "text/html", HTML))
     auto = asyncio.run(post("read", urls=[url]))["results"][0]
-    assert svc.cache.get("doc", url)["variants"]["page"] is None
     assert svc.cache.get("raw", url + "|0") is None
-    for cached in (False, True):
-        page = asyncio.run(post("read", urls=[url], format="page"))["results"][0]
-        assert page["backend"] == "page-markdown" and page["cached"] is cached
-        assert page["content"] == content.page_markdown(HTML, target) != auto["content"]
-    assert [call.args[0] for call in svc.fetcher.get.await_args_list] == [target, target]
+    page = asyncio.run(post("read", urls=[url], format="page"))["results"][0]  # kept with the document
+    assert page["backend"] == "page-markdown" and page["cached"]
+    assert page["content"] == content.page_markdown(HTML, target) != auto["content"]
+    # The abstract page is asked for the paper's dates and versions, which this one doesn't have.
+    assert [call.args[0] for call in svc.fetcher.get.await_args_list] == ([target] if url == URL else [target, url])
     assert svc.cache.get("doc", url)["content"] == auto["content"]
 
 
@@ -127,7 +126,7 @@ def test_page_and_auto_share_cold_fetch_not_transient_html(svc, policy):
     assert "_page_source" not in auto and "_page_source" not in page
     cached = svc.cache.get("doc", URL)
     if policy == "public":
-        assert "_page_source" not in cached and cached["variants"]["page"] is None
+        assert "_page_source" not in cached and cached["variants"]["page"] == page["content"]
         assert asyncio.run(svc.read([URL], format="page"))["results"][0]["content"] == page["content"]
         assert svc.fetcher.get.await_count == 1
     else:
@@ -253,7 +252,7 @@ def test_access_wall_prefilter_matches_original():
 
 def test_native_markdown_frozen_parity():
     # SHA-256 of the ordered per-body digests from 95de564, plus indentation kept in code blocks
-    # and headings kept on pages without a container. The optional external
+    # and headings kept on pages without a container, and without links to a "#ref" on the bare host. The optional external
     # public panel uses the benchmark's key order; it contains no Track 1 inputs.
     root = Path(__file__).parent / "fixtures" / "html"
     urls = json.loads((root / "urls.json").read_text())
@@ -267,14 +266,14 @@ def test_native_markdown_frozen_parity():
             hashes.update(hashlib.sha256(cleaned.encode()).digest())
         return hashes.hexdigest()
 
-    assert fingerprint(frozen) == "8a2f12e1e0c57d573ea01abd8c55b44fdf5e92be539033e94974127e93152aa8"
+    assert fingerprint(frozen) == "87f7e54ccedbeb055a2ee2d44b579153fa5daf348f46c963dbfa964b64fe83b3"
     if panel := os.getenv("RETRIEVAL_REAL_PANEL"):
         paths = {f"{group}/{p.stem}": p for group in ("w2_real_extraction", "w3_clean_focus")
                  for p in (Path(panel) / group / "public").glob("*.html") if not p.stem.endswith("-robots")}
         keys = sorted(paths, key=lambda k: hashlib.sha256(k.encode()).digest())[:36]
         assert len(keys) == 36
         pages = [(paths[k].read_bytes(), json.loads(paths[k].with_suffix(".json").read_text())["url"]) for k in keys]
-        assert fingerprint(pages) == "c5c663fb3153d300e303202c663218f044c24087d3965d260e1353e05ffb6f51"
+        assert fingerprint(pages) == "6c958696f859b8a1141acafe645e323b9ac38ff5d177d20dd05db055540d60b0"
 
 
 def test_mcp_compact_keeps_native_quota_and_source(svc, monkeypatch):

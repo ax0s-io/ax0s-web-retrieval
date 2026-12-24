@@ -1,0 +1,86 @@
+"""What a direct read has to get right: no silent bot checks, no facts lost between the page and the caller."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from retrieval import content, sources
+from retrieval.config import Settings
+from retrieval.net import Response
+from retrieval.service import Service
+
+URL = "https://example.org/festival"
+PROSE = "".join(f"<p>The festival returned to the harbour for its {n} edition with a wide programme of music.</p>" for n in
+                ("first", "second", "third", "fourth", "fifth", "sixth"))
+CARDS = "".join(f"<div class='card'><span>Stage {n}</span><span>{name} plays the harbour stage on Friday evening at {n} o'clock</span></div>"
+                for n, name in enumerate(("Shekhinah", "Vusi Nova", "Soweto Choir", "Mi Casa", "Zoe Modiga"), 5))
+
+
+@pytest.fixture
+def svc(tmp_path):
+    gateway = Service(Settings(data_dir=str(tmp_path), respect_robots=False, wikipedia_fast_path=False))
+    gateway.fetcher.robots_allows = AsyncMock(return_value=True)
+    yield gateway
+    asyncio.run(gateway.close())
+    gateway.cache.db.close()
+
+
+def serve(svc, pages):
+    async def get(url, **kwargs):
+        kind, body = pages[url]
+        return Response(url, url, 200, kind, body.encode())
+    svc.fetcher.get = AsyncMock(side_effect=get)
+
+
+def read(svc, url=URL, **kwargs):
+    return asyncio.run(svc.read([url], render="never", **kwargs))["results"][0]
+
+
+@pytest.mark.parametrize("title", ["Just a moment&hellip;", "Making sure you&#39;re not a bot!", "Verifying your browser | OpenReview",
+                                   "Verifying you&#39;re a human, hang on.."])
+def test_a_bot_check_sent_with_status_200_is_not_a_page(svc, title):
+    note = "This is a measure against automated requests. The administrator of this website has set it up to protect the server. " * 3
+    serve(svc, {URL: ("text/html", f"<html><head><title>{title}</title></head><body><h1>{title}</h1><p>{note}</p></body></html>")})
+    doc = read(svc)
+    assert doc["outcome"] == "incomplete" and "anti-bot" in doc["warning"]
+
+
+def test_articles_about_bot_checks_are_pages():
+    page = "<html><head><title>{}</title></head><body><p>" + "How these checks work, in detail. " * 40 + "</p></body></html>"
+    for title in ("Verifying your browser version in Firefox", "Just a moment of your time", "Making sure you're not a bottleneck"):
+        assert not content.looks_blocked(page.format(title))
+
+
+def test_a_notice_asking_for_javascript_is_not_the_page(svc):
+    body = ("<p>We've detected that JavaScript is disabled in this browser. Please enable JavaScript or switch to a supported browser "
+            "to continue.</p><p>You can see a list of supported browsers in our Help Center, with our terms and our privacy policy.</p>")
+    serve(svc, {URL: ("text/html", f"<html><body>{body}</body></html>")})
+    assert read(svc)["outcome"] == "incomplete"
+
+
+def test_an_objective_reaches_what_the_article_left_out(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><article>{PROSE}</article>{CARDS}</body></html>")})
+    assert "Shekhinah" not in read(svc, format="article")["content"]
+    assert "Shekhinah" in read(svc, objective="when does Shekhinah play")["content"]
+
+
+def test_a_page_that_fits_is_not_cut_to_its_matching_passages(svc):
+    rows = "\n\n".join(f"Paragraph {i} lists berth {i} and its tide." for i in range(20))
+    serve(svc, {URL: ("text/markdown", f"# Ledger\n\nThe quartz invoice total is due.\n\n{rows}")})
+    doc = read(svc, objective="quartz invoice total")
+    assert "berth 19" in doc["content"] and not doc["truncated"] and "focused" not in doc
+
+
+def test_arxiv_abstract_page_facts_come_with_the_paper(svc):
+    abstract, paper = "https://arxiv.org/abs/2502.18222", "https://arxiv.org/html/2502.18222"
+    record = ("<html><head><meta name='citation_date' content='2025/02/25'></head><body><div class='dateline'>[Submitted on 25 Feb 2025 (v1), "
+              "last revised 8 Jan 2026 (this version, v2)]</div><div class='authors'><a>Lisa Nicklasson</a>, <a>Manolis Tsakiris</a></div>"
+              "<div class='metatable'><table><tr><td>Comments:</td><td>19 pages</td></tr></table></div><div class='submission-history'>"
+              "<strong>[v1]</strong> Tue, 25 Feb 2025 14:07:36 UTC (32 KB)<br/></div></body></html>")
+    serve(svc, {abstract: ("text/html", record), paper: ("text/html", f"<html><body><article><h1>Matroids</h1>{PROSE}</article></body></html>")})
+    doc = read(svc, abstract)
+    assert doc["author"] == "Lisa Nicklasson, Manolis Tsakiris" and doc["published_at"] == "2025-02-25"
+    for fact in ("last revised 8 Jan 2026", "Comments: 19 pages", "[v1] Tue, 25 Feb 2025", "sixth edition"):
+        assert fact in doc["content"]
+    assert sources.arxiv_record("<html><body>Not an abstract page</body></html>") == {}
