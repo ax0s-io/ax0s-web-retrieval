@@ -32,15 +32,15 @@ _FOCUS_LOCK = threading.Lock()
 
 def _focused_view(text: str, digest: str | None, view: dict) -> tuple[str, bool, float]:
     objective, budget = view["objective"], view["max_chars"]
-    lead = bool(view.get("include_lead"))
+    lead, fill = bool(view.get("include_lead")), not view.get("_track_cov")
     if digest is None:  # Fresh reads and Cache-Control: no-store bypass the LRU.
-        return content.focus_with_coverage(text, objective, budget, include_lead=lead)
-    key = (digest, objective, budget, view["format"], view["section"], lead)
+        return content.focus_with_coverage(text, objective, budget, include_lead=lead, fill=fill)
+    key = (digest, objective, budget, view["format"], view["section"], lead, fill)
     with _FOCUS_LOCK:
         if key in _FOCUS_VIEWS:
             _FOCUS_VIEWS.move_to_end(key)
             return _FOCUS_VIEWS[key][0]
-    result = content.focus_with_coverage(text, objective, budget, include_lead=lead)
+    result = content.focus_with_coverage(text, objective, budget, include_lead=lead, fill=fill)
     size = sum(map(sys.getsizeof, (*key, result[0])))
     if size <= 256 * 1024:
         with _FOCUS_LOCK:

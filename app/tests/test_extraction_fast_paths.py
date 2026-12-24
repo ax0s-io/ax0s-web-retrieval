@@ -160,7 +160,7 @@ def test_focus_cache_separates_inputs_and_rebuilds_response(monkeypatch):
     monkeypatch.setattr(service_read, "_FOCUS_VIEWS", OrderedDict())
     calls = []
 
-    def focus(text, objective, budget, *, include_lead):
+    def focus(text, objective, budget, *, include_lead, fill):
         calls.append((text, objective, budget, include_lead))
         return text[:budget], True, 0.75
 
