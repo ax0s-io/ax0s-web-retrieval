@@ -282,3 +282,49 @@ def test_a_slow_reply_is_waited_for_on_the_resend(tmp_path):
             await svc.close()
 
     asyncio.run(run())
+
+
+def test_a_batch_that_nothing_answers_is_not_sent_again(tmp_path):
+    """Every search of a batch used to wait for a second silence, and those queued behind them for a third and fourth."""
+    async def run():
+        svc = make(tmp_path, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        sent = 0
+
+        async def post(url, *, timeout, **kwargs):
+            nonlocal sent
+            sent += 1
+            await asyncio.sleep(timeout / 100)
+            raise httpx.ReadTimeout("silent")
+
+        svc.keenable.client.post = post
+        try:
+            out = await asyncio.gather(*(svc.keenable.search(f"report {i}") for i in range(8)))
+            assert not any(rows for rows, _ in out) and not svc.keenable.available
+            assert sent == 8
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_lost_replies_are_all_asked_for_again_while_others_arrive(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        seen = set()
+
+        async def post(url, *, json, timeout, **kwargs):
+            if json["query"] in ("report 0", "report 1", "report 2", "report 3") and json["query"] not in seen:
+                seen.add(json["query"])
+                await asyncio.sleep(.05)
+                raise httpx.ReadTimeout("lost")
+            await asyncio.sleep(.01)
+            return SUCCESS
+
+        svc.keenable.client.post = post
+        try:
+            out = await asyncio.gather(*(svc.keenable.search(f"report {i}") for i in range(8)))
+            assert all(rows for rows, _ in out) and svc.keenable.dispatches["retry"] == 4
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
