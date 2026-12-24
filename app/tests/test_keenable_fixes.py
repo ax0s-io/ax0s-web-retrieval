@@ -1,4 +1,5 @@
 import asyncio
+import time
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -20,7 +21,7 @@ def _client(api_key="test-key"):
     return keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key=api_key, keenable_mode="pro"))
 
 
-def _search(query, primary, rescue=(), *, api_key="test-key", tokens=4.0, excerpts=True, **kwargs):
+def _search(query, primary, rescue=(), *, api_key="test-key", busy=False, excerpts=True, **kwargs):
     requests = []
 
     async def post(url, payload, headers, **options):
@@ -31,7 +32,8 @@ def _search(query, primary, rescue=(), *, api_key="test-key", tokens=4.0, excerp
 
     async def run():
         engine = _client(api_key)
-        engine.pools[0].tokens = tokens
+        if busy:  # one free start left
+            engine.pools[0].starts.extend([time.monotonic()] * (engine.pools[0].limit - 1))
         engine._post_once = post
         try:
             rows, errors = await engine.search(query, max_results=20, excerpts=excerpts, **kwargs)
@@ -256,7 +258,7 @@ def test_number_rescue_only_reformats_the_count(query, variant):
 
 
 @pytest.mark.parametrize("query", ['"Red Harbour" "Milan" cup final', "total 30000"])
-@pytest.mark.parametrize("options", [{"allow_rescue": False}, {"tokens": 1.49}, {"api_key": ""}])
+@pytest.mark.parametrize("options", [{"allow_rescue": False}, {"busy": True}, {"api_key": ""}])
 def test_rescue_requires_permission_key_and_token_headroom(query, options):
     _, calls = _search(query, [], **options)
     assert len(calls) == 1
@@ -444,10 +446,10 @@ def test_hedge_clock_excludes_local_pacing(monkeypatch):
         engine._post_once = observe
         engine.client.post = AsyncMock(return_value=httpx.Response(200, json={"results": [_item(1)]}))
         try:
-            async with engine.key.pace_lock:
-                search = asyncio.create_task(engine.search("archive"))
-                await asyncio.wait_for(started.wait(), 1)
-                await asyncio.sleep(0.04)
+            engine.key.window = 0.04
+            engine.key.starts.extend([time.monotonic()] * engine.key.limit)
+            search = asyncio.create_task(engine.search("archive"))
+            await asyncio.wait_for(started.wait(), 1)
             rows, errors = await asyncio.wait_for(search, 1)
             assert not errors and rows[0]["title"] == "1"
             assert modes == ["pro"]

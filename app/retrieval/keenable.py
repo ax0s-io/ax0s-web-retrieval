@@ -9,7 +9,7 @@ other. A pool that is empty or refusing rests until its reset while SearXNG serv
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -43,6 +43,8 @@ SPILL_AFTER_S, SPILL_LOW_S = 0.15, 1.0
 # each tool call still gets its first few queries, so one big batch can't use up the hour for everyone.
 RATION_BELOW = 400
 RATION_PER_CALL = 2
+# Replies take about 0.4 s and hardly ever over 1.5 s, so a silent one is lost. Ask once more instead of waiting.
+REPLY_TIMEOUT_S = 3.0
 MIN_EXCERPT_CHARS = 160
 HEDGE_PRO_AFTER_S = 0.85
 HEDGE_PRO_CAP_S = 1.6
@@ -380,13 +382,11 @@ class _Pool:
     def __init__(self, api_key: str = ""):
         self.api_key = api_key
         self.url = f"{KEENABLE_BASE}/v1/search" + ("" if api_key else "/public")
-        # Token bucket under Keenable's documented 10 req/s cap for a key. An agent's 1-4 parallel
-        # queries start at once, and sustained load is paced without 429 bursts.
-        self.rate, self.burst = (9.0, 4.0) if api_key else (7.0, 2.0)
-        self.sem = asyncio.Semaphore(8 if api_key else 4)
-        self.pace_lock = asyncio.Lock()
-        self.tokens = self.burst
-        self.last_refill = time.monotonic()
+        # Keenable allows 10 requests in a second. Start at most `limit` in any `window`: a whole batch goes out
+        # at once, and only what follows it waits. The public limit leaves room for others on our IP address.
+        self.limit, self.window = (9, 1.1) if api_key else (8, 1.15)
+        self.starts: deque[float] = deque(maxlen=self.limit)
+        self.sem = asyncio.Semaphore(12)
         self.queued = 0
         self.cooldown_until = 0.0
         self.remaining: int | None = None  # this hour (keyless responses only)
@@ -399,33 +399,30 @@ class _Pool:
     def cool(self, seconds: float) -> None:
         self.cooldown_until = max(self.cooldown_until, time.monotonic() + seconds)
 
-    def wait(self) -> float:
-        """Seconds a request would queue if it joined now."""
-        tokens = min(self.burst, self.tokens + (time.monotonic() - self.last_refill) * self.rate)
-        return max(0.0, (self.queued + 1 - tokens) / self.rate)
+    def wait(self, ahead: int | None = None) -> float:
+        """Seconds until a request may start, behind `ahead` others (default: those queued now)."""
+        rounds, place = divmod(self.queued if ahead is None else ahead, self.limit)
+        place += len(self.starts) - self.limit
+        now = time.monotonic()
+        start = max(now, self.starts[place] + self.window) if place >= 0 else now
+        return start + rounds * self.window - now
 
     @asynccontextmanager
     async def slot(self):
         """Hold one of the pool's connections, after waiting for its turn."""
         self.queued += 1
-        waiting = True
         try:
-            async with self.sem:
-                async with self.pace_lock:
-                    now = time.monotonic()
-                    self.tokens = min(self.burst, self.tokens + (now - self.last_refill) * self.rate)
-                    self.last_refill = now
-                    if self.tokens < 1.0:
-                        await asyncio.sleep((1.0 - self.tokens) / self.rate)
-                        self.last_refill = time.monotonic()
-                        self.tokens = 0.0
-                    else:
-                        self.tokens -= 1.0
-                self.queued -= 1
-                waiting = False
-                yield
+            await self.sem.acquire()
         finally:
-            self.queued -= waiting
+            self.queued -= 1
+        try:
+            delay = self.wait(0)
+            self.starts.append(time.monotonic() + delay)
+            if delay:
+                await asyncio.sleep(delay)
+            yield
+        finally:
+            self.sem.release()
 
     def low(self) -> bool:
         """Fewer requests left than a fair share of the rest of the hour."""
@@ -502,6 +499,9 @@ class KeenableSearch:
         few = self.credits_remaining is not None and self.credits_remaining < LOW_CREDITS
         if key and not (self.s.keenable_public_first and public and mode == "pro"
                         and public.wait() - key.wait() <= (SPILL_LOW_S if few else SPILL_AFTER_S)):
+            if self.credits_remaining == 0:
+                # One request finds out whether there are credits again. The others needn't wait for a refusal.
+                self.no_credits_until = time.monotonic() + NO_CREDITS_SECONDS
             return key, ""
         if public is None:
             return None, "keenable: cooling down"
@@ -539,11 +539,14 @@ class KeenableSearch:
                     status = "cancelled"
                     raise
                 except httpx.HTTPError as e:
-                    status = "timeout" if isinstance(e, httpx.TimeoutException) else "http_error"
+                    timed_out = isinstance(e, httpx.TimeoutException)
+                    status = "timeout" if timed_out else "http_error"
                     self.consecutive_errors += 1
-                    if self.consecutive_errors >= (3 if isinstance(e, httpx.TimeoutException) else 5):
+                    if self.consecutive_errors >= (3 if timed_out else 5):
                         for p in self.pools:
                             p.cool(30)
+                    elif timed_out and purpose == "primary" and not attempt:
+                        continue
                     return None, [f"keenable: {type(e).__name__}"]
                 finally:
                     self.statuses[status] += 1
@@ -563,6 +566,9 @@ class KeenableSearch:
             if r.status_code in (401, 402, 403):
                 pool.cool(300)
                 return None, [f"keenable: HTTP {r.status_code} (cooldown 300s)"]
+
+            if r.status_code == 200 and api_key and self.credits_remaining == 0:
+                self.no_credits_until, self.credits_remaining = 0.0, None
 
             depleted = pool.remaining is not None and pool.remaining <= 1
             if r.status_code == 429:
@@ -693,7 +699,7 @@ class KeenableSearch:
         time_range: str | None = None,
         excerpts: bool = False,
         excerpt_chars: int = 1600,
-        timeout: float = 6.0,
+        timeout: float = REPLY_TIMEOUT_S,
         allow_rescue: bool = True,
         allow_hedge: bool = True,
         policy: SourcePolicy | None = None,
@@ -863,7 +869,7 @@ class KeenableSearch:
 
         self.consecutive_errors = 0
         out = _rank_candidates(parsed)
-        if not (allow_rescue and self.s.keenable_rescue_enabled and self._key_ready() and self.key.tokens >= 1.5):
+        if not (allow_rescue and self.s.keenable_rescue_enabled and self._key_ready() and not self.key.wait(1)):
             return out, []
 
         # Quality safety net for fast-path realtime queries: if visible evidence looks sparse or
@@ -883,7 +889,7 @@ class KeenableSearch:
                     if pro_rows:
                         complementary = [row for row in out if _dedup_key(row["canonical_url"]) not in pro_seen]
                         out = _rank_candidates(pro_rows, realtime=complementary)
-            if self.key.tokens < 1.5 or not self._key_ready():
+            if self.key.wait(1) or not self._key_ready():
                 return out, []
 
         plan = _rescue(_straight_quotes(query), out, vis_n, hedged_realtime=hedged_realtime)

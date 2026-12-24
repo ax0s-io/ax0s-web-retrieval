@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -178,7 +179,7 @@ def test_low_public_pool_is_shared_between_calls(tmp_path, monkeypatch):
 
         monkeypatch.setattr(SearXNG, "search", web)
         svc.keenable.client.post = post
-        svc.keenable.public.rate = 1000
+        svc.keenable.public.window = 0
         try:
             await svc.search([f"plenty {i}" for i in range(5)])
             assert len(sent) == 5 and not local
@@ -188,6 +189,65 @@ def test_low_public_pool_is_shared_between_calls(tmp_path, monkeypatch):
             for call in "ab":
                 await svc.search([f"{call}{i}" for i in range(5)])
             assert sorted(sent) == ["a0", "a1", "b0", "b1"] and len(local) == 6
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_a_batch_starts_at_once_within_the_per_second_limit():
+    async def run():
+        pool = keenable._Pool()
+        pool.window = .1
+        starts = []
+
+        async def one():
+            async with pool.slot():
+                starts.append(time.monotonic())
+
+        await asyncio.gather(*(one() for _ in range(20)))
+        assert starts[pool.limit - 1] - starts[0] < .05
+        assert all(b - a >= .09 for a, b in zip(starts, starts[pool.limit:]))
+
+    asyncio.run(run())
+
+
+def test_one_search_an_hour_checks_for_new_credits(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_public_first=True)
+        engine, keyed, credits = svc.keenable, 0, False
+
+        async def post(url, *, json, headers, **kwargs):
+            nonlocal keyed
+            await asyncio.sleep(.01)
+            if "X-API-KEY" in headers:
+                keyed += 1
+                if not credits:
+                    return httpx.Response(402, json={"code": "insufficient_credits"})
+            return SUCCESS
+
+        engine.client.post = post
+        engine.credits_remaining = 0
+        try:
+            rows = await asyncio.gather(*(engine.search(f"batch {i}") for i in range(24)))
+            assert all(r for r, _ in rows) and keyed == 1 and engine.out_of_credits
+            credits, engine.no_credits_until = True, 0
+            engine.public.cool(60)
+            assert (await engine.search("topped up"))[0] and not engine.out_of_credits
+        finally:
+            await svc.close()
+
+    asyncio.run(run())
+
+
+def test_a_lost_reply_is_asked_for_once_more(tmp_path):
+    async def run():
+        svc = make(tmp_path, keenable_hedge_enabled=False, keenable_rescue_enabled=False)
+        svc.keenable.client.post = AsyncMock(side_effect=[httpx.ReadTimeout("silent"), SUCCESS])
+        try:
+            rows, errors = await svc.keenable.search("report")
+            assert rows and not errors
+            assert svc.keenable.dispatches == {"primary": 1, "retry": 1}
         finally:
             await svc.close()
 

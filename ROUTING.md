@@ -42,9 +42,11 @@ The service makes **mechanical** decisions: timeouts, sizes, retries, extraction
 | Setting | Which pool a search uses |
 |---|---|
 | Key only | The key. |
-| `KEENABLE_PUBLIC_FALLBACK=true` | The key. The public pool when the key is out of credits (HTTP 402, tried again hourly) or refused. |
+| `KEENABLE_PUBLIC_FALLBACK=true` | The key. The public pool when the key is out of credits (HTTP 402, one search tries it again each hour) or refused. |
 | `KEENABLE_PUBLIC_FIRST=true` | The public pool. The key when the public pool is refused, or when a burst would queue more than 0.15 s longer there (1 s once fewer than 20,000 credits are left). |
 
+- Both pools allow 10 requests a second. The gateway starts at most 8 in any 1.15 s on the public pool (9 in 1.1 s on the key), so a full 8-query call goes out at once and only what follows it waits.
+- A search that gets no reply within 3 s is sent once more. Replies normally take about 0.4 s.
 - Hedges, rescues, escalations and `realtime` searches always need the key.
 - When only the public pool is left and it falls below 400 requests per remaining hour, each tool call sends its first 2 queries to Keenable and the rest to SearXNG, and follow-up searches stop. One large batch then can't use up the hour for everyone.
 - Raw Keenable replies are cached for 15 min by upstream request, so asking again with another `max_results`, `objective` or excerpt size costs nothing. `fresh: true` skips this cache too.
@@ -152,7 +154,7 @@ Adaptive selector relocation is off.
 - 128 maximum queued fetches (`max_pending = 128`, excess fails fast with `busy`)
 - 1 request per host at a time (`host_concurrency = 1`), at least 1 s apart (`domain_interval = 1.0`; shared HTTP/2 multiplexing for Wikipedia API, scholarly APIs, and `robots.txt`)
 
-**Retries:** at most one, and never on a timeout.
+**Retries:** at most one, and never on a timeout (except a Keenable search, see its section).
 
 **Identical requests:** concurrent identical searches and reads share one upstream call, for every caller.
 
