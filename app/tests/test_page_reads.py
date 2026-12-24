@@ -206,3 +206,28 @@ def test_a_paper_is_cached_even_when_its_dates_cannot_be_read(svc):
     read(svc, abstract)
     before = svc.fetcher.get.await_count
     assert read(svc, abstract)["cached"] and svc.fetcher.get.await_count == before
+
+
+@pytest.mark.parametrize("objective", ["Lifetime failure rates table, all rows", "Table 7"])
+def test_a_table_named_by_the_objective_comes_with_its_rows(svc, objective):
+    def table(name):
+        return f"| Model | {name} |\n| --- | --- |\n" + "\n".join(f"| Drive {name} {i} | {i / 10} |" for i in range(40))
+    prose = "\n\n".join(f"Failure rates for drives rose in lifetime year {i}, as the table of failure rates shows for every drive." for i in range(300))
+    serve(svc, {URL: ("text/markdown", f"# Drives\n\n{prose}\n\n## Quarterly shipments\n\n{table('q')}\n\n## Lifetime failure rates\n\nTable 7: AFR to date\n\n"
+                                       f"{table('life')}\n\n## Notes\n\n{prose}")})
+    doc = read(svc, objective=objective, max_chars=8000)
+    assert all(f"| Drive life {i} |" in doc["content"] for i in range(40)) and "Lifetime failure rates" in doc["content"]
+    assert len(doc["content"]) <= 8000 and "Drive q 1 " not in doc["content"]
+
+
+def test_a_named_table_too_long_to_show_says_so(svc):
+    rows = "\n".join(f"| Drive {i} | {i / 10} |" for i in range(2000))
+    serve(svc, {URL: ("text/markdown", f"# Drives\n\n## Lifetime failure rates\n\n| Model | AFR |\n| --- | --- |\n{rows}")})
+    doc = read(svc, objective="lifetime failure rates", max_chars=4000)
+    assert "more rows of this table are not shown]" in doc["content"] and len(doc["content"]) <= 4000
+
+
+def test_a_data_api_says_what_was_wrong(svc):
+    body = b'{"code": "query.soql.no-such-column", "error": true, "message": "Query coordinator error: No such column: foo"}'
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 400, "application/json", body))
+    assert "No such column: foo" in read(svc)["error"]["message"]

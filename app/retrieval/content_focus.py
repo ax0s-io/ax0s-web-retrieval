@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 from .content_chunks import (
     NUMBERED_ITEM, NUMERIC_ID, PROPER_OR_NUM, _focus_window, _is_table, _salient_coverage,
-    _series_context, _series_header_end, _stem, chunks, tokens,
+    _series_context, _series_header_end, _stem, _table_header_end, chunks, tokens,
 )
+from .content_formats import plain
 from .content_tables import (
     SEP, URL_REQUEST, VINTAGE, YEAR, _definition, _narrow_rows, _pack, _scoped, _strip_targets, _structure, _vintage,
     set_intent,
@@ -49,6 +50,43 @@ def compact(text: str, objective: str) -> str:
     return _narrow_rows(_strip_targets(text, frozenset(tokens(objective))))
 
 
+TABLE_WORDS = frozenset("table tables row rows column columns all every each list full complete entire whole values data show section".split())
+TABLE_NUMBER = re.compile(r"\btable\s+([a-z]?\d+(?:\.\d+)*)\b", re.I)
+MIN_TABLE_BUDGET = 1500
+
+
+def _named_table(text: str, objective: str) -> tuple[str, list[str], int] | None:
+    """(label, lines, header length) of the table that the objective names by its number, or by the
+    heading or caption around it. Passages alone tend to show that label without the rows."""
+    numbers = {n.lower() for n in TABLE_NUMBER.findall(objective)}
+    want = {_stem(w) for w in tokens(objective)} - {_stem(w) for w in TABLE_WORDS}
+    if not want and not numbers:
+        return None
+    heading, best, top = "", None, 0.0
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text)]
+    for i, block in enumerate(blocks):
+        first, *rest = block.split("\n")
+        if first.startswith("#"):
+            heading = first
+            block, first = "\n".join(rest).strip(), rest[0] if rest else ""
+        lines = block.split("\n")
+        start = next((k for k, line in enumerate(lines) if line.startswith("|")), None)
+        if start is None or start > 1 or len(lines) - start < 3:
+            continue
+        near = [heading, *lines[:start], *(b for b in (blocks[i - 1] if i else "", blocks[i + 1] if i + 1 < len(blocks) else "")
+                                          if b and len(b) <= 600 and not b.startswith(("#", "|")))]
+        numbered = [n for n in near if (m := TABLE_NUMBER.match(plain(n).lstrip("*_ "))) and m[1].lower() in numbers]
+        score = 2.0 if numbered else 0.0
+        for label in near if want and not numbered else ():
+            have = {_stem(w) for w in tokens(plain(label))} - {_stem(w) for w in TABLE_WORDS}
+            both = len(have & want)
+            score = max(score, min(both / len(want), 2 * both / len(have)) if have else 0.0)
+        if score > max(top, 0.59):
+            label = "\n".join(dict.fromkeys(x for x in (heading, *numbered, *lines[:start]) if x))
+            best, top = (label, lines[start:], _table_header_end(lines[start:])), score
+    return best
+
+
 def focus_with_coverage(
     text: str,
     objective: str,
@@ -56,6 +94,38 @@ def focus_with_coverage(
     *,
     include_lead: bool = False,
     fill: bool = False,
+) -> tuple[str, bool, float]:
+    """The passages of `text` that answer `objective`. `fill` is for page reads, which have room for a whole
+    table when the objective names one, and for the text around a few matches."""
+    found = _passages(text, objective, budget, include_lead=include_lead, fill=fill)
+    if not fill or not found[0] or budget < MIN_TABLE_BUDGET or len(text) <= budget or not (table := _named_table(text, objective)):
+        return found
+    label, lines, header = table
+    lines = compact("\n".join(lines), objective).split("\n")
+    if all(line in found[0] for line in lines[header:]):
+        return found
+    room, shown = int(0.7 * budget) - len(label) - 60, 0
+    for line in lines:
+        if (room := room - len(line) - 1) < 0:
+            break
+        shown += 1
+    if shown <= header:
+        return found
+    left = len(lines) - shown
+    piece = "\n".join([label, "", *lines[:shown], *([f"[{left} more rows of this table are not shown]"] if left else [])])
+    rest = _passages(text, objective, budget - len(piece) - len(SEP), include_lead=False, fill=fill)
+    known = {line for line in piece.split("\n") if len(line) > 40}
+    more = "\n".join(line for line in rest[0].split("\n") if line not in known)
+    return piece + SEP + re.sub(r"\n{3,}", "\n\n", more).strip(), True, found[2]
+
+
+def _passages(
+    text: str,
+    objective: str,
+    budget: int,
+    *,
+    include_lead: bool,
+    fill: bool,
 ) -> tuple[str, bool, float]:
     """Rank once, then pack ordinary passages, explicit sets or dated sections. `fill` uses the budget that
     is left when few passages match on the text around them."""

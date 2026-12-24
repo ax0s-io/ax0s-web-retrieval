@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import functools
 import hashlib
+import json
 import os
 import re
 import sys
@@ -171,6 +172,19 @@ def _weigh_article(doc: dict) -> None:
         doc["_left_out"] = f"about {lost} characters of other text on this page are left out; format=page has all of it"
 
 
+def _api_message(resp: Response) -> str:
+    """What a data API says is wrong with a request, such as a misspelt column."""
+    if "json" not in resp.content_type or len(resp.body) > 20_000:
+        return ""
+    try:
+        data = json.loads(resp.body)
+        data = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
+        said = next((v for k in ("message", "detail", "error", "title") if isinstance(v := data.get(k), str) and v.strip()), "")
+    except (ValueError, AttributeError):
+        return ""
+    return f"; the site says: {' '.join(said.split())[:300]}" if said else ""
+
+
 EXCERPT_PAGE_SOURCE = 1_000_000  # characters of HTML; converting that much takes about 0.05 s
 BURST_READS = 16  # excerpt reads at once; past this, converting whole pages makes others miss the clock
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
@@ -314,8 +328,8 @@ class ReadMixin:
             return Failure("rate_limited", "the site is rate limiting requests (HTTP 429)", status=429,
                            retry_after_s=round(wait) if wait is not None else None)
         if resp.status in (404, 410):
-            return Failure("not_found", f"HTTP {resp.status}", status=resp.status)
-        return Failure("http_error", f"HTTP {resp.status}", status=resp.status,
+            return Failure("not_found", f"HTTP {resp.status}{_api_message(resp)}", status=resp.status)
+        return Failure("http_error", f"HTTP {resp.status}{_api_message(resp)}", status=resp.status,
                        retry_after_s=round(wait) if wait is not None else None)
 
     @staticmethod
