@@ -81,7 +81,9 @@ def focus_with_coverage(
     if enum:
         out = _set_excerpt(text, objective, budget, include_lead, rank)
         if fill and 0 < len(out) < 0.5 * budget and len(out) < len(text):  # a few rows, or only a list of headings
-            out += SEP + _stock_focus(text, rank, budget - len(out) - len(SEP), False, fill)[0]
+            more = _stock_focus(text, rank, budget - len(out) - len(SEP), False, fill)[0].split("\n")
+            shown = {line for line in out.split("\n") if len(line) > 40}
+            out += SEP + re.sub(r"\n{3,}", "\n\n", "\n".join(line for line in more if line not in shown)).strip()
         return out, bool(out), _salient_coverage(out, rank.salient_eval)
     if (
         len(text) > budget

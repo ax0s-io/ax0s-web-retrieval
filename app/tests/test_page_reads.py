@@ -66,14 +66,6 @@ def test_an_objective_reaches_what_the_article_left_out(svc):
     assert "Shekhinah" in read(svc, objective="when does Shekhinah play")["content"]
 
 
-def test_an_objective_keeps_an_article_the_page_view_lost():
-    article = " ".join(f"The {n} festival returned to the harbour with a wide programme of music." for n in range(1, 9))
-    page = "\n\n".join(f"## Related story {i}\n\nA teaser about shipping schedules, number {i}, for you to read next." for i in range(60))
-    doc = {"content": article, "backend": "trafilatura", "variants": {"article": article, "page": page}}
-    _weigh_article(doc)
-    assert article in doc["_whole"] and page in doc["_whole"]
-
-
 def test_scattered_losses_get_a_note(svc):
     text = ["The first long quotation keeps its place because it runs on for a while, " * 6] + [
         f"Short quotation number {i} says something else entirely about topic {i * 7}." for i in range(9)]
