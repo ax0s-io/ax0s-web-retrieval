@@ -24,6 +24,7 @@ from .content_detection import (
     _ChallengeSample, _ChallengeFound, _ChallengePage, _has_challenge_hint, looks_blocked, META_REFRESH,
     meta_refresh_target, MOUNT, PASS_INPUT, ACCESS_WALL, EMBEDDED_WALL, ACCESS_WALL_NO_PASS,
     js_redirect_target, is_challenge, _has_body_access_wall, LOADING, NOSCRIPT_JS, INLINE_SCRIPT, looks_js_shell,
+    only_asks_for_js, MARKDOWN_STUB,
 )
 from .content_embedded import (
     STATE_ASSIGNMENT, ARTICLE_ARRAY_FIELDS, ARTICLE_TYPES, _article_nodes, _article_text,
@@ -32,7 +33,7 @@ from .content_embedded import (
 from .content_focus import _FocusRank, focus_with_coverage, _set_excerpt, _rank, _stock_focus, focus
 from .content_formats import (
     MARKDOWN_TYPES, JSON_TYPES, HTML_TYPES, _delimited_rows, kind_of, decode, decode_html, decode_text, FENCE,
-    TABLE_ROW, MONEY, count_prices, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, FRONTMATTER,
+    TABLE_ROW, MONEY, count_prices, LINK_TARGET, BLANKS, PAGE_LINK, link_share, evidence, text_len, drop_targets, FRONTMATTER,
     SCHEMA_JSON_BLOCK, MD_NAV_LINK, MD_COOKIE, MD_FEEDBACK, _is_prose_block, _is_link_only_block,
     _is_md_chrome_block, _trim_md_head_before_h1, _trim_md_footer_menu, _clean_native_markdown,
     markdown_doc, json_doc, HEADING, _heading_matches, headings, outline_headings, outline_section, pdf_outline, plain, section, text_doc,
@@ -56,6 +57,7 @@ from .content_tables import (
 LXML_LOCK = threading.Lock()
 
 
+WORD_RUN = re.compile(r"\w+")
 INLINE_HTML_TAG = re.compile(r"</?(?:u|ins|del|mark|small)>", re.I)
 ARTICLE_STRIP_RE = re.compile(
     r"(?:^|[\s_-])(?:print-header|print-footer|print-only|newsletter|related-post|"
@@ -256,7 +258,17 @@ def _trafilatura_text(
             fast=fast,
             deduplicate=False,
         ) or "").strip()
-    return INLINE_HTML_TAG.sub("", out) if "<" in out else out
+    out = INLINE_HTML_TAG.sub("", out) if "<" in out else out
+    # Trafilatura resolves "#ref" against the bare host, so footnote and citation links lead nowhere.
+    root = re.escape("/".join(url.split("/", 3)[:3]))
+    return re.sub(rf"\[([^\[\]\n]*)\]\({root}#[^()\s]*\)", _unlinked, out) if "#" in out else out
+
+
+def _unlinked(link: re.Match) -> str:
+    """The link's text. A footnote mark that touches other text gets brackets, or "$20" with note 1 would read "$201"."""
+    before, after = link.string[max(0, link.start() - 1):link.start()], link.string[link.end():link.end() + 1]
+    touches = (before and before not in " \t\n>([*_|") or after.isalnum()
+    return f"[{link[1]}]" if touches and len(link[1]) <= 3 and link[1].isalnum() else link[1]
 
 
 def _metadata(tree, cleaned: str, url: str) -> dict:
@@ -364,6 +376,23 @@ def _quick_page_reason(tree, page, p, links, hub_threshold, prose_chars, pricing
     if links >= hub_threshold and sum(len(s) + 1 for t in tree.itertext() if (s := t.strip())) <= p:
         return f"a list or hub page: {links:.0%} of its text is links"
     return None
+
+
+def left_out(article: str, page: str) -> tuple[int, int]:
+    """(characters of the page's prose and table rows missing from the article, all of them), not counting link lists."""
+    words = WORD_RUN.findall(drop_targets(article).lower())
+    kept = set(zip(words, words[1:], words[2:], words[3:]))
+    lost = total = 0
+    for block in re.split(r"\n\s*\n|\n(?=\s*(?:[-*|#]|\d+\.)\s)", page):
+        words = WORD_RUN.findall(drop_targets(block).lower())
+        size = sum(map(len, words)) + len(words)
+        if size < 60 or len(words) < 4 or link_share(block) > 0.5:
+            continue
+        total += size
+        middle = len(words) // 2 - 2
+        if tuple(words[middle:middle + 4]) not in kept:  # the two converters differ at the edges of a block
+            lost += size
+    return lost, total
 
 
 def _lost_structure(article, page, a, p, has_main, is_article_meta):

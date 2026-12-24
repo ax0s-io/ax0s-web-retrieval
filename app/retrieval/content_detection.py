@@ -22,7 +22,9 @@ CHALLENGE_HEADING = re.compile(
     re.I,
 )
 CHALLENGE_TITLE = re.compile(
-    r"^(?:just a moment\.{0,3}|access denied|client challenge|attention required!(?:\s*\|\s*cloudflare)?)[.!\s]*$",
+    r"^(?:(?:just a moment|access denied|client challenge|attention required!(?:\s*\|\s*cloudflare)?)"
+    # These say nothing but "wait", so the site's name may follow. Anubis, for one, sends them with status 200.
+    r"|(?:making sure you['’]re not a bot|verifying (?:your browser|you(?:['’]re| are) (?:a )?human)(?:, hang on)?)[.…!\s]*(?:\|[^|]{1,60})?)[.…!\s]*$",
     re.I,
 )
 # Fast C-speed pre-filter tokens for looks_blocked (all ASCII lowercase):
@@ -33,7 +35,7 @@ CHALLENGE_PAIRS_S = (
     ("enable", "javascript"), ("require", "javascript"), ("require", "js"),
     ("checking", "browser"), ("verify", "human"),
     ("just", "moment"), ("client", "challenge"), ("access", "denied"), ("attention", "required"),
-    ("continue", "shopping"),
+    ("continue", "shopping"), ("making sure", "not a bot"), ("verifying", "browser"), ("verifying", "human"),
 )
 CHALLENGE_PAIRS_B = tuple((a.encode("ascii"), b.encode("ascii")) for a, b in CHALLENGE_PAIRS_S)
 
@@ -207,6 +209,10 @@ def meta_refresh_target(html: str, base_url: str) -> str | None:
     return None if target == base_url else target
 
 
+# Jekyll's redirect page, as sites that serve Markdown to agents convert it.
+MARKDOWN_STUB = re.compile(r"\s*# Redirecting(?:…|\.{3})\s*\[Click here if you are not redirected\.?\]\((https?://[^()\s]+)\)\s*")
+
+
 JS_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|//[^\n]*|/\*[\s\S]*?\*/|<!--[^\n]*|-->[^\n]*""")
 JS_GO = re.compile(
     r"""(?<![\w.$])(?:(?:window|document|self|top)\s*\.\s*)?location(?:\s*\.\s*href)?\s*"""
@@ -296,6 +302,18 @@ LOADING = re.compile(
 )
 NOSCRIPT_JS = re.compile(rb"<noscript[\s\S]{0,400}?javascript", re.I)
 INLINE_SCRIPT = re.compile(rb"<script\b[^>]*>([\s\S]*?)</script>", re.I)
+
+
+NEEDS_JS = re.compile(
+    r"javascript is (?:disabled|not available|required|turned off)|(?:enable|turn on) javascript"
+    r"|(?:site|page|app|application|browser) requires? javascript|requires? javascript (?:to|in order)\b",
+    re.I,
+)
+
+
+def only_asks_for_js(text: str, thin: int = 200) -> bool:
+    """A little text that opens by asking for JavaScript: a notice too long for looks_js_shell to doubt, not a page."""
+    return len(text) < 2 * thin and bool(NEEDS_JS.search(text[:200]))
 
 
 def looks_js_shell(html: bytes | str, text_chars: int, thin: int = 200) -> bool:

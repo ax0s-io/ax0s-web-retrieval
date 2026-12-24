@@ -227,7 +227,8 @@ def test_keenable_cooldown_and_fallback(tmp_path, monkeypatch, status):
                 assert q["outcome"] == "ok"  # the free engines answered in full; the route says Keenable didn't
                 if i == count:
                     assert "cooldown" in q["route"][0]["skipped"]
-            assert attempts == count and not svc.keenable.available
+            assert attempts == (2 * count if status == "timeout" else count)  # a lost reply is asked for once more
+            assert not svc.keenable.available
         finally:
             await svc.close()
 

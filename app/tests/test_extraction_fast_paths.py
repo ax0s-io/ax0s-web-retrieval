@@ -160,20 +160,21 @@ def test_focus_cache_separates_inputs_and_rebuilds_response(monkeypatch):
     monkeypatch.setattr(service_read, "_FOCUS_VIEWS", OrderedDict())
     calls = []
 
-    def focus(text, objective, budget, *, include_lead):
+    def focus(text, objective, budget, *, include_lead, fill):
         calls.append((text, objective, budget, include_lead))
         return text[:budget], True, 0.75
 
     monkeypatch.setattr(content, "focus_with_coverage", focus)
 
     def shape(text="# One\nabc\n# Two\ndef", **kwargs):
-        view = {"objective": "abc", "max_chars": 500, "format": "auto", "section": None}
+        # A direct read returns a text that fits whole; a search excerpt always ranks.
+        view = {"objective": "abc", "max_chars": 500, "format": "auto", "section": None, "_track_cov": True}
         view.update(kwargs)
         return service_read.ReadMixin._shape(None, {"content": text}, view, time.monotonic())
 
     first = shape()
     first["headings"].clear()
-    again = shape(_track_cov=True, include_lead=False)
+    again = shape(include_lead=False)
     assert again["headings"] and again["_focus_cov"] == 0.75 and len(calls) == 1
     shape(objective="def")
     shape(max_chars=501)
