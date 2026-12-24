@@ -148,10 +148,12 @@ def cap_service(
     if free < 0:
         raise ValueError("immutable snippets exceed body budget")
     pending = []
+    nth = -1  # place among the rows with passages; a row without any uses up no allowance
     for i, r in enumerate(enriched):
         r.pop("_cov", None)
         r["rank"] = i + 1
-        if default and i < 2:
+        nth += bool(r.get("excerpts"))
+        if default and nth < 2:
             # Some providers supply multiple passages. Keep the original list, charging
             # its actual displayed size before sharing the balance with lower ranks.
             free = max(0, free + len(snippets[i]) - len(body(r, additive)))
@@ -159,19 +161,19 @@ def cap_service(
         passages = r.pop("excerpts", []) or []
         ex = "\n".join(passages)
         matched = r.pop("excerpt_matched", False)
-        if not ex or (i >= (6 if focused else 4) and not matched) or (focused and i >= 9 and focused_pages > 6):
+        if not ex or (nth >= (6 if focused else 4) and not matched) or (focused and nth >= 9 and focused_pages > 6):
             continue
         qualified = _protected(ex)
         # Under default limits, later results may spend leftover space only.
         priority = (i,) if default else (not qualified, not matched, len(ex) > 420, i)
-        pending.append((priority, i, passages, matched, qualified))
-    for _, i, passages, matched, qualified in sorted(pending):
+        pending.append((priority, i, nth, passages, matched, qualified))
+    for _, i, nth, passages, matched, qualified in sorted(pending):
         row = enriched[i]
         snippet = snippets[i]
         available = free + len(snippet)
         cap = min(excerpt_chars, available)
         if default and not qualified:
-            cap = min(cap, limits[min(i, len(limits) - 1)])
+            cap = min(cap, limits[min(nth, len(limits) - 1)])
         if additive and snippet and snippet not in "\n".join(passages):
             cap = min(cap, free - 1)
         candidate = _atomic(passages, cap, qualified, objective)

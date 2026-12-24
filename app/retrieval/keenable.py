@@ -449,6 +449,7 @@ class KeenableSearch:
         self.no_credits_until: float = 0.0
         self.credits_remaining: int | None = None
         self.consecutive_errors: int = 0
+        self.last_reply = 0.0  # any answer, even a refusal, shows Keenable is up
         self.dispatches = Counter()
         self.statuses = Counter()
         self.by_pool = Counter()
@@ -522,7 +523,7 @@ class KeenableSearch:
         purpose: str = "primary",
     ) -> tuple[httpx.Response | None, list[str]]:
         pool = self.key if api_key else self.public
-        r = None
+        r, timed_out = None, False
         for attempt in range(3):
             async with pool.slot():
                 # Other in-flight calls can exhaust quota while we wait for a slot.
@@ -532,22 +533,25 @@ class KeenableSearch:
                     dispatched.set()
                 self.dispatches["retry" if attempt else purpose] += 1
                 self.by_pool["key" if api_key else "public"] += 1
-                status = "error"
+                status, sent_at = "error", time.monotonic()
                 try:
-                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
-                    status = str(r.status_code)
+                    # If the resend is slow too, replies are late rather than lost, so wait for it.
+                    r = await self.client.post(url, json=payload, headers=headers, timeout=timeout * 2 if timed_out else timeout)
+                    status, self.last_reply = str(r.status_code), time.monotonic()
                 except asyncio.CancelledError:
                     status = "cancelled"
                     raise
                 except httpx.HTTPError as e:
                     timed_out = isinstance(e, httpx.TimeoutException)
                     status = "timeout" if timed_out else "http_error"
-                    if timed_out and purpose == "primary" and not attempt:
+                    # Three or more unanswered, and nothing heard since: Keenable is down, not this reply lost.
+                    down = self.last_reply <= sent_at and self.dispatches.total() - self.statuses.total() >= 3
+                    if timed_out and purpose == "primary" and not attempt and not down:
                         continue
                     self.consecutive_errors += 1
                     if self.consecutive_errors >= (3 if timed_out else 5):
                         for p in self.pools:
-                            p.cool(30)
+                            p.cool(10 if down else 30)
                     return None, [f"keenable: {type(e).__name__}"]
                 finally:
                     self.statuses[status] += 1

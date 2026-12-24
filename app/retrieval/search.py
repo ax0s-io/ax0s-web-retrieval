@@ -806,8 +806,10 @@ class SearXNG:
         single_engine_collapse = len(chosen) >= 2 and len(active_engines) < 2
         if not rows or (live_err and len(rows) < 3) or single_engine_collapse:
             still_healthy = [e for e in healthy if self.verdicts.get(e, {}).get("ok") and e not in tried]
-            still_healthy = [e for e in still_healthy if self._wait(e) <= SPLIT_SECONDS]  # a long queue is no rescue
-            backup = self._pick_engines(still_healthy, query, limit=1 if rows else 2)
+            busy = [e for e in still_healthy if self._wait(e) > SPLIT_SECONDS]  # a long queue is no rescue
+            if busy and not rows:  # or the caller would take nothing found for nothing there
+                live_err = [*live_err, *(f"{e}: not asked, its queue is too long" for e in busy)]
+            backup = self._pick_engines([e for e in still_healthy if e not in busy], query, limit=1 if rows else 2)
             if backup:
                 fallback_q = sub_queries[0] if (not rows and sub_queries) else primary_query
                 try:

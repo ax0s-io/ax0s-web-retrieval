@@ -12,6 +12,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .search import is_query_echo_spam, site_query as _site_query
 from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
+from .service_read import whole_text
 from .service_common import (
     DOCUMENT_SHARE, EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
@@ -26,43 +27,19 @@ DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
 
 
+MATCH_LIFT = 3.5  # places
+
+
 def _rerank(rows, query):
+    """Keep the search order, but let a page whose text matches pass up to three others, and as many again
+    with a phrase the query quotes. Sorting by matching words put the page with the answer lower."""
     phrases = [m.group(1).lower().strip() for m in QUOTED_PHRASE_RE.finditer(query) if m.group(1).strip()]
-
-    def score(row):
-        passages = row.get("excerpts") or []
-        text = (" ".join(passages) if passages else row.get("snippet") or "").lower()
-        hits = sum(phrase in text for phrase in phrases)
-        if row.get("excerpt_matched"):
-            tier = 0 if hits else 1
-        else:
-            tier = 2 if passages else 3
-        return tier, -hits, -round(float(row.get("_cov") or 0.0), 2)
-
-    rows.sort(key=score)
-    # Keep the best answer and the existing match/quote tiers. Within a
-    # tier prefer a new clue to another copy of evidence already displayed.
-    terms = set(content.tokens(query))
-
-    def evidence(row):
+    place = {}
+    for i, row in enumerate(rows):
         text = " ".join(row.get("excerpts") or []).lower()
-        words = set(content.tokens(text))
-        covered = words & terms
-        if covered and words.intersection({"never", "not", "without", "neither", "no"}):
-            covered.add("<negative>")
-        if covered and re.search(r"\b(?:1\d{3}|20\d\d)\b", text):
-            covered.add("<dated>")
-        return covered
-
-    ranked = [(score(row)[:2], evidence(row), row) for row in rows if row.get("excerpt_matched")]
-    seen = set()
-    for i in range(len(ranked)):
-        # Stable on ties, including when there are no new clues.
-        best = 0
-        if i:
-            best = min(range(len(ranked)), key=lambda j: (ranked[j][0], -len(ranked[j][1] - seen)))
-        _, clues, rows[i] = ranked.pop(best)
-        seen.update(clues)
+        matched = bool(row.get("excerpt_matched"))
+        place[id(row)] = i - MATCH_LIFT * (matched + any(phrase in text for phrase in phrases))
+    rows.sort(key=lambda row: place[id(row)])
 
 
 def _excerpt_counts(rows):
@@ -219,7 +196,7 @@ class ExcerptMixin:
         view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
         if isinstance(focus, SearchFocus):
             # Use the bounded document without altering /read views or the shared focus LRU.
-            view.update(objective=None, max_chars=EXCERPT_MAX_BYTES)
+            view.update(objective=None, max_chars=EXCERPT_MAX_BYTES, _whole=True)
         doc = await self._read_one(url, view, "never", fresh, http_timeout=timeout, http_retries=0,
                                    http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES)
         if isinstance(focus, SearchFocus) and doc.get("outcome") == "ok" and doc.get("content"):
@@ -434,9 +411,9 @@ class ExcerptMixin:
                             or _excluded_source(doc, excluded)):
                         continue
                     if isinstance(focus, SearchFocus):
-                        text, matched, cov = focus.page(doc["content"], chars)
+                        text, matched, cov = focus.page(whole_text(doc), chars)
                     else:
-                        text, matched, cov = content.focus_with_coverage(doc["content"], focus, chars)
+                        text, matched, cov = content.focus_with_coverage(whole_text(doc), focus, chars)
                     if text.strip():
                         hits.add(i)
                         if attach(rows[i], text, matched, cov, doc.get("published_at")):

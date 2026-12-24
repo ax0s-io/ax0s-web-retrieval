@@ -9,6 +9,7 @@ from retrieval import content, sources
 from retrieval.config import Settings
 from retrieval.net import Response
 from retrieval.service import Service
+from retrieval.service_read import _weigh_article
 
 URL = "https://example.org/festival"
 PROSE = "".join(f"<p>The festival returned to the harbour for its {n} edition with a wide programme of music.</p>" for n in
@@ -63,6 +64,34 @@ def test_an_objective_reaches_what_the_article_left_out(svc):
     serve(svc, {URL: ("text/html", f"<html><body><article>{PROSE}</article>{CARDS}</body></html>")})
     assert "Shekhinah" not in read(svc, format="article")["content"]
     assert "Shekhinah" in read(svc, objective="when does Shekhinah play")["content"]
+
+
+def test_scattered_losses_get_a_note(svc):
+    text = ["The first long quotation keeps its place because it runs on for a while, " * 6] + [
+        f"Short quotation number {i} says something else entirely about topic {i * 7}." for i in range(9)]
+    article, page = text[0], "\n\n".join(text)
+    doc = {"content": article, "backend": "trafilatura", "variants": {"article": article, "page": page}}
+    _weigh_article(doc)
+    assert doc["content"] == article and "left out" in doc["_left_out"]
+
+
+def test_a_difference_in_footnote_marks_or_pictures_is_not_a_loss():
+    article = "The committee met on Tuesday to review the harbour budget and voted to delay the final decision until next spring."
+    page = article.replace("budget and", "budget[[4]](https://example.org/#n4) and") + "\n\n![A photograph of the harbour committee sitting around a long table](https://example.org/a.jpg)"
+    assert content.left_out(article, page)[0] == 0
+
+
+def test_a_picture_written_into_the_page_is_not_text():
+    data = "data:image/png;base64," + "A" * 5000
+    page = content.page_markdown(f"<html><body><main><h1>Chart</h1><p>Rent rose. <img src='{data}' alt='Rent by year'></p><a href='{data}'>Save</a>{PROSE}</main></body></html>", URL)
+    assert "base64" not in page and "Rent by year" in page and "Save" in page
+
+
+def test_a_short_list_answer_leaves_room_for_the_rest():
+    heads = "\n\n".join(f"**{h} Art**" for h in ("Symbolic", "Classical", "Romantic"))
+    body = "\n\n".join(f"Section {i}. The Romantic arts occupied Hegel's lectures, and this part covers point {i} in detail." for i in range(200))
+    text, matched, _ = content.focus_with_coverage(f"{heads}\n\n{body}\n\n- Romantic arts: painting, music and poetry", "What are the three Romantic arts?", 4000, fill=True)
+    assert matched and 2000 < len(text) <= 4000
 
 
 def test_a_page_that_fits_is_not_cut_to_its_matching_passages(svc):
@@ -122,9 +151,96 @@ def test_a_named_document_is_not_the_page_a_dead_address_leads_to(svc, final, ke
     assert bool(asyncio.run(svc._read_named(URL, "harbour festival", 1600, True))) is kept
 
 
+def test_a_search_excerpt_can_come_from_outside_the_article(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><main><article><h1>Festival</h1>{PROSE * 3}</article>{CARDS}</main></body></html>")})
+    doc = asyncio.run(svc._read_excerpt(URL, "when does Zoe Modiga play", 800, True, 1.0))
+    assert "Zoe Modiga" in doc["content"]
+
+
+def test_a_search_excerpt_does_not_cost_a_later_read_the_papers_dates(svc):
+    abstract, paper = "https://arxiv.org/abs/2502.18222", "https://arxiv.org/html/2502.18222"
+    serve(svc, {abstract: ("text/html", "<html><head><meta name='citation_date' content='2025/02/25'></head><body><div class='dateline'>"
+                                        "[Submitted on 25 Feb 2025]</div></body></html>"),
+                paper: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    asyncio.run(svc._read_excerpt(abstract, "harbour festival", 800, False, 1.0))
+    assert "Submitted on 25 Feb 2025" in read(svc, abstract)["content"]
+
+
 def test_a_site_search_for_one_short_page_returns_it_first(svc):
     """Through search itself, with a page that fits whole and a question that asks for a list."""
     serve(svc, {URL: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
     svc.searxng.search = AsyncMock(return_value=([], []))
     first = asyncio.run(svc.search(["site:example.org/festival list all editions"], excerpts=True))["queries"][0]["results"][0]
     assert first["document"] and "sixth edition" in first["excerpts"][0]
+
+
+def test_a_whole_page_never_loses_its_article(svc):
+    story = PROSE.replace("festival", "museum") * 2
+    serve(svc, {URL: ("text/html", f"<html><body><main><div class='entry-content' id='sidebar-main'>{story}</div><h2>Related</h2>{CARDS * 4}</main></body></html>")})
+    page = read(svc, format="page")["content"]
+    assert "museum returned to the harbour for its sixth" in page and "Shekhinah" in page
+    assert "sixth edition" in read(svc, objective="which edition of the museum came sixth")["content"]
+
+
+@pytest.mark.parametrize("fmt", ["auto", "page"])
+def test_headings_point_into_the_text_an_offset_continues(svc, fmt):
+    parts = "".join(f"<h2>Part {n}</h2>{PROSE}" for n in range(12))
+    serve(svc, {URL: ("text/html", f"<html><body><main>{CARDS * 3}<article><h1>Festival</h1>{parts}</article></main></body></html>")})
+    whole, cut = read(svc, format=fmt, max_chars=100_000)["content"], read(svc, format=fmt, max_chars=1000)
+    assert cut["truncated"] and len(cut["headings"]) >= 12
+    assert all(whole[h["offset"]:].lstrip("# ").startswith(h["title"]) for h in cut["headings"])
+
+
+def test_excerpts_from_a_cached_page_use_all_of_it(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><main><article><h1>Festival</h1>{PROSE * 3}</article>{CARDS}</main></body></html>")})
+    read(svc)
+    rows = [{"url": URL, "canonical_url": URL, "title": "Festival", "snippet": ""}]
+    out = asyncio.run(svc._attach_excerpts("Zoe Modiga harbour stage", rows, 800, [], False, objective="when does Zoe Modiga play"))
+    assert "Zoe Modiga" in out[0]["excerpts"][0] and out[0]["excerpt_source"] == "cached"
+
+
+def test_a_paper_is_cached_even_when_its_dates_cannot_be_read(svc):
+    abstract, paper = "https://arxiv.org/abs/2502.18222", "https://arxiv.org/html/2502.18222"
+    serve(svc, {abstract: ("text/html", "<html><body>Rate exceeded.</body></html>"),
+                paper: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    read(svc, abstract)
+    before = svc.fetcher.get.await_count
+    assert read(svc, abstract)["cached"] and svc.fetcher.get.await_count == before
+
+
+@pytest.mark.parametrize("objective", ["Lifetime failure rates table, all rows", "Table 7"])
+def test_a_table_named_by_the_objective_comes_with_its_rows(svc, objective):
+    def table(name):
+        return f"| Model | {name} |\n| --- | --- |\n" + "\n".join(f"| Drive {name} {i} | {i / 10} |" for i in range(40))
+    prose = "\n\n".join(f"Failure rates for drives rose in lifetime year {i}, as the table of failure rates shows for every drive." for i in range(300))
+    serve(svc, {URL: ("text/markdown", f"# Drives\n\n{prose}\n\n## Quarterly shipments\n\n{table('q')}\n\n## Lifetime failure rates\n\nTable 7: AFR to date\n\n"
+                                       f"{table('life')}\n\n## Notes\n\n{prose}")})
+    doc = read(svc, objective=objective, max_chars=8000)
+    assert all(f"| Drive life {i} |" in doc["content"] for i in range(40)) and "Lifetime failure rates" in doc["content"]
+    assert len(doc["content"]) <= 8000 and "Drive q 1 " not in doc["content"]
+
+
+def test_a_named_table_too_long_to_show_says_so(svc):
+    rows = "\n".join(f"| Drive {i} | {i / 10} |" for i in range(2000))
+    serve(svc, {URL: ("text/markdown", f"# Drives\n\n## Lifetime failure rates\n\n| Model | AFR |\n| --- | --- |\n{rows}")})
+    doc = read(svc, objective="lifetime failure rates", max_chars=4000)
+    assert "more rows of this table are not shown]" in doc["content"] and len(doc["content"]) <= 4000
+
+
+def test_a_data_api_says_what_was_wrong(svc):
+    body = b'{"code": "query.soql.no-such-column", "error": true, "message": "Query coordinator error: No such column: foo"}'
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 400, "application/json", body))
+    assert "No such column: foo" in read(svc)["error"]["message"]
+
+
+def test_a_row_picked_from_a_long_table_keeps_its_group(svc):
+    rows = "\n".join(f"| {f'Group {i // 20}' if i % 20 == 0 else ''} | Arm {i} | {i / 10} |" for i in range(2000))
+    serve(svc, {URL: ("text/markdown", f"# Runs\n\n## Confirmatory runs\n\n| Group | Arm | Score |\n| --- | --- | --- |\n{rows}")})
+    text = read(svc, objective="confirmatory runs, Arm 1357", max_chars=2500)["content"]
+    before = text[:text.index("| Arm 1357 |")]
+    assert before.rindex("| Group 67 |") > before.rindex("| Group", 0, before.rindex("| Group 67 |")) and "\n…\n" in before and len(text) <= 2500
+
+
+def test_an_api_error_with_half_an_emoji_does_not_fail_the_call(svc):
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 400, "application/json", b'{"message":"bad \\ud83d column"}'))
+    read(svc)["error"]["message"].encode()

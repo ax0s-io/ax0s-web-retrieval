@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import functools
 import hashlib
+import json
 import os
 import re
 import sys
@@ -147,6 +148,10 @@ def _materialize(doc: dict, want: str, html: str, url: str) -> None:
         text = content._trafilatura_text(content.XML_DECLARATION.sub("", html, count=1), url)
     else:
         text = content.page_markdown(html, url)
+        if article := doc["variants"].get("article"):
+            missing, known = content.left_out(text, article)
+            if missing > max(300, 0.4 * known):  # about 1 page in 50: the article sat in what looked like a sidebar
+                text = f"{content.only_in(article, text)}\n\n{text}"
     doc["variants"][want] = text
 
 
@@ -163,10 +168,25 @@ def _weigh_article(doc: dict) -> None:
     if lost > max(1000, 0.6 * total, 0.5 * len(article)):
         doc["content"] = page
         doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
-    elif lost > max(500, 0.3 * total, 0.25 * len(article)):
+    elif lost > max(500, 0.25 * total, 0.25 * len(article)):
         doc["_left_out"] = f"about {lost} characters of other text on this page are left out; format=page has all of it"
 
 
+def _api_message(resp: Response) -> str:
+    """What a data API says is wrong with a request, such as a misspelt column."""
+    if "json" not in resp.content_type or len(resp.body) > 20_000:
+        return ""
+    try:
+        data = encodable(json.loads(resp.body))
+        data = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
+        said = next((v for k in ("message", "detail", "error", "title") if isinstance(v := data.get(k), str) and v.strip()), "")
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+    return f"; the site says: {' '.join(said.split())[:300]}" if said else ""
+
+
+EXCERPT_PAGE_SOURCE = 1_000_000  # characters of HTML; converting that much takes about 0.05 s
+BURST_READS = 16  # excerpt reads at once; past this, converting whole pages makes others miss the clock
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
 PAPER_FAILURES = ("access_denied", "needs_browser", "timeout", "unreachable", "dns", "tls", "network", "http_error", "rate_limited", "not_found")
 OPEN_COPY_CHARS = 5000  # shorter than any paper
@@ -186,7 +206,16 @@ def _same_site(url: str, target: str) -> str:
     return target
 
 
+def whole_text(doc: dict) -> str:
+    """What passages of a cached document are chosen from: the whole page, when it is known and says more."""
+    text, variants = doc.get("content") or "", doc.get("variants") or {}
+    page = variants.get("page") or ""
+    return page if text == variants.get("article") and len(page) > len(text) else text
+
+
 class ReadMixin:
+    _excerpt_reads = 0
+
     @one_large_body
     async def _on_text(self, size: int, fn, *args, **kwargs):
         """Work on text that is already here, one large text at a time."""
@@ -299,8 +328,8 @@ class ReadMixin:
             return Failure("rate_limited", "the site is rate limiting requests (HTTP 429)", status=429,
                            retry_after_s=round(wait) if wait is not None else None)
         if resp.status in (404, 410):
-            return Failure("not_found", f"HTTP {resp.status}", status=resp.status)
-        return Failure("http_error", f"HTTP {resp.status}", status=resp.status,
+            return Failure("not_found", f"HTTP {resp.status}{_api_message(resp)}", status=resp.status)
+        return Failure("http_error", f"HTTP {resp.status}{_api_message(resp)}", status=resp.status,
                        retry_after_s=round(wait) if wait is not None else None)
 
     @staticmethod
@@ -383,6 +412,9 @@ class ReadMixin:
                 tried = doc and doc.pop("tried", None)
                 if tried and http_timeout is None and tried != render:
                     return None  # it failed or fell short, and this request may try more, such as OCR or the browser
+                if (direct and doc and doc.get("backend") == "arxiv-html"
+                        and not any(s.get("step") == "arxiv_record" for s in doc.get("route") or ())):
+                    return None  # read for a search excerpt, which skips the paper's dates
                 usable = doc and (doc.get("error") or render != "always" or "browser" in doc["backend"])
                 return doc if usable else None
 
@@ -402,11 +434,15 @@ class ReadMixin:
                 if http_timeout is not None:
                     # Fast excerpt fetches use a bounded socket timeout and zero retries so a
                     # cancelled straggler can never hold a Fetcher slot for 20-40s in the background.
-                    doc = await self._read_uncached(
-                        canon, render, want=want,
-                        http_timeout=http_timeout, http_retries=http_retries,
-                        http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
-                    )
+                    self._excerpt_reads += 1
+                    try:
+                        doc = await self._read_uncached(
+                            canon, render, want=want,
+                            http_timeout=http_timeout, http_retries=http_retries,
+                            http_max_bytes=http_max_bytes, pdf_max_pages=pdf_max_pages,
+                        )
+                    finally:
+                        self._excerpt_reads -= 1
                     shared = False
                 else:
                     doc, shared = await self.flight.do(
@@ -425,7 +461,7 @@ class ReadMixin:
             source = doc.pop("_page_source", None)
             if source is not None and _needs_variant(doc, want):
                 await self._on_text(len(source), _materialize, doc, want, source, doc["final_url"])
-            if direct:
+            if want == "auto":
                 size = len(doc.get("content") or "")
                 await (self._on_text(size, _weigh_article, doc) if size >= 64_000 else _in_thread(_weigh_article, doc))
             doc["url"] = url
@@ -452,13 +488,13 @@ class ReadMixin:
         variants = doc.pop("variants", None)
         whole, left_out = doc.pop("_whole", None), doc.pop("_left_out", None)
         text = default = doc.pop("content", None) or ""
-        if view["objective"] and whole:
+        if (view["objective"] or view.get("_whole")) and whole:
             text = whole
             doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
         elif left_out and not view["section"]:
             warn(left_out)
         if view["format"] != "auto" and variants and variants.get(view["format"]) is not None:
-            text = variants[view["format"]]
+            text = default = variants[view["format"]]  # headings and offsets count the text shown
             prefix = next((p for p in ("browser+", "archive+", "open-copy+") if doc["backend"].startswith(p)), "")
             doc["backend"] = prefix + {"article": "trafilatura", "page": "page-markdown"}[view["format"]]
         elif view["format"] == "article" and variants and "article" not in variants:
@@ -551,8 +587,11 @@ class ReadMixin:
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
                 await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
-        if want == "auto" and http_timeout is None and "_page_source" in doc:
-            source = doc.pop("_page_source")
+        # A search excerpt is on a tight clock. In a burst, or on a huge page, it settles for the article.
+        source = doc.get("_page_source")
+        if want == "auto" and source is not None and (
+                http_timeout is None or len(source) <= EXCERPT_PAGE_SOURCE and self._excerpt_reads <= BURST_READS):
+            del doc["_page_source"]
             await _claim_large(len(source))
             await _in_thread(_materialize, doc, "page", source, doc["final_url"])
         return await self._remember(canon, doc, route, want, pdf_max_pages, tried)

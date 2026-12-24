@@ -84,15 +84,20 @@ def test_standby_only_fills_parallel_vacancy_and_original_gets_first_lane():
     asyncio.run(exercise())
 
 
-def test_incremental_ranking_and_focused_budget_keep_late_fields():
-    rows = [
-        {"excerpt_matched": True, "excerpts": [s]}
-        for s in ["Dale hall", "Dale hall", "Dale hall never opened in 1990", "Hill bridge"]
-    ]
-    _rerank(rows, "Dale hall and Hill bridge")
-    assert [r["excerpts"][0] for r in rows] == [
-        "Dale hall", "Dale hall never opened in 1990", "Hill bridge", "Dale hall",
-    ]
+def test_reranking_keeps_the_search_order_and_lifts_matches():
+    def order(marks, query="Dale hall"):  # m: matched text, -: a page that could not be read, q: matched with the quoted phrase
+        rows = [{"n": i, **({"excerpts": ["opened in Dale hall" if m == "q" else "Dale"], "excerpt_matched": True} if m != "-" else {})}
+                for i, m in enumerate(marks)]
+        _rerank(rows, query)
+        return [r["n"] for r in rows]
+
+    assert order("mmmm") == [0, 1, 2, 3]  # more matching words is not a better page
+    assert order("-mm--") == [1, 2, 0, 3, 4]
+    assert order("-----m") == [0, 1, 5, 2, 3, 4]  # an official page that was slow to load stays near the top
+    assert order("mmmmq", 'which "Dale hall"')[:3] == [0, 4, 1]
+
+
+def test_focused_budget_keeps_late_fields():
     rows = [
         {"excerpt_matched": True, "excerpts": ["x" * 2100 + f"\n\n## Infobox\nopening: April {i}"]}
         for i in range(1, 8)
