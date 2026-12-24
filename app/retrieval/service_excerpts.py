@@ -215,7 +215,7 @@ class ExcerptMixin:
         view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
         if isinstance(focus, SearchFocus):
             # Use the bounded document without altering /read views or the shared focus LRU.
-            view.update(objective=None, max_chars=EXCERPT_MAX_BYTES)
+            view.update(objective=None, max_chars=EXCERPT_MAX_BYTES, _whole=True)
         doc = await self._read_one(url, view, "never", fresh, http_timeout=timeout, http_retries=0,
                                    http_max_bytes=EXCERPT_MAX_BYTES, pdf_max_pages=EXCERPT_PDF_MAX_PAGES)
         if isinstance(focus, SearchFocus) and doc.get("outcome") == "ok" and doc.get("content"):

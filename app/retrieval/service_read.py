@@ -167,6 +167,7 @@ def _weigh_article(doc: dict) -> None:
         doc["_left_out"] = f"about {lost} characters of other text on this page are left out; format=page has all of it"
 
 
+EXCERPT_PAGE_SOURCE = 1_000_000  # characters of HTML; converting that much takes about 0.05 s
 STAND_IN_SECONDS = 15.0  # a dead page should not cost more than a slow one
 PAPER_FAILURES = ("access_denied", "needs_browser", "timeout", "unreachable", "dns", "tls", "network", "http_error", "rate_limited", "not_found")
 OPEN_COPY_CHARS = 5000  # shorter than any paper
@@ -383,6 +384,8 @@ class ReadMixin:
                 tried = doc and doc.pop("tried", None)
                 if tried and http_timeout is None and tried != render:
                     return None  # it failed or fell short, and this request may try more, such as OCR or the browser
+                if direct and doc and doc.get("backend") == "arxiv-html" and not doc.get("published_at"):
+                    return None  # read for a search excerpt, which skips the paper's dates
                 usable = doc and (doc.get("error") or render != "always" or "browser" in doc["backend"])
                 return doc if usable else None
 
@@ -425,7 +428,7 @@ class ReadMixin:
             source = doc.pop("_page_source", None)
             if source is not None and _needs_variant(doc, want):
                 await self._on_text(len(source), _materialize, doc, want, source, doc["final_url"])
-            if direct:
+            if want == "auto":
                 size = len(doc.get("content") or "")
                 await (self._on_text(size, _weigh_article, doc) if size >= 64_000 else _in_thread(_weigh_article, doc))
             doc["url"] = url
@@ -452,7 +455,7 @@ class ReadMixin:
         variants = doc.pop("variants", None)
         whole, left_out = doc.pop("_whole", None), doc.pop("_left_out", None)
         text = default = doc.pop("content", None) or ""
-        if view["objective"] and whole:
+        if (view["objective"] or view.get("_whole")) and whole:
             text = whole
             doc["backend"] = doc["backend"].replace("trafilatura", "page-markdown")
         elif left_out and not view["section"]:
@@ -551,8 +554,10 @@ class ReadMixin:
             if want != "article" and f.kind == "not_found":  # worth remembering briefly; transient failures are not
                 await asyncio.to_thread(self.cache.set, "doc", canon, {"error": f.as_dict(), "route": route, "tried": tried}, self.s.error_ttl)
             raise
-        if want == "auto" and http_timeout is None and "_page_source" in doc:
-            source = doc.pop("_page_source")
+        # A search excerpt is on a tight clock, so it leaves the few huge pages at the article alone.
+        source = doc.get("_page_source")
+        if want == "auto" and source is not None and (http_timeout is None or len(source) <= EXCERPT_PAGE_SOURCE):
+            del doc["_page_source"]
             await _claim_large(len(source))
             await _in_thread(_materialize, doc, "page", source, doc["final_url"])
         return await self._remember(canon, doc, route, want, pdf_max_pages, tried)

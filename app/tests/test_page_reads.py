@@ -119,3 +119,18 @@ def test_a_named_document_comes_back_only_when_it_matches(svc, paragraphs):
 def test_a_named_document_is_not_the_page_a_dead_address_leads_to(svc, final, kept):
     svc.fetcher.get = AsyncMock(return_value=Response(URL, final, 200, "text/html", f"<html><body><article>{PROSE}</article></body></html>".encode()))
     assert bool(asyncio.run(svc._read_named(URL, "harbour festival", 1600, True))) is kept
+
+
+def test_a_search_excerpt_can_come_from_outside_the_article(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><main><article><h1>Festival</h1>{PROSE * 3}</article>{CARDS}</main></body></html>")})
+    doc = asyncio.run(svc._read_excerpt(URL, "when does Zoe Modiga play", 800, True, 1.0))
+    assert "Zoe Modiga" in doc["content"]
+
+
+def test_a_search_excerpt_does_not_cost_a_later_read_the_papers_dates(svc):
+    abstract, paper = "https://arxiv.org/abs/2502.18222", "https://arxiv.org/html/2502.18222"
+    serve(svc, {abstract: ("text/html", "<html><head><meta name='citation_date' content='2025/02/25'></head><body><div class='dateline'>"
+                                        "[Submitted on 25 Feb 2025]</div></body></html>"),
+                paper: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    asyncio.run(svc._read_excerpt(abstract, "harbour festival", 800, False, 1.0))
+    assert "Submitted on 25 Feb 2025" in read(svc, abstract)["content"]
