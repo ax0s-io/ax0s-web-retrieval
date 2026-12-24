@@ -847,9 +847,11 @@ class ReadMixin:
                         d, st = self._html(html, resp.final_url, want=want)
                         n_chars = content.text_len(d.get("content") or "")
                         # Text recovered from the page's own data settles a passing plea, but not one in its heading.
-                        js_shell = not ch and (content.looks_blocked(resp.body, 0) if plea and n_chars >= self.s.thin_chars
-                                               else plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
-                                               or content.only_asks_for_js(d.get("content") or "", self.s.thin_chars))
+                        if plea and n_chars >= self.s.thin_chars:
+                            js_shell = content.looks_blocked(resp.body, 0)
+                        else:
+                            js_shell = plea or content.looks_js_shell(resp.body, n_chars, self.s.thin_chars)
+                        js_shell = not ch and (js_shell or content.only_asks_for_js(d.get("content") or "", self.s.thin_chars))
                         d["raw_sha"] = self._store_raw(canon, False, resp.final_url, html.encode(), resp.headers.get("cache-control", ""), blocked=ch)
                         return ch, d, st, n_chars, js_shell
 
