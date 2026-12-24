@@ -179,6 +179,66 @@ Search failures and invalid grades go to `track3_fresh.errors.jsonl` and stop th
 
 Set `ANTHROPIC_API_KEY` when using `--llm anthropic` (or pass `--llm claude` to call the Claude CLI).
 
+## End to end: searching and reading together
+
+`run_e2e.py` gives an agent `web_search` and `web_fetch` and compares arms on the same questions. Use it to choose between gateway versions, readers, tool shapes, formats and prompts. The Agent track below only searches, and its published rows make it the one to use against other APIs.
+
+```sh
+cd app
+uv run --frozen python ../benchmarks/run_e2e.py run --out /private/path/run1 --arms arms.json --n 100 \
+  --stats-url http://127.0.0.1:8890
+uv run --frozen python ../benchmarks/run_e2e.py report /private/path/run1
+```
+
+`arms.json` names the arms. Differences are reported against the first:
+
+```json
+{"main":   {"url": "http://127.0.0.1:8901"},
+ "branch": {"url": "http://127.0.0.1:8902"},
+ "closed": {"closed_book": true}}
+```
+
+| Setting | Values |
+|---|---|
+| `url` | the gateway for searches and reads |
+| `reader` | `gateway` (default): `/v1/read`, with an optional objective and offset. `fixed`: the plain httpx and Trafilatura helper of our earlier runs |
+| `search` | `single` (default): one query. `multi`: a required objective and 1 to 3 short queries |
+| `format` | `text` (default) or `json`: what the agent is shown |
+| `search_body`, `read_body` | extra request fields. The default search is Pi's: 8 results, snippets only. The Dec 23 comparisons below used `{"max_results": 10, "excerpts": true, "excerpt_chars": 1600}` |
+| `system` | another system prompt; `{budget}` is filled in |
+| `hook` | `file.py:function`, called with (request body, response) and returning the response, to try a ranking |
+| `closed_book` | no tools |
+| `calls_from` | in a replay, the recorded arm whose tool calls to use |
+
+**Questions.** `--questions deepsearchqa browsecomp omniscience` (the default) reads `DSQA-full.csv`, `browse_comp_test_set.csv` and `AA-Omniscience-v1.1.csv` from `--data-dir`. Any path to a JSONL file works too, with `id`, `problem` and `answer`: a string for one answer, a list for a set. `type` can be `single`, `set` or `list`, and the order of a list is not graded. `--ids FILE` limits the run to those ids.
+
+**A run.**
+
+- The arms of a question run back to back in random order. If two arms send the same request for a question, they share the response.
+- An answer gets 20 tool calls (`--budget`). Then the tools are removed and the agent must answer. A timeout or a crash scores 0. An outage or usage limit at the model provider stops the run instead.
+- Agents may read any public address. The leak filter drops results and pages from dataset hosts, those that name a benchmark, and those with 15 consecutive question words.
+- The same command resumes an interrupted run, and refuses if a model, setting, gateway version or this code changed. `--n` and `--repeats` can grow.
+- The run folder holds the exact models, every raw response and what each agent saw. It also holds questions and answers, so keep it private.
+
+**Models.** Haiku 5.5 at medium effort answers and Sonnet 5.6 at low effort grades, through Pi's subscription logins. `--model` and `--judge` take others as `provider/model:thinking`. Scores from different answering models can't be compared.
+
+**Scores.** One answer scores 1 if it is right and nothing else is offered. Sets score F1. The grader sees only the question, the reference and the final answer. Of 48 answers from the Dec 23 runs, it scored 44 within 0.05 of the saved GPT-6.1 Terra grades. One of the other four is a deliberate difference: a right single answer next to a wrong one scores 0 here and 0.67 there.
+
+**Why an answer was imperfect.** Each gets one label, and the report says how it was settled.
+
+| Label | Meaning | Settled by |
+|---|---|---|
+| `run_failed` | no final answer | rule |
+| `no_search` | the agent used no tool | rule |
+| `shown_missed` | everything missing was on screen | text, if a missing item's own words were shown (a mention, not proof of evidence); otherwise a model that has to quote the passage, and the quote is checked |
+| `never_shown` | something missing was not on screen | model |
+| `tool_error` | the same, and a search failed or no page could be read | rule, after the model |
+| `extra_wrong` | nothing missing, but wrong items added | rule |
+
+**Replay.** `--replay RUN` sends nothing to a gateway. It keeps the recorded tool calls, applies the arm's hook, leak filter and format to the raw responses, and asks for a new answer. This tests ranking, format and the answering prompt, but not which searches an agent would choose. A request without a recording stops the run. We tried letting the agent search freely against a recording: 61 of its 72 requests had none, because it words its searches differently each time.
+
+**The shared Keenable pool.** Live searches are sent one query per 2 s (`--interval`) and wait while fewer than 300 requests are left (`--floor`). A gateway only knows the count from its own last request, so the run reads `--stats-url` and the arms' own gateways and uses the lowest. That wait is left out of the times. `--max-searches` is a hard stop.
+
 ## Development comparisons in the Artificial Analysis setup (Dec 23, 2026)
 
 Small paired runs used to choose changes, not benchmark results to quote. The agent was GPT-5.6 Luna at medium effort with up to 25 turns, graded by GPT-6.1 Terra with the published prompts, and Keenable's keyless pool behind the gateway. Search results naming a benchmark or repeating a question were removed for every version.
