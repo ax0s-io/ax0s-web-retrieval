@@ -231,3 +231,16 @@ def test_a_data_api_says_what_was_wrong(svc):
     body = b'{"code": "query.soql.no-such-column", "error": true, "message": "Query coordinator error: No such column: foo"}'
     svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 400, "application/json", body))
     assert "No such column: foo" in read(svc)["error"]["message"]
+
+
+def test_a_row_picked_from_a_long_table_keeps_its_group(svc):
+    rows = "\n".join(f"| {f'Group {i // 20}' if i % 20 == 0 else ''} | Arm {i} | {i / 10} |" for i in range(2000))
+    serve(svc, {URL: ("text/markdown", f"# Runs\n\n## Confirmatory runs\n\n| Group | Arm | Score |\n| --- | --- | --- |\n{rows}")})
+    text = read(svc, objective="confirmatory runs, Arm 1357", max_chars=2500)["content"]
+    before = text[:text.index("| Arm 1357 |")]
+    assert before.rindex("| Group 67 |") > before.rindex("| Group", 0, before.rindex("| Group 67 |")) and "\n…\n" in before and len(text) <= 2500
+
+
+def test_an_api_error_with_half_an_emoji_does_not_fail_the_call(svc):
+    svc.fetcher.get = AsyncMock(return_value=Response(URL, URL, 400, "application/json", b'{"message":"bad \\ud83d column"}'))
+    read(svc)["error"]["message"].encode()

@@ -60,6 +60,7 @@ def _named_table(text: str, objective: str) -> tuple[str, list[str], int] | None
     heading or caption around it. Passages alone tend to show that label without the rows."""
     numbers = {n.lower() for n in TABLE_NUMBER.findall(objective)}
     want = {_stem(w) for w in tokens(objective)} - {_stem(w) for w in TABLE_WORDS}
+    want -= numbers  # "Table 10" is not the heading "CIFAR-10"
     if not want and not numbers:
         return None
     heading, best, top = "", None, 0.0
@@ -111,17 +112,22 @@ def focus_with_coverage(
     order, rank = range(header, len(lines)), None
     if sum(len(line) + 1 for line in lines[header:]) > room and (rank := _rank(text, objective)):
         order = sorted(order, key=lambda k: -rank.score_unit(lines[k]))  # the rows that match first, then from the top
-    keep = set(range(header))
+    keep, group, owner = set(range(header)), header, {}
+    for k in range(header, len(lines)):  # a row with an empty first cell belongs to the group named above it
+        group = group if re.match(r"\|\s*\|", lines[k]) else k
+        owner[k] = group
     for k in order:
-        if len(lines[k]) + 1 <= room:
-            keep.add(k)
-            room -= len(lines[k]) + 1
+        need = {k, owner[k]} - keep
+        size = sum(len(lines[j]) + 1 + (4 if j - 1 not in keep else 0) for j in need)
+        if size <= room:
+            keep |= need
+            room -= size
         elif not rank:
             break
     if len(keep) == header:
         return found
     left = len(lines) - len(keep)
-    piece = "\n".join([label, "", *(lines[k] for k in sorted(keep)), *([f"[{left} more rows of this table are not shown]"] if left else [])])
+    piece = "\n".join([label, "", *(lines[k] if not k or k - 1 in keep else f"…\n{lines[k]}" for k in sorted(keep)), *([f"[{left} more rows of this table are not shown]"] if left else [])])
     rest = _passages(text, objective, budget - len(piece) - len(SEP), include_lead=False, fill=fill)
     known = {line for line in piece.split("\n") if len(line) > 40}
     more = "\n".join(line for line in rest[0].split("\n") if line not in known)

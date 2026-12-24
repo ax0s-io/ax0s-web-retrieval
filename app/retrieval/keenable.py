@@ -551,7 +551,7 @@ class KeenableSearch:
                     self.consecutive_errors += 1
                     if self.consecutive_errors >= (3 if timed_out else 5):
                         for p in self.pools:
-                            p.cool(30)
+                            p.cool(10 if down else 30)
                     return None, [f"keenable: {type(e).__name__}"]
                 finally:
                     self.statuses[status] += 1

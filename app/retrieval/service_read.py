@@ -177,10 +177,10 @@ def _api_message(resp: Response) -> str:
     if "json" not in resp.content_type or len(resp.body) > 20_000:
         return ""
     try:
-        data = json.loads(resp.body)
+        data = encodable(json.loads(resp.body))
         data = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else data
         said = next((v for k in ("message", "detail", "error", "title") if isinstance(v := data.get(k), str) and v.strip()), "")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return ""
     return f"; the site says: {' '.join(said.split())[:300]}" if said else ""
 
