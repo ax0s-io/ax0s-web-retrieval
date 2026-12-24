@@ -100,7 +100,7 @@ class Tape:
         rows = self.rows.get(key, [])
         same = [r for r in rows if (r["qid"], r["rep"]) == (qid, rep)]
         if self.replaying:
-            return next(iter(same or rows), None)
+            return next((r for r in same if not r["error"]), None) or next(iter(same or rows), None)
         # Live, arms that send the same request for the same question share the response, so they differ only where
         # they should. Failures are not shared.
         return next((r for r in same if not r["error"]), None)

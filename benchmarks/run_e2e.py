@@ -236,6 +236,12 @@ def judge(run, prompt: str) -> tuple[dict, str]:
 # ---- grading and failure labels ----------------------------------------------------------------------
 
 
+def _boolean(value) -> bool:
+    if not isinstance(value, bool):  # "false" as text would count as true
+        raise TypeError(value)
+    return value
+
+
 def grade(run, q: dict, response: str) -> dict:
     """The grader never sees which arm wrote the answer."""
     answer = re.split(r"final answer\W*:", response, flags=re.IGNORECASE)[-1].strip() or response
@@ -246,7 +252,7 @@ def grade(run, q: dict, response: str) -> dict:
     for _ in range(3):
         verdict, model = judge(run, GRADER.format(question=q["problem"], gold=gold, answer=answer, split=split))
         try:
-            items, extra = [(str(i["item"]), bool(i["given"])) for i in verdict["items"]], [str(x) for x in verdict["extra"]]
+            items, extra = [(str(i["item"]), _boolean(i["given"])) for i in verdict["items"]], [str(x) for x in verdict["extra"]]
         except (KeyError, TypeError):
             continue
         if items and (not known or len(items) == len(known)):
@@ -318,7 +324,10 @@ class Run:
         self.failure: BaseException | None = None
 
     def trace(self, folder: Path, key: tuple) -> Path:
-        return folder / "traces" / ("{}.{}.{}.json".format(re.sub(r"[^\w-]", "_", key[0]), *key[1:]))
+        name = re.sub(r"[^\w-]", "_", key[0])
+        if name != key[0]:  # "a/7" and "a_7" are two questions
+            name += "-" + hashlib.sha256(key[0].encode()).hexdigest()[:8]
+        return folder / "traces" / f"{name}.{key[1]}.{key[2]}.json"
 
     def recorded_calls(self, key: tuple) -> list[dict]:
         source = (key[0], key[1], self.arms[key[2]]["calls_from"] or key[2])
@@ -406,8 +415,9 @@ def file_hash(*paths: Path) -> str:
 def cmd_run(args) -> None:
     os.umask(0o077)
     args.out, args.stats_url = args.out.resolve(), [u.rstrip("/") for u in args.stats_url]
-    if HERE.parent in args.out.parents and HERE / "repos" not in args.out.parents:
-        raise SystemExit("--out holds questions and answers: put it outside the repository")
+    near = next(p for p in (args.out, *args.out.parents) if p.is_dir())
+    if subprocess.run(["git", "-C", near, "check-ignore", "-q", args.out], capture_output=True).returncode == 1:
+        raise SystemExit("--out holds questions and answers: put it outside any git checkout, or in an ignored folder")
     for m in (args.model, args.judge):
         if m.split("/")[0] not in PROVIDERS or ":" not in m:
             raise SystemExit(f"{m}: give provider/model:thinking with a provider from {', '.join(PROVIDERS)}")
@@ -565,7 +575,7 @@ def main() -> None:
     r.add_argument("--workers", type=int, default=4, help="questions at once")
     r.add_argument("--replay", type=Path, help="a live run's folder: keep its tool calls, redo what the agent was shown and its answer, and send nothing")
     r.add_argument("--stats-url", action="append", default=[], help="gateway whose /v1/stats shows the shared Keenable pool; repeatable. The arms' own gateways are always read too")
-    r.add_argument("--floor", type=int, default=300, help="wait while fewer Keenable requests are left")
+    r.add_argument("--floor", type=int, default=420, help="wait while fewer Keenable requests are left; below 400 the gateway rations")
     r.add_argument("--interval", type=float, default=2.0, help="seconds between live search queries")
     r.add_argument("--max-searches", type=int, default=2000, help="stop after this many live search queries")
     r.set_defaults(fn=cmd_run)

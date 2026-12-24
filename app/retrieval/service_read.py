@@ -433,7 +433,7 @@ class ReadMixin:
             if view["objective"]:
                 # Ranking large tables can otherwise block unrelated reads on this loop.
                 variant = (doc.get("variants") or {}).get(view["format"])
-                if (size := len(variant or doc.get("content") or "")) >= 64_000:
+                if (size := max(len(variant or doc.get("content") or ""), len(doc.get("_whole") or ""))) >= 64_000:
                     return await self._on_text(size, self._shape, doc, view, start, cache_focus=cache_focus)
             return self._shape(doc, view, start, cache_focus=cache_focus)
         except Failure as f:
@@ -483,8 +483,12 @@ class ReadMixin:
         budget = view["max_chars"]
         doc["chars_total"] = len(text)
         piece = ""
-        fits = len(text) <= budget and not view.get("_track_cov")  # then there is nothing to choose
-        if view["objective"] and not (fits and text):
+        offset = view.get("offset", 0)
+        if view["objective"] and 0 < len(text) <= budget and not view.get("_track_cov"):  # nothing to choose
+            if offset:
+                warn("offset does not apply with an objective; this is the whole text")
+                offset = 0
+        elif view["objective"]:
             piece, matched, cov = _focused_view(text, doc["content_sha256"] if cache_focus else None, view)
             if not piece and text:
                 matched = False
@@ -502,7 +506,7 @@ class ReadMixin:
                     text = default
                     doc.update(chars_total=len(text), content_sha256=hashlib.sha256(text.encode()).hexdigest())
         if not piece:
-            off = min(view.get("offset", 0), len(text))
+            off = min(offset, len(text))
             piece = text[off:off + budget]
             if off:
                 doc["offset"] = off
@@ -716,6 +720,7 @@ class ReadMixin:
         _release_large()
         t = time.monotonic()
         try:
+            await self._robots(canon, route, timeout=4.0)
             resp = await self.fetcher.get(canon, timeout=4.0, retries=0, check=self._redirect_check(canon, route))
             record = sources.arxiv_record(resp.body) if resp.status == 200 else {}
         except (FetchError, Failure) as e:

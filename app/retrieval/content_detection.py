@@ -304,7 +304,11 @@ NOSCRIPT_JS = re.compile(rb"<noscript[\s\S]{0,400}?javascript", re.I)
 INLINE_SCRIPT = re.compile(rb"<script\b[^>]*>([\s\S]*?)</script>", re.I)
 
 
-NEEDS_JS = re.compile(r"javascript is (?:disabled|not available|required|turned off)|(?:enable|requires?|turn on) javascript", re.I)
+NEEDS_JS = re.compile(
+    r"javascript is (?:disabled|not available|required|turned off)|(?:enable|turn on) javascript"
+    r"|(?:site|page|app|application|browser) requires? javascript|requires? javascript (?:to|in order)\b",
+    re.I,
+)
 
 
 def only_asks_for_js(text: str, thin: int = 200) -> bool:

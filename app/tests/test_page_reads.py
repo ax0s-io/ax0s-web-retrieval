@@ -84,3 +84,22 @@ def test_arxiv_abstract_page_facts_come_with_the_paper(svc):
     for fact in ("last revised 8 Jan 2026", "Comments: 19 pages", "[v1] Tue, 25 Feb 2025", "sixth edition"):
         assert fact in doc["content"]
     assert sources.arxiv_record("<html><body>Not an abstract page</body></html>") == {}
+
+
+def test_a_footnote_mark_does_not_join_the_figure_before_it(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><article><h1>Prices</h1>{PROSE}<p>The full plan costs $20<a href='#footnote-1'>1</a> per month for "
+                                   f"everybody, as <a href='#terms'>the terms</a> say.</p></article></body></html>")})
+    text = read(svc, format="article")["content"]
+    assert "$20[1] per month" in text and "as the terms say" in text
+
+
+def test_offset_never_hides_text_from_an_objective(svc):
+    serve(svc, {URL: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
+    page = read(svc, objective="Which edition of the festival came sixth?", offset=8000, max_chars=8000)
+    assert "sixth edition" in page["content"] and "offset does not apply" in page["warning"]
+
+
+@pytest.mark.parametrize("text, asks", [("Kiosk mode requires JavaScript and version 4.2 or later.", False), ("This site requires JavaScript.", True),
+                                        ("Please enable JavaScript to continue.", True), ("Our viewer requires JavaScript to run.", True)])
+def test_only_a_plea_for_javascript_is_one(text, asks):
+    assert content.only_asks_for_js(text) is asks

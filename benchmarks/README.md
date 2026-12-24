@@ -237,7 +237,7 @@ uv run --frozen python ../benchmarks/run_e2e.py report /private/path/run1
 
 **Replay.** `--replay RUN` sends nothing to a gateway. It keeps the recorded tool calls, applies the arm's hook, leak filter and format to the raw responses, and asks for a new answer. This tests ranking, format and the answering prompt, but not which searches an agent would choose. A request without a recording stops the run. We tried letting the agent search freely against a recording: 61 of its 72 requests had none, because it words its searches differently each time.
 
-**The shared Keenable pool.** Live searches are sent one query per 2 s (`--interval`) and wait while fewer than 300 requests are left (`--floor`). A gateway only knows the count from its own last request, so the run reads `--stats-url` and the arms' own gateways and uses the lowest. That wait is left out of the times. `--max-searches` is a hard stop.
+**The shared Keenable pool.** Live searches are sent one query per 2 s (`--interval`) and wait while fewer than 420 requests are left, because the gateway rations below 400 (`--floor`). A gateway only knows the count from its own last request, so the run reads `--stats-url` and the arms' own gateways and uses the lowest. That wait is left out of the times. `--max-searches` is a hard stop.
 
 ## Development comparisons in the Artificial Analysis setup (Dec 23, 2026)
 

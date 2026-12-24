@@ -35,6 +35,7 @@ from .net import retry_after_seconds
 
 KEENABLE_BASE = "https://api.keenable.ai"
 NO_CREDITS_SECONDS = 3600  # try the key again hourly, in case someone added credits
+CREDIT_CHECK_SECONDS = 60  # while one request tries, and before the next if that one got no answer
 KEENABLE_TITLE = "ax0s-web-retrieval/0.2.1"
 LOW_CREDITS = 20_000  # a fifth of the free monthly allowance: say so in /health while there is time to act
 # Public pool first: spend a credit rather than queue this much longer. With few credits left, wait more.
@@ -501,7 +502,7 @@ class KeenableSearch:
                         and public.wait() - key.wait() <= (SPILL_LOW_S if few else SPILL_AFTER_S)):
             if self.credits_remaining == 0:
                 # One request finds out whether there are credits again. The others needn't wait for a refusal.
-                self.no_credits_until = time.monotonic() + NO_CREDITS_SECONDS
+                self.no_credits_until = time.monotonic() + CREDIT_CHECK_SECONDS
             return key, ""
         if public is None:
             return None, "keenable: cooling down"
@@ -541,12 +542,12 @@ class KeenableSearch:
                 except httpx.HTTPError as e:
                     timed_out = isinstance(e, httpx.TimeoutException)
                     status = "timeout" if timed_out else "http_error"
+                    if timed_out and purpose == "primary" and not attempt:
+                        continue
                     self.consecutive_errors += 1
                     if self.consecutive_errors >= (3 if timed_out else 5):
                         for p in self.pools:
                             p.cool(30)
-                    elif timed_out and purpose == "primary" and not attempt:
-                        continue
                     return None, [f"keenable: {type(e).__name__}"]
                 finally:
                     self.statuses[status] += 1

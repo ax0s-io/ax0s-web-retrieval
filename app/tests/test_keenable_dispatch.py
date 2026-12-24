@@ -252,3 +252,12 @@ def test_a_lost_reply_is_asked_for_once_more(tmp_path):
             await svc.close()
 
     asyncio.run(run())
+
+
+def test_a_credit_check_without_an_answer_is_repeated_soon():
+    engine = keenable.KeenableSearch(Settings(egress_proxy="", keenable_enabled=True, keenable_api_key="k", keenable_public_fallback=True))
+    engine.credits_remaining, engine.no_credits_until = 0, 0.0
+    assert engine._pick("primary", "pro")[0] is engine.key
+    assert engine._pick("primary", "pro")[0] is engine.public
+    assert engine.no_credits_until - time.monotonic() <= 60
+    asyncio.run(engine.close())
