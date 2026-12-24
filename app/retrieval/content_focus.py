@@ -64,6 +64,9 @@ def _named_table(text: str, objective: str) -> tuple[str, list[str], int] | None
         return None
     heading, best, top = "", None, 0.0
     blocks = [b.strip() for b in re.split(r"\n\s*\n", text)]
+    captions = [i for i, b in enumerate(blocks) if TABLE_NUMBER.match(plain(b[:80]).lstrip("*_ "))]
+    # A caption between two tables belongs to the next one, unless this page puts them below.
+    below = sum(i > 0 and "\n|" in "\n" + blocks[i - 1] for i in captions) > sum("\n|" in "\n" + b for i in captions for b in blocks[i + 1:i + 2])
     for i, block in enumerate(blocks):
         first, *rest = block.split("\n")
         if first.startswith("#"):
@@ -73,8 +76,8 @@ def _named_table(text: str, objective: str) -> tuple[str, list[str], int] | None
         start = next((k for k, line in enumerate(lines) if line.startswith("|")), None)
         if start is None or start > 1 or len(lines) - start < 3:
             continue
-        near = [heading, *lines[:start], *(b for b in (blocks[i - 1] if i else "", blocks[i + 1] if i + 1 < len(blocks) else "")
-                                          if b and len(b) <= 600 and not b.startswith(("#", "|")))]
+        beside = blocks[i + 1] if below and i + 1 < len(blocks) else blocks[i - 1] if i and not below else ""
+        near = [heading, *lines[:start], *([beside] if beside and len(beside) <= 600 and not beside.startswith(("#", "|")) else [])]
         numbered = [n for n in near if (m := TABLE_NUMBER.match(plain(n).lstrip("*_ "))) and m[1].lower() in numbers]
         score = 2.0 if numbered else 0.0
         for label in near if want and not numbered else ():
@@ -104,15 +107,21 @@ def focus_with_coverage(
     lines = compact("\n".join(lines), objective).split("\n")
     if all(line in found[0] for line in lines[header:]):
         return found
-    room, shown = int(0.7 * budget) - len(label) - 60, 0
-    for line in lines:
-        if (room := room - len(line) - 1) < 0:
+    room = int(0.7 * budget) - len(label) - 60 - sum(len(line) + 1 for line in lines[:header])
+    order, rank = range(header, len(lines)), None
+    if sum(len(line) + 1 for line in lines[header:]) > room and (rank := _rank(text, objective)):
+        order = sorted(order, key=lambda k: -rank.score_unit(lines[k]))  # the rows that match first, then from the top
+    keep = set(range(header))
+    for k in order:
+        if len(lines[k]) + 1 <= room:
+            keep.add(k)
+            room -= len(lines[k]) + 1
+        elif not rank:
             break
-        shown += 1
-    if shown <= header:
+    if len(keep) == header:
         return found
-    left = len(lines) - shown
-    piece = "\n".join([label, "", *lines[:shown], *([f"[{left} more rows of this table are not shown]"] if left else [])])
+    left = len(lines) - len(keep)
+    piece = "\n".join([label, "", *(lines[k] for k in sorted(keep)), *([f"[{left} more rows of this table are not shown]"] if left else [])])
     rest = _passages(text, objective, budget - len(piece) - len(SEP), include_lead=False, fill=fill)
     known = {line for line in piece.split("\n") if len(line) > 40}
     more = "\n".join(line for line in rest[0].split("\n") if line not in known)
