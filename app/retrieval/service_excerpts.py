@@ -20,7 +20,7 @@ from .service_common import (
 
 
 FACT_QUESTION = re.compile(r"\s*(?:who|whom|whose|what|which|when|where|how (?!to\b|do\b|can\b|should\b))", re.I)
-LOGIN_PATH = re.compile(r"/(?:log[-_]?in|sign[-_]?in|sso|auth(?:enticate|orize)?)(?:[/.]|$)", re.I)
+LOGIN_PATH = re.compile(r"/(?:wp-)?(?:log[-_]?in|sign[-_]?in|sso)(?:[/.]|$)", re.I)
 WIDE_PAGES = 9
 DOCUMENT_SECONDS = 5.0
 MAX_STARTS = 12  # Includes speculative reads, residual API batches, HTML fallbacks and refills.
@@ -207,7 +207,11 @@ class Speculation:
 def _sent_elsewhere(asked: str, final: str | None) -> bool:
     """True when a page's address led to the site's front page or a login form instead."""
     old, new = urlsplit(asked), urlsplit(final or asked)
-    return new.path != old.path and (new.path in ("", "/") or bool(LOGIN_PATH.search(new.path)))
+    if new.path.rstrip("/") == old.path.rstrip("/"):
+        return False
+    same_site = (new.hostname or "").removeprefix("www.") == (old.hostname or "").removeprefix("www.")  # example.com/docs may move to docs.example.com
+    front = same_site and new.path in ("", "/") and not re.fullmatch(r"/(?:index|default)\.\w+", old.path)
+    return front or bool(LOGIN_PATH.search(new.path)) and not LOGIN_PATH.search(old.path)
 
 
 class ExcerptMixin:
@@ -237,7 +241,7 @@ class ExcerptMixin:
         if doc.get("outcome") != "ok" or not text or _excluded_source(doc, excluded) or _sent_elsewhere(url, doc.get("final_url")):
             return None
         # A page that fits comes back whole, without a word on whether it matches.
-        if not (doc["focused"] if "focused" in doc else content.focus(text, focus, len(text))[1]):
+        if not (doc["focused"] if "focused" in doc else content.focus(text, focus, view["max_chars"])[1]):
             return None
         out = {"excerpts": [doc["content"]], "excerpt_matched": True, "excerpt_source": "live", "document": True}
         return {**out, **{k: doc[k] for k in ("title", "published_at") if doc.get(k)}}
