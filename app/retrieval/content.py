@@ -265,8 +265,10 @@ def _trafilatura_text(
 
 
 def _unlinked(link: re.Match) -> str:
-    """The link's text. A footnote mark keeps its brackets, or "$20" with note 1 would read "$201"."""
-    return f"[{link[1]}]" if len(link[1]) <= 3 and link[1].isalnum() else link[1]
+    """The link's text. A footnote mark that touches other text gets brackets, or "$20" with note 1 would read "$201"."""
+    before, after = link.string[max(0, link.start() - 1):link.start()], link.string[link.end():link.end() + 1]
+    touches = (before and before not in " \t\n>([*_|") or after.isalnum()
+    return f"[{link[1]}]" if touches and len(link[1]) <= 3 and link[1].isalnum() else link[1]
 
 
 def _metadata(tree, cleaned: str, url: str) -> dict:
