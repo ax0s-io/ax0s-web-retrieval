@@ -7,6 +7,8 @@ Self-hosted web search, page reading, and structured field extraction for AI age
 
 Agents connect over HTTP (`/v1/*`) or Streamable HTTP MCP (`/mcp`).
 
+[Source and issues](https://github.com/chrisblaschke/ax0s-web-retrieval) · [Read-only mirror of `main` and tags](https://github.com/ax0s-io/ax0s-web-retrieval)
+
 ```text
 agents -> gate (socat, 127.0.0.1:8890) -> app (FastAPI + FastMCP) -> searxng (metasearch)
                                                                   -> smokescreen -> web pages, Wikipedia MediaWiki,
@@ -15,7 +17,7 @@ agents -> gate (socat, 127.0.0.1:8890) -> app (FastAPI + FastMCP) -> searxng (me
 
 ## Quickstart
 
-Requires Docker with Docker Compose. No API keys are needed for the default self-hosted stack.
+Requires Docker with Docker Compose. The examples use `curl` and `jq`. No API keys are needed for the default self-hosted stack.
 
 ```sh
 git clone https://github.com/chrisblaschke/ax0s-web-retrieval.git
@@ -98,8 +100,9 @@ For any deployment reachable beyond localhost, copy `.env.example` to `.env`, ge
 
 [Methods, results and reproduction commands](benchmarks/README.md). The gateway ran without a paid search API, LLM or browser. Track 3 used an external Haiku reader and grader.
 
-- **Article extraction (Scrapinghub, 181 pages, Dec 21, 2026):** Plain-text F1 was **0.9716 (#1/35)** with Markdown links unwrapped, or 0.9178 with links intact. Recall was 0.9821 (#2/14 among extractors with F1 ≥ 0.90). A fresh Trafilatura 2.3.1 run scored 0.9598 with comments disabled. The gaps to archived AutoExtract and `rs_trafilatura` (both 0.9700) were too small to distinguish statistically. Extraction alone ran at 156.7 pages/s on one pinned CPU.
-- **Two blind extraction checks:** WebMainBench (545 pages) scored **0.4530** overall, up from 0.3881, with the largest gains on tables. On WCXB, plain-text F1 was **0.8727** on the 372 test pages absent from development and 0.8611 on all 511, level with Trafilatura with comments disabled (0.8714 and 0.8632).
+- **Article extraction (Dec 21, 2026):** On 181 Scrapinghub pages, the [saved run](benchmarks/results/track1_scrapinghub_181.json) scored **0.9715** plain-text F1 (#1/35) and 0.9178 with Markdown links intact. The gaps to archived AutoExtract and `rs_trafilatura` (both 0.9700) were too small to distinguish statistically.
+- **Blind extraction checks (Dec 21):** [WebMainBench and WCXB](benchmarks/README.md#blind-extraction-checks-dec-21-2026) scored 0.4513 overall and 0.8711 plain-text F1 on the 372 WCXB pages absent from development (0.8599 on all 511).
+- **Later development results:** [The Dec 22 update](https://github.com/chrisblaschke/ax0s-web-retrieval/commit/4e1e73072f987a45df30c4bae28e95c497ab4e95) reported 0.9716 on Scrapinghub, 0.4530 on WebMainBench and 0.8727 on those 372 WCXB pages (0.8611 on all 511). These are not the Dec 21 scores.
 - **Live scraping (WebCrawlerAPI):** With robots rules on, the Dec 21 run at `1367677` returned 625/867 pages (621/806 on the upstream filtered subset). F1 ranked **#1/8 on each scraper's own successes** (0.6263) but **#6/8 across all 867 URLs** (0.4515, failures scored zero). The checked-in Dec 10 run at `61cfccd` returned 628/867 and scored 0.6282 and 0.4550 respectively.
 - **Research questions (948, up to 10 searches each):** with the optional Keenable backend, 71.8% correct on Dec 22, level with Parallel's published 71.5%, at a median 0.32 s per search. The gateway adds no measurable accuracy to Keenable's own API here. Fully self-hosted, it scored about 40% correct and supported on a 150-question sample. Details and limits are in [`benchmarks/README.md`](benchmarks/README.md).
 - **Search QA (2,182 questions):** The Dec 10 run at `61cfccd` had supported answers on **62.9% of all questions (#7/11)**: 90.9% on SimpleQA Verified, 81.8% on FreshQA and 20.8% on FRAMES. Among answers graded correct, source support ranked #1/11 on SimpleQA (100.0%) and FreshQA (93.9%), but #5/11 pooled (96.96%). The comparison uses November Haiku rereads and regrades, not simultaneous searches.
@@ -129,11 +132,11 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-On Dec 23, 2026, 1,641 offline app tests passed, and so did 10 browser tests against real Chrome (`CHROME_TEST=1`, needs Docker). See [validation details](VALIDATION.md).
+Run the offline tests from the repository root with `uv` and Python 3.13. Set `CHROME_TEST=1` to include real Chrome tests (requires Docker). See the [validation report](VALIDATION.md) for dated results.
 
 ```sh
-cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
-uv run --frozen --with pytest==9.0.3 pytest -q ../benchmarks/test_track3.py
+(cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests)
+(cd app && uv run --frozen --with pytest==9.0.3 pytest -q ../benchmarks/test_track3.py)
 ```
 
 Live end-to-end validation against a running stack (42 cases covering search, reading, extraction, SSRF/redirect/DNS-rebinding defenses, failure handling, concurrency, and MCP):
@@ -161,6 +164,6 @@ bash scripts/probe-searxng.sh
 
 ## License and third-party notices
 
-The gateway code in `app/` and scripts in this repository are licensed under the MIT License ([`LICENSE`](LICENSE)). All direct Python dependencies use permissive licenses (MIT, Apache-2.0, BSD-3-Clause).
+The gateway code in `app/` and scripts in this repository are licensed under the MIT License ([`LICENSE`](LICENSE)). Dependencies have their own licenses, including MPL-2.0 for `certifi`.
 
 When deployed with `compose.yaml`, the stack runs upstream [`searxng/searxng`](https://github.com/searxng/searxng) as an unmodified Docker container under AGPL-3.0, plus [`stripe/smokescreen`](https://github.com/stripe/smokescreen) (Apache-2.0) and `alpine/socat` (GPL-2.0). Full third-party notices live in [`NOTICE`](NOTICE).
