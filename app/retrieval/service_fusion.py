@@ -207,7 +207,7 @@ class FusionMixin:
             if excerpts and rows:
                 rows = await self._attach_excerpts(combined, rows, excerpt_chars, route, fresh, objective=focus,
                                                    prefetched_tasks=reads.tasks, first_batch_at=reads.first_batch_at,
-                                                   ready_wiki=ready, excluded=excluded)
+                                                   ready_wiki=ready, excluded=excluded, request_start=t0)
             route.append({"step": "fuse", "queries": len(queries), "results": len(rows), "ms": ms(t0)})
             if rows:
                 outcome = "degraded" if outcomes & {"degraded", "failed"} else "ok"
