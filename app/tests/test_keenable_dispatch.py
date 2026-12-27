@@ -118,6 +118,8 @@ def test_one_upstream_request_serves_every_display_option(tmp_path):
             return answer(url, headers)
 
         svc.keenable.client.post = post
+        # The balance check below also asks SearXNG for health and search quality.
+        svc.internal.get = AsyncMock(return_value=httpx.Response(200, json={"results": []}))
         try:
             await svc.search(["report"], max_results=5)
             for options in ({"max_results": 9}, {"objective": "totals"}, {"max_results": 3, "excerpt_chars": 900}):

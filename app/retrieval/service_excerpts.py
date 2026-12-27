@@ -1,6 +1,7 @@
 """Wikipedia acceptance and bounded excerpt enrichment."""
 
 import asyncio
+import hashlib
 import re
 import time
 from collections import Counter, deque
@@ -12,7 +13,7 @@ from .excerpts import BranchReserve, Start, cap_service
 from .search import is_query_echo_spam, site_query as _site_query
 from .search_focus import SearchFocus
 from .urls import URLRejected, host_of, normalize
-from .service_read import whole_text
+from .service_read import _focused_view, whole_text
 from .service_common import (
     DOCUMENT_SHARE, EXCERPT_EARLY_TIMEOUT, EXCERPT_FETCH_TIMEOUT, EXCERPT_MAX_BYTES, EXCERPT_MAX_PAGES,
     EXCERPT_PDF_MAX_PAGES, EXCERPT_QUORUM_OK, QUOTED_PHRASE_RE, _can_excerpt, _is_structured_doc,
@@ -191,9 +192,13 @@ def _sent_elsewhere(asked: str, final: str | None) -> bool:
     return front or bool(LOGIN_PATH.search(new.path)) and not LOGIN_PATH.search(old.path)
 
 
+def _excerpt_view(focus, chars):
+    return {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
+
+
 class ExcerptMixin:
     async def _read_excerpt(self, url, focus, chars, fresh, timeout):
-        view = {"objective": focus, "max_chars": chars, "offset": 0, "section": None, "format": "auto", "_track_cov": True}
+        view = _excerpt_view(focus, chars)
         if isinstance(focus, SearchFocus):
             # Use the bounded document without altering /read views or the shared focus LRU.
             view.update(objective=None, max_chars=EXCERPT_MAX_BYTES, _whole=True)
@@ -413,7 +418,10 @@ class ExcerptMixin:
                     if isinstance(focus, SearchFocus):
                         text, matched, cov = focus.page(whole_text(doc), chars)
                     else:
-                        text, matched, cov = content.focus_with_coverage(whole_text(doc), focus, chars)
+                        # Reuse the ordinary read's bounded focus cache, not the augmented SearchFocus view.
+                        page = whole_text(doc)
+                        digest = hashlib.sha256(page.encode()).hexdigest()
+                        text, matched, cov = _focused_view(page, digest, _excerpt_view(focus, chars))
                     if text.strip():
                         hits.add(i)
                         if attach(rows[i], text, matched, cov, doc.get("published_at")):

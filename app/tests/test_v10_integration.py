@@ -8,6 +8,7 @@
 
 import asyncio
 import threading
+from unittest.mock import AsyncMock
 
 from retrieval import service
 from retrieval.config import Settings
@@ -269,23 +270,40 @@ def test_cached_documents_refocus_beyond_live_limit_without_spending_slots(tmp_p
 
 
 def test_large_cached_documents_focus_off_the_event_loop(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from retrieval import service_read
+
     async def run():
         svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy=""))
         loop_thread = threading.get_ident()
         workers = []
         rows = [_neural_row(f"https://repo.example/{i}.pdf", "Brief") for i in range(2)]
-        for row in rows:
-            svc.cache.set("doc", row["url"], {"content": "Records. " * 7000}, 60)
+        monkeypatch.setattr(service_read, "_FOCUS_VIEWS", OrderedDict())
 
-        def focus(text, objective, budget):
+        def store(row, year):
+            page = "Records. " * 7000 + str(year)
+            svc.cache.set("doc", row["url"], {"content": "Records", "variants": {"article": "Records", "page": page}}, 60)
+
+        store(rows[0], 1952)
+        store(rows[1], 1953)
+
+        def focus(text, objective, budget, *, include_lead, fill):
+            assert not include_lead and not fill
             workers.append(threading.get_ident())
-            return "Production began in 1952.", True, 1.0
+            return f"Production began in {text[-4:]}.", True, 1.0
 
         monkeypatch.setattr(service.content, "focus_with_coverage", focus)
         try:
-            out = await svc._attach_excerpts("Cobalt production", rows, 900, [], fresh=False)
-            assert len(workers) == len(rows) and loop_thread not in workers
-            assert all(row["excerpts"] == ["Production began in 1952.", "Brief"] for row in out)
+            async def years():
+                out = await svc._attach_excerpts("Cobalt production", rows, 900, [], fresh=False)
+                return [row["excerpts"] for row in out]
+
+            first = await years()
+            assert first == [[f"Production began in {year}.", "Brief"] for year in (1952, 1953)]
+            assert await years() == first and len(workers) == 2
+            store(rows[1], 1960)
+            assert await years() == [first[0], ["Production began in 1960.", "Brief"]]
+            assert len(workers) == 3 and loop_thread not in workers
         finally:
             await svc.close()
 
@@ -340,6 +358,7 @@ def test_site_path_filters_overfetch_and_preserves_explicit_objectives(tmp_path)
             return [_neural_row(url) for url in urls], []
 
         svc.keenable.search = search
+        svc._read_named = AsyncMock(return_value=None)
         try:
             query = "Cobalt site:example.com/reports/2024 production"
             out = await svc.search([query], max_results=4, excerpts=True)
@@ -363,7 +382,7 @@ def test_site_path_filters_overfetch_and_preserves_explicit_objectives(tmp_path)
     asyncio.run(run())
 
 
-def test_lowercase_or_keeps_direct_site_pdf_and_focus_terms(tmp_path):
+def test_lowercase_or_keeps_direct_site_pdf_and_focus_terms(tmp_path, monkeypatch):
     async def run():
         svc = service.Service(Settings(data_dir=str(tmp_path), egress_proxy="", keenable_enabled=True, keenable_api_key="test"))
         target = "irs.gov/pub/irs-pdf/p17.pdf"
@@ -380,6 +399,7 @@ def test_lowercase_or_keeps_direct_site_pdf_and_focus_terms(tmp_path):
 
         svc.keenable.search = search
         svc._read_one = read
+        monkeypatch.setattr(service.SearXNG, "search", AsyncMock(return_value=([], [])))
         try:
             result = await svc.search([f"site:{target} {terms}"], excerpts=True)
             assert reads == [("https://" + target, terms)]
@@ -408,6 +428,8 @@ def test_bare_wikipedia_site_allows_multihop_after_wiki_miss(tmp_path, monkeypat
             return {}
 
         svc.keenable.search = search
+        svc._read_named = AsyncMock(return_value=None)
+        monkeypatch.setattr(service.SearXNG, "search", AsyncMock(return_value=([], [])))
         monkeypatch.setattr(service.wiki, "search_wikipedia", no_wiki)
         monkeypatch.setattr(service.wiki, "fetch_wikipedia_titles", batch)
         try:

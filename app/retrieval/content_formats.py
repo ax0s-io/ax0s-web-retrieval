@@ -5,6 +5,7 @@ import csv
 import json
 import re
 from email.message import Message
+from itertools import islice
 
 import trafilatura
 
@@ -158,6 +159,8 @@ PAGE_LINK = re.compile(r"(?<!!)\[([^\]]*+)(?:\](\((?!#)[^)]*+\))?)?")
 def link_share(md: str) -> float:
     """Fraction of the readable text that is link text. Articles sit near 0.0-0.2 (Wikipedia
     0.21); front pages, release lists and link hubs at 0.35-0.8, where the links are the content."""
+    if "](" not in md:
+        return 0.0
     return sum(len(m[1]) for m in PAGE_LINK.finditer(_closed(md)) if m[2]) / max(1, text_len(md))
 
 
@@ -182,6 +185,8 @@ def _closed(md: str) -> str:
 
 
 def drop_targets(md: str) -> str:
+    if "](" not in md:
+        return md
     head = _closed(md)
     return LINK_TARGET.sub("]", head) + md[len(head):]
 
@@ -419,7 +424,9 @@ def _heading_matches(text: str):
 
 def headings(text: str, limit: int = 80) -> list[dict]:
     """Markdown headings with their character offsets, for picking a section or an offset."""
-    return [{"level": len(m.group(1)), "title": plain(m.group(2))[:120], "offset": m.start()} for m in _heading_matches(text)][:limit]
+    marks = _heading_matches(text)
+    visible = islice(marks, limit) if limit >= 0 else list(marks)[:limit]
+    return [{"level": len(m.group(1)), "title": plain(m.group(2))[:120], "offset": m.start()} for m in visible]
 
 
 def plain(md: str) -> str:
@@ -467,11 +474,13 @@ def section(text: str, name: str) -> str | None:
     """The text under the first heading containing `name` (case-insensitive), up to the next
     heading of the same or a higher level."""
     want = name.strip().lower().lstrip("#").strip()
-    marks = list(_heading_matches(text))
-    for i, m in enumerate(marks):
-        if want and want in plain(m.group(2)).lower():
+    if not want:
+        return None
+    marks = _heading_matches(text)
+    for m in marks:
+        if want in plain(m.group(2)).lower():
             level = len(m.group(1))
-            end = next((n.start() for n in marks[i + 1:] if len(n.group(1)) <= level), len(text))
+            end = next((n.start() for n in marks if len(n.group(1)) <= level), len(text))
             return text[m.start():end].strip()
     return None
 

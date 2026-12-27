@@ -82,12 +82,12 @@ class Page:
         self.session = self.frame = None
         self.refused: Failure | None = None  # why the tab itself was stopped from going somewhere
         self.responses: dict[str, dict] = {}  # document (loader) id -> the response it came from
-        self._spawn(self._read())
+        self._spawn(self._read)
 
-    def _spawn(self, work):
+    def _spawn(self, work, *args):
         async def run():
             with suppress(RenderError, WebSocketException):  # the target or the browser has gone
-                await work
+                await work(*args)
         task = asyncio.create_task(run())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -111,9 +111,9 @@ class Page:
                     if p.get("type") == "Document" and p.get("frameId") == self.frame:
                         self.responses[p["loaderId"]] = p["response"]
                 elif m.get("method") == "Fetch.requestPaused":
-                    self._spawn(self._decide(session, p))
+                    self._spawn(self._decide, session, p)
                 elif m.get("method") == "Target.attachedToTarget" and session:  # not our own tab
-                    self._spawn(self._attached(p))
+                    self._spawn(self._attached, p)
         except WebSocketException as e:
             error = RenderError(f"browser connection failed: {type(e).__name__}")
         finally:

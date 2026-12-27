@@ -1,6 +1,7 @@
 """Scope is an inclusion rule, not a rank boost or a query hint."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -77,6 +78,7 @@ def test_filter_precedes_visible_slice_and_excerpts(tmp_path, backend):
             return rows
 
         getattr(svc, backend).search = fake
+        svc._read_named = AsyncMock(return_value=None)
         svc._attach_excerpts = attach
         try:
             res = await svc.search([QUERY], backend="auto" if backend == "keenable" else backend,
