@@ -24,10 +24,10 @@ outgoing:
 # so one engine's CAPTCHA or rate limit can't fail a query: Yahoo, Yandex, Brave, DuckDuckGo
 # d.js (`duckduckgo web`), and DuckDuckGo HTML (`duckduckgo`). The gateway allowlists exactly
 # these (SEARXNG_TEXT_ENGINES), checks each with a multi-term relevance canary and benches
-# failing ones with backoff. Verified upstreams: Yahoo (strong including site:),
-# Brave (strong including site:, needs ~2s pacing), Yandex (steady, weaker on US .gov site:), and
-# DuckDuckGo d.js (fast on general queries; skipped on site:) all pass multi-term relevance.
-# Bing answers only the first word of multi-term queries and stays off. GMX, Google and
+# failing ones with backoff. Checked on Dec 27, 2026 with 20 searches each: Yandex answered 19 well
+# (weaker on US .gov site:) and DuckDuckGo d.js 18 (skipped on site:). Yahoo answered 4: it often reads
+# only the first word, as Bing does, so it is only a standby. Brave is good but needs ~2s pacing.
+# Bing answered 6 and stays off. GMX, Google and
 # Qwant frequently CAPTCHA or deny server IPs and stay off.
 # Do not enable an engine based on HTTP status or result count alone.
 engines:

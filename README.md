@@ -70,13 +70,18 @@ Connect an MCP client to `http://127.0.0.1:8890/mcp`:
 
 For any deployment reachable beyond localhost, copy `.env.example` to `.env`, generate a random `SEARXNG_SECRET` with `openssl rand -hex 32`, and set `ALLOWED_HOSTS` to the hostnames clients will use.
 
-## Unreleased
+## What is in v0.3.0
 
 - **Ask one document directly:** `site:host/path words` with excerpts now opens that page or file and returns it first, whole when it fits. JSON records stay on one line so values keep their labels.
 - **Faster self-hosted search:** eight queries at once dropped from a median of 1.9 s to 0.7 s on recorded engine answers, and a full self-hosted answer is now `ok` instead of `degraded`.
 - **More pages open:** of 825 addresses that had failed before, 398 now read in full, up from 306. Papers a publisher refuses come from a public copy when Unpaywall lists one.
 - **Fewer Keenable credits:** near-identical requests share one upstream answer, and the keyless pool can go first (`KEENABLE_PUBLIC_FIRST`).
 - **Optional deep search:** `depth: deep` lets a model you run plan searches and order results. Experimental and off by default.
+- **Cleaner Markdown:** quotes keep their `>` marks, words after bold text keep their space, and links to another part of the same page become plain text.
+- **Steadier memory:** the app hands memory back to the system every hour.
+- **Current dependencies:** Python 3.15 and current libraries, which clears 11 published vulnerabilities in the previous lock file, four of them in `orjson` with no fix yet. Smokescreen now comes from its official v1.0.1 image, so nothing is compiled from Go source.
+
+Upgrading: run `git pull && docker compose up -d --build`. Your `.env` keeps working. Tests and local runs outside Docker now need Python 3.15.
 
 ## What is in v0.2.1
 
@@ -132,11 +137,11 @@ Diagnostic endpoints: `GET /health`, `GET /v1/stats`, `GET /v1/recent`.
 
 ## Testing and verification
 
-Run the offline tests from the repository root with `uv` and Python 3.13. Set `CHROME_TEST=1` to include real Chrome tests (requires Docker). See the [validation report](VALIDATION.md) for dated results.
+Run the offline tests from the repository root with `uv` and Python 3.15. Set `CHROME_TEST=1` to include real Chrome tests (requires Docker). See the [validation report](VALIDATION.md) for dated results.
 
 ```sh
-(cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests)
-(cd app && uv run --frozen --with pytest==9.0.3 pytest -q ../benchmarks/test_track3.py)
+(cd app && uv run --frozen pytest -q tests)
+(cd app && uv run --frozen pytest -q ../benchmarks/test_track3.py)
 ```
 
 Live end-to-end validation against a running stack (42 cases covering search, reading, extraction, SSRF/redirect/DNS-rebinding defenses, failure handling, concurrency, and MCP):

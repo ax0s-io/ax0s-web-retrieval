@@ -1,6 +1,6 @@
 """Deterministic fixture tests: the routing and failure behaviour, with no internet.
 
-    uv run --with pytest==9.0.3 pytest -q tests
+    uv run pytest -q tests
 
 A local HTTP server stands in for the internet. It is configured as the egress proxy, so every
 `http://` URL the service fetches arrives there as an absolute-form request and the real fetch

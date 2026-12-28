@@ -10,7 +10,7 @@ Contributions are welcome. Keep changes focused, deterministic, and backed by of
 
 ## Prerequisites
 
-- Python 3.13 and [`uv`](https://docs.astral.sh/uv/) for offline unit and fixture tests
+- Python 3.15 and [`uv`](https://docs.astral.sh/uv/) for offline unit and fixture tests
 - Docker and Docker Compose for live stack validation and network-jail verification
 
 ## Running tests and verification
@@ -18,8 +18,8 @@ Contributions are welcome. Keep changes focused, deterministic, and backed by of
 Run the offline unit and fixture suite (no internet required):
 
 ```sh
-cd app && uv run --frozen --with pytest==9.0.3 pytest -q tests
-CHROME_TEST=1 uv run --frozen --with pytest==9.0.3 pytest -q tests/test_chrome.py  # real Chrome in Docker; after changing its image, flags or render.py
+cd app && uv run --frozen pytest -q tests
+CHROME_TEST=1 uv run --frozen pytest -q tests/test_chrome.py  # real Chrome in Docker; after changing its image, flags or render.py
 ```
 
 Start the stack locally and run the live end-to-end suite (42 cases):
@@ -45,7 +45,7 @@ bash scripts/probe-searxng.sh
 
 1. Add or update offline tests in `app/tests/` for every behavior change or bug fix. Prefer local fixtures over live internet calls in `pytest`.
 2. If you change routing, caching, timeouts, or limits in `app/retrieval/config.py` or `app/retrieval/service.py`, update [`ROUTING.md`](ROUTING.md) in the same PR.
-3. If you touch `compose.yaml`, `smokescreen/`, or `app/retrieval/net.py` / `urls.py`, run `scripts/check-jail.sh` and the security group in `scripts/validate.py`.
+3. If you touch `compose.yaml` or `app/retrieval/net.py` / `urls.py`, run `scripts/check-jail.sh` and the security group in `scripts/validate.py`.
 4. Keep commits and PR descriptions concise: state what changed, why, how you tested it, and any trade-offs or limits.
 
 ## License

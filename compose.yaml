@@ -35,7 +35,7 @@ volumes:
 services:
   gate:
     <<: *defaults
-    image: alpine/socat:1.8.1.3@sha256:466c8a0383e16463fabdb7df01008292fb78d07da60224a46cb5d3142ce122ed
+    image: alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
     command: ["-d", "TCP-LISTEN:8000,fork,reuseaddr", "TCP:app:8000"]
     cap_drop: [ALL]
     read_only: true
@@ -83,8 +83,7 @@ services:
 
   smokescreen:
     <<: *defaults
-    build: ./smokescreen
-    image: ax0s-web-retrieval-smokescreen:v0.1.0
+    image: ghcr.io/stripe/smokescreen:v1.0.1@sha256:e62052a184ce5ef97c32b00a32583fc5376d4ca5d9ec941cf9a4566eef0556e8
     command:
       - --listen-ip=0.0.0.0
       - --listen-port=4750
@@ -101,7 +100,8 @@ services:
 
   searxng:
     <<: *defaults
-    image: searxng/searxng:2026.11.2-cccbc9e15@sha256:892ed5710603e38f9dc201e6a0b2f3f14dbdb8108edcadac30e55b165c979fb7
+    # Later images send headers that make DuckDuckGo refuse about half of all searches (searxng issue 7028).
+    image: searxng/searxng:2026.11.21-c6ee3e9fd@sha256:fc1d81d7e9d04d3c8b3e23c7162feddf5c3d6aecd32e67a56eaabcb8d8747f79
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET:-dev-only-replace-with-openssl-rand-hex-32}
       GRANIAN_BLOCKING_THREADS: "32"  # searches served at once; the image's 4 made batches queue here
@@ -119,7 +119,7 @@ services:
   model:
     <<: *defaults
     profiles: [model]
-    image: alpine/socat:1.8.1.3@sha256:466c8a0383e16463fabdb7df01008292fb78d07da60224a46cb5d3142ce122ed
+    image: alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
     command: ["UNIX-LISTEN:/model/llm.sock,fork,unlink-early,mode=666", "TCP:127.0.0.1:${MODEL_PORT:-11434}"]
     cap_drop: [ALL]
     read_only: true

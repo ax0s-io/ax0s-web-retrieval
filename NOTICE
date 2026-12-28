@@ -20,7 +20,7 @@ Container images and sidecars
 - Stripe Smokescreen (`stripe/smokescreen`)
   License: Apache License 2.0
   Source: https://github.com/stripe/smokescreen
-  Role: Built from upstream source in `smokescreen/Dockerfile` as an SSRF-safe
+  Role: Unmodified upstream container (`ghcr.io/stripe/smokescreen`) used as an SSRF-safe
   egress proxy.
 
 - alpine/socat (`alpine/socat`)

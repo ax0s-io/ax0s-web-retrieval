@@ -259,9 +259,9 @@ def _trafilatura_text(
             deduplicate=False,
         ) or "").strip()
     out = INLINE_HTML_TAG.sub("", out) if "<" in out else out
-    # Trafilatura resolves "#ref" against the bare host, so footnote and citation links lead nowhere.
-    root = re.escape("/".join(url.split("/", 3)[:3]))
-    return re.sub(rf"\[([^\[\]\n]*)\]\({root}#[^()\s]*\)", _unlinked, out) if "#" in out else out
+    # A link to another part of the same page tells an agent nothing its text doesn't.
+    page = re.escape(url.split("#", 1)[0])
+    return re.sub(rf"\[((?:\\.|[^\[\]\\\n])*)\]\({page}#[^()\s]*\)", _unlinked, out) if "#" in out else out
 
 
 def _unlinked(link: re.Match) -> str:

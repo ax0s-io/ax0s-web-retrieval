@@ -13,6 +13,7 @@ XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 _CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
 XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
+NO_ADDRESS_IMAGE = re.compile(r"!\[((?:\\.|[^\[\]\\\n])*)\]\(<?>?\)")
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)", re.I)
@@ -357,8 +358,14 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
     return _html_markdown(_page_html(tree, url))
 
 
+def html_markdown(page: str) -> str:
+    # The gateway reads titles itself. An image that lost its address keeps only its description.
+    text = html_to_markdown.convert(page, html_to_markdown.ConversionOptions(extract_metadata=False)).content
+    return NO_ADDRESS_IMAGE.sub(r"\1", text)
+
+
 def _html_markdown(page: str) -> str:
-    return _trim_leading_link_bars(BLANKS.sub("\n\n", html_to_markdown.convert(page).content).strip())
+    return _trim_leading_link_bars(BLANKS.sub("\n\n", html_markdown(page)).strip())
 
 
 def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
@@ -391,6 +398,8 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     if len(mains) > 1:
         mains = tree.xpath("//main|//*[@role='main']")
     tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
+    for a in tree.xpath("//a[substring(@href, string-length(@href)) = '#']"):
+        a.set("href", a.get("href")[:-1])
     root = mains[0] if len(mains) == 1 else tree.find("body")
     if root is None:
         root = tree

@@ -21,9 +21,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.7"
-          python-version: "3.13.13"
+          version: "0.14.0"
+          python-version: "3.15.3"
           working-directory: app
       - run: uv lock --check
       - name: Run offline tests
-        run: uv run --isolated --frozen --python 3.13.13 --with pytest==9.0.3 pytest -q tests
+        run: uv run --isolated --frozen --python 3.15.3 pytest -q tests

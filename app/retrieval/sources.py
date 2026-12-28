@@ -23,12 +23,11 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote, urlsplit
 
-import html_to_markdown
 import lxml.etree
 import lxml.html
 
 from . import public_apis
-from .content_page import page_markdown, parse_tree
+from .content_page import html_markdown, page_markdown, parse_tree
 from .net import Fetcher, FetchError, Response
 from .service_common import encodable
 from .urls import host_of
@@ -97,7 +96,7 @@ def _date(ts) -> str | None:
 
 
 def _md(html: str) -> str:
-    return html_to_markdown.convert(html or "").content.strip()
+    return html_markdown(html or "").strip()
 
 
 async def stackexchange(fetcher: Fetcher, site: str, qid: str, answers: int = 8) -> dict:

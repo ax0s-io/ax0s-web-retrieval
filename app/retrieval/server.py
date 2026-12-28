@@ -1,6 +1,7 @@
 """HTTP API (/v1/*) and MCP (/mcp) over one shared Service instance."""
 
 import asyncio
+import ctypes
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -11,8 +12,9 @@ from fastapi.responses import JSONResponse
 from fastmcp import FastMCP
 from fastmcp.utilities.lifespan import combine_lifespans
 from pydantic import BaseModel, Field
+from trafilatura.meta import reset_caches
 
-from . import config
+from . import config, content
 from .render import OLD_BROWSER
 from .response_budget import bounded
 from .service import BadRequest, Service
@@ -130,6 +132,31 @@ mcp_app = mcp.http_app(path="/mcp", stateless_http=True, json_response=True, hos
 # ---- HTTP -------------------------------------------------------------------------------------
 
 
+def reclaim_memory() -> None:
+    with content.LXML_LOCK:
+        # Trafilatura also clears htmldate and courlan caches and runs gc.collect().
+        reset_caches()
+
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return  # No glibc or no malloc_trim on this platform.
+    malloc_trim.argtypes = [ctypes.c_size_t]
+    malloc_trim(0)
+
+
+async def purge_loop(svc: Service) -> None:
+    while True:
+        await asyncio.sleep(3600)
+        for job in (svc.cache.purge, reclaim_memory):
+            try:
+                await asyncio.to_thread(job)
+            except Exception:
+                logging.getLogger("retrieval.server").exception(
+                    "Hourly maintenance failed: %s", getattr(job, "__name__", repr(job))
+                )
+
+
 @asynccontextmanager
 async def lifespan(_app):
     global svc
@@ -142,21 +169,13 @@ async def lifespan(_app):
     if settings.crawl4ai_url.strip() and not settings.browser_url:
         logging.getLogger("retrieval.server").warning(OLD_BROWSER)
 
-    async def purge_loop():
-        while True:
-            await asyncio.sleep(3600)
-            try:
-                await asyncio.to_thread(svc.cache.purge)
-            except Exception:  # a full disk must not end the loop that frees it
-                logging.getLogger("retrieval.server").exception("cache purge failed")
-
     async def warm_search():
         try:
             await svc.searxng.quality()
         except Exception:
             pass
 
-    purge_task = asyncio.create_task(purge_loop())
+    purge_task = asyncio.create_task(purge_loop(svc))
     warm_task = asyncio.create_task(warm_search())
     try:
         yield
