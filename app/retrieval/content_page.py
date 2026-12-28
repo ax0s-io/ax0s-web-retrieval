@@ -367,6 +367,31 @@ def _html_markdown(page: str) -> str:
     return _trim_leading_link_bars(BLANKS.sub("\n\n", html_markdown(page)).strip())
 
 
+IMAGE_ADDRESSES = ("src", "data-src", "data-lazy-src", "data-original", "srcset", "data-srcset")
+SRCSET_SIZE = re.compile(r"^[\d.]+[wxh](?:,+|$)")
+
+
+def _settle_images(tree: lxml.html.HtmlElement) -> None:
+    """Give each image one address in src, so it resolves like any link, or leave only its description."""
+    for img in tree.xpath("//img"):
+        for name in IMAGE_ADDRESSES:
+            value = img.get(name) or ""
+            # A srcset lists addresses with sizes, usually the largest last.
+            found = [SRCSET_SIZE.sub("", part).strip(",") for part in value.split()] if "srcset" in name else [value.strip()]
+            found = [address for address in found if address and not address[:5].lower() == "data:"]
+            if found:
+                break
+        alt, title = img.get("alt"), img.get("title")
+        img.attrib.clear()
+        if found:
+            img.set("src", found[-1])
+            for name, text in (("alt", alt), ("title", title)):
+                if text:
+                    img.set(name, NOT_XML.sub("", text))
+        else:  # renaming is linear, while drop_tree() copies the growing text of its neighbors
+            img.tag, img.text = "span", NOT_XML.sub("", alt or "")
+
+
 def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     """The page's content region as HTML, without navigation and other chrome. Changes `tree`."""
     _restore_math(tree, page=True)
@@ -396,8 +421,7 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
         hdr.drop_tree()
     if len(mains) > 1:
         mains = tree.xpath("//main|//*[@role='main']")
-    for src in tree.xpath("//img/@src[normalize-space(.) = '']"):
-        del src.getparent().attrib["src"]  # it would become the page's own address
+    _settle_images(tree)
     tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
     for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
         a.set("href", a.get("href")[:-1])
@@ -409,12 +433,6 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     # written into an address as data: is only thousands of characters of base64.
     for value in root.xpath(".//@*[contains(., '<!--') or starts-with(normalize-space(.), 'data:')]"):
         del value.getparent().attrib[value.attrname]
-    # The converter reads src, srcset and lazy-loading attributes. Without any, only the description
-    # says something. Renaming is linear: drop_tree() copies the growing text of its neighbors.
-    for img in root.xpath(".//img[not(@*[contains(name(), 'src') or contains(name(), 'original')])]"):
-        alt = NOT_XML.sub("", img.get("alt") or "")
-        img.attrib.clear()
-        img.tag, img.text = "span", alt
     return lxml.html.tostring(root, encoding="unicode")
 
 
