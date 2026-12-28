@@ -179,14 +179,6 @@ def test_strange_attributes_neither_stall_nor_fail_the_page():
     assert "two" in content.page_markdown("<html><body><main><div {foo}='&#1;'>two</div></main></body></html>", "https://example.org/")
 
 
-@pytest.mark.parametrize("pixel", ["", "<img src='/pixel.gif' width='1' height='1'>", "<img src='data:image/gif;base64,AA' alt=''>"])
-@pytest.mark.parametrize("heading", ["", "<h1>Reports</h1>"])
-def test_a_short_directory_keeps_its_links(heading, pixel):
-    links = "".join(f"<li><a href='/r{i}'>Report number {i}</a></li>" for i in range(5))
-    for body in (f"{heading}<ul>{links}</ul>{pixel}", f"{pixel}{heading}<ul>{links}</ul>"):
-        assert content.page_markdown(f"<html><body>{body}</body></html>", "https://example.org/").count("example.org/r") == 5
-
-
 def test_a_menu_in_main_does_not_replace_an_article_outside_it():
     story = "The council approved the new budget on Tuesday after a long debate about roads and schools. " * 4
     links = "".join(f"<li><a href='/c{i}'>Category number {i}</a></li>" for i in range(12))

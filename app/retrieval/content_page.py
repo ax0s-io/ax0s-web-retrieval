@@ -189,7 +189,7 @@ def extract_meta(tree: lxml.html.HtmlElement, url: str) -> dict:
     }
 
 
-def _trim_edge_nav(root: lxml.html.HtmlElement, scripted: bool = True) -> None:
+def _trim_edge_nav(root: lxml.html.HtmlElement) -> None:
     """Drop pure link-list navigation bars at the top of a page and copyright/link footers at the
     bottom when they sit wholly outside the main content anchors. Leaves hub/list pages intact."""
     block_tags = frozenset(("ul", "ol", "menu", "nav", "div", "p", "section", "aside", "footer", "table", "dl"))
@@ -235,19 +235,6 @@ def _trim_edge_nav(root: lxml.html.HtmlElement, scripted: bool = True) -> None:
         )
         if is_nav or is_copy:
             doomed.append(el)
-    # Without scripts, links around almost nothing else are the page: a short directory. A scripted page
-    # has to come out thin instead, so that its content is recovered from its data or a browser.
-    if doomed and not scripted:
-        page = root.getroottree().find("body")  # an article can sit outside the chosen region
-        page = root if page is None else page
-        gone, left = set(doomed), len("".join(page.text_content().split()))
-        walk = lxml.etree.iterwalk(page, events=("start",))
-        for _, el in walk:
-            if el in gone:
-                left -= len("".join(el.text_content().split()))
-                walk.skip_subtree()
-        if left < 200:
-            return
     for el in doomed:
         if el.getparent() is not None:
             el.drop_tree()
@@ -427,7 +414,6 @@ def _settle_images(tree: lxml.html.HtmlElement) -> None:
 
 def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     """The page's content region as HTML, without navigation and other chrome. Changes `tree`."""
-    scripted = tree.find(".//script") is not None
     _restore_math(tree, page=True)
     # Preserve content headers (<article><header><h1>...) before dropping page-chrome <header>s.
     for hdr in tree.xpath("//article//header | //main//header | //*[@role='main']//header"):
@@ -458,7 +444,7 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     root = mains[0] if len(mains) == 1 else tree.find("body")
     if root is None:
         root = tree
-    _trim_edge_nav(root, scripted)
+    _trim_edge_nav(root)
     _settle_images(tree)  # after the trim, which spares blocks that hold images
     tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
     for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
