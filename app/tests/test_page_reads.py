@@ -179,6 +179,14 @@ def test_strange_attributes_neither_stall_nor_fail_the_page():
     assert "two" in content.page_markdown("<html><body><main><div {foo}='&#1;'>two</div></main></body></html>", "https://example.org/")
 
 
+@pytest.mark.parametrize("pixel", ["", "<img src='/pixel.gif' width='1' height='1'>", "<img src='data:image/gif;base64,AA' alt=''>"])
+@pytest.mark.parametrize("heading", ["", "<h1>Reports</h1>"])
+def test_a_short_directory_keeps_its_links(heading, pixel):
+    links = "".join(f"<li><a href='/r{i}'>Report number {i}</a></li>" for i in range(5))
+    for body in (f"{heading}<ul>{links}</ul>{pixel}", f"{pixel}{heading}<ul>{links}</ul>"):
+        assert content.page_markdown(f"<html><body>{body}</body></html>", "https://example.org/").count("example.org/r") == 5
+
+
 def test_a_list_of_linked_logos_keeps_its_names():
     logos = "".join(f"<li><a href='/{name}'><img src='data:image/png;base64,AAAA' alt='{name}'></a></li>" for name in ("Acme", "Globex", "Initech"))
     text = content.page_markdown(f"<html><body><main><h1>Our partners</h1><ul>{logos}</ul></main></body></html>", "https://example.org/a")

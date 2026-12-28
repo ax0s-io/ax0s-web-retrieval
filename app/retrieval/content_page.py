@@ -235,6 +235,11 @@ def _trim_edge_nav(root: lxml.html.HtmlElement) -> None:
         )
         if is_nav or is_copy:
             doomed.append(el)
+    gone = set(doomed)
+    left = len("".join(root.text_content().split())) - sum(
+        len("".join(el.text_content().split())) for el in doomed if gone.isdisjoint(el.iterancestors()))
+    if left < 200:  # the links are the page: a short directory, not a bar around something else
+        return
     for el in doomed:
         if el.getparent() is not None:
             el.drop_tree()
