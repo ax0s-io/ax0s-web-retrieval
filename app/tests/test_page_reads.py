@@ -146,11 +146,19 @@ def test_lazy_images_keep_their_address_and_many_images_stay_cheap():
     for address in ("data-src='x.png'", "src='' data-src='x.png'", "srcset='w.png 1x,x.png 2x'", "src='DATA:image/gif;base64,AA' data-original='x.png'",
                     "srcset='x.png 1x, data:image/png;base64,AAAA 2x'", "srcset='data:image/png;base64,AAAA 1x, x.png 2x'"):
         assert "![chart](https://cdn.example.org/i/x.png)" in page(f"<base href='https://cdn.example.org/i/'><img {address} alt='chart'>")
+    assert "![chart](https://example.org/x.png)" in page("<img src='&#x01;' data-src='&#xffff;x&#x0b;.png' alt='chart'>")
     assert "See chart here" in page("<img srcset='' data-original-width='200' alt='chart'>")
     assert "See abcdef here" in page("<img src='' alt='abc&#x0b;def&#xffff;'>")
     started = time.perf_counter()
     page("<img alt='some picture'>" * 60_000)
     assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("bad", ["&#x01;", "&#1", "&#0000011;", "&#xD800;", "&#xffff;", "\uffff", "&#" + "9" * 5000 + ";"])
+def test_a_character_xml_forbids_does_not_fail_the_page(bad):
+    page = f"<html><body><main><p>See <a href='/x{bad}'>one</a>, <a href='/y{bad}#'>two</a> &#8212; &#x41;&#10;ok.</p></main></body></html>"
+    text = content.page_markdown(page, "https://example.org/a")
+    assert "[one](https://example.org/x)" in text and "[two](https://example.org/y)" in text and "\u2014 A\nok." in text
 
 
 def test_offset_never_hides_text_from_an_objective(svc):

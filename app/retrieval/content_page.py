@@ -12,7 +12,7 @@ from .content_formats import BLANKS, _is_prose_block, decode_html
 XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 _CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
 XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
-NOT_XML = re.compile(f"[{''.join(_CONTROLS)}\ud800-\udfff\ufffe\uffff]")
+CHAR_REF = re.compile(r"&#(?:x([0-9a-f]+)|([0-9]+));?", re.I)
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
@@ -53,11 +53,21 @@ CHROME_TOKEN_RE = re.compile(
 )
 
 
+def _xml_safe_ref(ref: re.Match) -> str:
+    """lxml refuses to write these characters back, so one "&#1;" in a link would fail the whole page."""
+    digits = (ref[1] or ref[2]).lstrip("0")
+    code = int(digits or "0", 16 if ref[1] else 10) if len(digits) < 8 else 0
+    return "" if code < 32 and code not in (9, 10, 13) or 0xD800 <= code < 0xE000 or code in (0xFFFE, 0xFFFF) else ref[0]
+
+
 def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
     cleaned = XML_DECLARATION.sub("", decode_html(html), count=1)
     # str membership uses native character searches, faster than a regex scan on clean HTML.
     if any(ch in cleaned for ch in _CONTROLS):
         cleaned = XML_CTRL.sub("", cleaned)
+    cleaned = cleaned.replace("\ufffe", "").replace("\uffff", "")
+    if "&#" in cleaned:
+        cleaned = CHAR_REF.sub(_xml_safe_ref, cleaned)
     try:
         return lxml.html.fromstring(
             cleaned,
@@ -378,7 +388,7 @@ def _settle_images(tree: lxml.html.HtmlElement) -> None:
             value = img.get(name) or ""
             # A srcset lists addresses with sizes, usually the largest last.
             found = [SRCSET_SIZE.sub("", part).strip(",") for part in value.split()] if "srcset" in name else [value.strip()]
-            found = [address for address in found if address and not address[:5].lower() == "data:"]
+            found = [address for address in found if address and address[:5].lower() != "data:" and "<!--" not in address]
             if found:
                 break
         alt, title = img.get("alt"), img.get("title")
@@ -387,9 +397,9 @@ def _settle_images(tree: lxml.html.HtmlElement) -> None:
             img.set("src", found[-1])
             for name, text in (("alt", alt), ("title", title)):
                 if text:
-                    img.set(name, NOT_XML.sub("", text))
+                    img.set(name, text)
         else:  # renaming is linear, while drop_tree() copies the growing text of its neighbors
-            img.tag, img.text = "span", NOT_XML.sub("", alt or "")
+            img.tag, img.text = "span", alt or ""
 
 
 def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
