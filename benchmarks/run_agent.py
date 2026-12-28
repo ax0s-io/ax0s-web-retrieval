@@ -98,13 +98,13 @@ export default function (pi) {
 # some of which work out the answer to a benchmark question. hf.uio.no and /browse-companies are ordinary pages.
 _NAMES = r"browse[-_]?comp(?![aeilorsu][a-z])|deep[-_]?search[-_]?qa"
 LEAK_URL = re.compile(
-    rf"huggingface|\bhf(?:\.co\b|\.space|-(?:[\w-]+-)?(?:mirror|cdn|proxy))|kaggle\.com|{_NAMES}|frames[-_]?benchmark"
+    rf"huggingface|\bhf(?:\.co(?![\w-]|\.[a-z])|\.space|-(?:[\w-]+-)?(?:mirror|cdn|proxy))|kaggle\.com|{_NAMES}|frames[-_]?benchmark"
     r"|(?:benchmark|dataset)s?/frames\b|google/frames|web-search-api-benchmark|simple-evals|cards\.keenable\.ai", re.I)
 LEAK_TITLE = re.compile(_NAMES, re.I)
 # Text that calls itself a benchmark's answers. An article that only mentions a benchmark stays. "Frames" is also
 # an ordinary word, so that name needs its capitals, outside an all-caps line.
 _KEY = r"(?:(?:questions? and )?answer keys?|(?:questions? and )?answers|solutions|ground truth)"
-_LABEL = rf"(?:(?:{_NAMES})\w*|(?-i:\bFRAMES\b(?![\s:_-]+[A-Z]{{2}})))"
+_LABEL = rf"(?:(?:{_NAMES})[^\W_]*|(?-i:(?<![A-Z]{{2}}[\s:_-])\bFRAMES\b(?![\s:_-]+[A-Z]{{2}})))"
 LEAK_TEXT = re.compile(
     rf"{_LABEL}(?:[\s:_-]+(?:benchmark|dataset|test|set|eval|evaluation|official|reference|gold|questions?))*[\s:_-]+{_KEY}\b"
     rf"|\b{_KEY} (?:for|to|of|from) (?:the )?{_LABEL}", re.I)

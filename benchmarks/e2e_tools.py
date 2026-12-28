@@ -35,7 +35,7 @@ class Stop(Exception):
 
 # Dataset hosts and their mirrors, anywhere in an address, so archive, proxy and redirect links are caught too.
 LEAK_HOST = re.compile(
-    r"huggingface|\bhf(?:\.co\b|\.space|-(?:[\w-]+-)?(?:mirror|cdn|proxy))|kaggle\.com|artificialanalysis\.ai|openaipublic\.blob|cards\.keenable\.ai|littlesongxx|seerbyseai", re.IGNORECASE)
+    r"huggingface|\bhf(?:\.co(?![\w-]|\.[a-z])|\.space|-(?:[\w-]+-)?(?:mirror|cdn|proxy))|kaggle\.com|artificialanalysis\.ai|openaipublic\.blob|cards\.keenable\.ai|littlesongxx|seerbyseai", re.IGNORECASE)
 # The benchmarks' names. A page that only links to a dataset host is not a leak, and dropping it would punish the
 # reader that keeps links.
 LEAK_NAME = re.compile(

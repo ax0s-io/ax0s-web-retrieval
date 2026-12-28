@@ -357,6 +357,10 @@ def test_sharp_s_is_its_own_host_as_in_browsers():
     assert normalize("https://straße.example.org/a") == "https://xn--strae-oqa.example.org/a"
     assert normalize("https://münchen.example.org/a") == "https://xn--mnchen-3ya.example.org/a"
     assert normalize("https://my_shop.i❤.example/a") == "https://my_shop.xn--i-7iq.example/a"
+    assert normalize("http://example.org\u3002/") == "http://example.org/"
+    for private in ("localhost.\u200b", "127.0.0.1\u3002", "a.ts.net\uff0e", "xn--ü.example.org"):
+        with pytest.raises(URLRejected):
+            normalize(f"http://{private}/")
     for wide in "＼％\u3000":  # these become a backslash, % and a space
         with pytest.raises(URLRejected):
             normalize(f"https://other.example{wide}.example.org/a")

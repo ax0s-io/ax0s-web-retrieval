@@ -32,8 +32,12 @@ def ascii_host(host: str) -> str:
         host = idna.uts46_remap(host, std3_rules=False, transitional=False)
         if NOT_IN_HOST.search(host):
             raise UnicodeError("character not allowed in a host name")
-        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in host.split("."))
-    return host.encode("idna").decode()  # checks the length of each label
+        labels = host.split(".")
+        if any(x.startswith("xn--") and not x.isascii() for x in labels):
+            raise UnicodeError("half-encoded label")
+        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in labels)
+    # The codec checks the length of each label. Mapping can leave a final dot, which check_host would not expect.
+    return host.encode("idna").decode().rstrip(".")
 
 
 def normalize(url: str, *, redirect: bool = False) -> str:

@@ -43,6 +43,12 @@ def test_a_search_page_on_the_requested_site_is_not_spam(host, site, spam):
     assert is_query_echo_spam(f"https://{host}/search/roman", "Roman", f"site:{site} roman") is spam
 
 
+@pytest.mark.parametrize("site", ["bücher.example", "xn--bcher-kva.example"])
+def test_international_site_ranks_first_among_several(site):
+    rows = [result(f"https://{h}/page", "Roman", "Roman", "searxng", ["yandex"], None) for h in ("other.example", "bücher.example")]
+    assert merge_rrf(rows, query=f"site:{site} OR site:third.example roman")[0]["source"] == "xn--bcher-kva.example"
+
+
 @pytest.mark.parametrize("query", [
     "-site:example.org/news test", "site:a.org/x OR site:b.org/y", '"site:a.org/x" tips',
     "site:example.org/a site:example.org/b", "site:example.org/x OR general",

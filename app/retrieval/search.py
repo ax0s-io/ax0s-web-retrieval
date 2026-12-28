@@ -113,6 +113,17 @@ def scoped(rows: list[dict], scope: SiteScope | None) -> list[dict]:
     return [r for r in rows if scope.matches(r.get("url") or r.get("canonical_url") or "")]
 
 
+def _site_hosts(query: str) -> list[str]:
+    """Every host after a site: in the query, as result addresses spell it."""
+    hosts = []
+    for m in SITE_EXTRACT_RE.finditer(query or ""):
+        try:
+            hosts.append(_scope_host(m.group(1).split("/", 1)[0].strip(")\"'.,;").lower()))
+        except UnicodeError:
+            continue
+    return [h for h in hosts if h]
+
+
 def is_query_echo_spam(url: str, title: str, query: str) -> bool:
     """Detect SEO query-echo and synthetic search-result pages that parrot search queries
     in their URLs/titles without holding primary content."""
@@ -128,13 +139,7 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
         return True
     if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
         return True
-    site_hosts = []
-    for m in SITE_EXTRACT_RE.finditer(query or ""):
-        try:
-            site_hosts.append(_scope_host(m.group(1).split("/", 1)[0].strip(")\"'.,;").lower()))
-        except UnicodeError:
-            continue
-    site_hosts = [h for h in site_hosts if h]
+    site_hosts = _site_hosts(query)
     site_ok = any(host == sh or host.endswith("." + sh) for sh in site_hosts)
     try:
         qs = urlsplit(low).query
@@ -375,7 +380,7 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
             q_is_latin = bool(alpha_q) and sum(1 for ch in alpha_q if ord(ch) < 0x0250) / len(alpha_q) >= 0.85
             want_recent = bool(RECENCY_QUERY.search(rank_text))
             quoted_phrases = [p.lower().strip() for p in QUOTED_PHRASE_RE.findall(query or rank_text) if len(p.strip()) >= 3]
-            site_hosts = [m.group(1).lower().split("/", 1)[0].removeprefix("www.") for m in SITE_EXTRACT_RE.finditer(query or "")]
+            site_hosts = _site_hosts(query)
             for canon, row in merged.items():
                 title_raw = row.get("title") or ""
                 title_l = title_raw.lower()
