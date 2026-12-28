@@ -12,6 +12,7 @@ from .content_formats import BLANKS, _is_prose_block, decode_html
 XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 _CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
 XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
+NOT_XML = re.compile(f"[{''.join(_CONTROLS)}\ud800-\udfff\ufffe\uffff]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
@@ -395,6 +396,8 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
         hdr.drop_tree()
     if len(mains) > 1:
         mains = tree.xpath("//main|//*[@role='main']")
+    for src in tree.xpath("//img/@src[normalize-space(.) = '']"):
+        del src.getparent().attrib["src"]  # it would become the page's own address
     tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
     for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
         a.set("href", a.get("href")[:-1])
@@ -406,9 +409,12 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     # written into an address as data: is only thousands of characters of base64.
     for value in root.xpath(".//@*[contains(., '<!--') or starts-with(normalize-space(.), 'data:')]"):
         del value.getparent().attrib[value.attrname]
-    for img in root.xpath(".//img[not(normalize-space(@src))]"):  # only its description says anything
-        img.tail = (img.get("alt") or "") + (img.tail or "")
-        img.drop_tree()
+    # The converter reads src, srcset and lazy-loading attributes. Without any, only the description
+    # says something. Renaming is linear: drop_tree() copies the growing text of its neighbors.
+    for img in root.xpath(".//img[not(@*[contains(name(), 'src') or contains(name(), 'original')])]"):
+        alt = NOT_XML.sub("", img.get("alt") or "")
+        img.attrib.clear()
+        img.tag, img.text = "span", alt
     return lxml.html.tostring(root, encoding="unicode")
 
 

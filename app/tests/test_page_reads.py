@@ -139,6 +139,18 @@ def test_images_without_an_address_leave_their_description_and_code_alone():
     assert "By the [old] logous, see [C](https://example.org/lang#C#) or [top](https://example.org/a)." in page and code in page
 
 
+def test_lazy_images_keep_their_address_and_many_images_stay_cheap():
+    def page(images):
+        return content.page_markdown(f"<html><body><main><p>See {images} here</p></main></body></html>", "https://example.org/a")
+
+    for address in ("data-src='/x.png'", "src='' data-src='/x.png'", "srcset='/x.png 1x'", "src='data:image/gif;base64,AA' data-original='/x.png'"):
+        assert "![chart](/x.png)" in page(f"<img {address} alt='chart'>")
+    assert "See abcdef here" in page("<img src='' alt='abc&#x0b;def&#xffff;'>")
+    started = time.perf_counter()
+    page("<img alt='some picture'>" * 60_000)
+    assert time.perf_counter() - started < 5
+
+
 def test_offset_never_hides_text_from_an_objective(svc):
     serve(svc, {URL: ("text/html", f"<html><body><article><h1>Festival</h1>{PROSE}</article></body></html>")})
     page = read(svc, objective="Which edition of the festival came sixth?", offset=8000, max_chars=8000)

@@ -59,7 +59,7 @@ wheels = [
 
 [[package]]
 name = "ax0s-web-retrieval"
-version = "0.3.0"
+version = "0.3.1"
 source = { virtual = "." }
 dependencies = [
     { name = "certifi" },
