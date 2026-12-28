@@ -187,6 +187,12 @@ def test_a_short_directory_keeps_its_links(heading, pixel):
         assert content.page_markdown(f"<html><body>{body}</body></html>", "https://example.org/").count("example.org/r") == 5
 
 
+def test_an_app_shell_still_reads_as_thin():
+    links = "".join(f"<li><a href='/r{i}'>Report number {i}</a></li>" for i in range(5))
+    page = f"<html><body><ul>{links}</ul><h1>News</h1><div id='app'></div><script src='/app.js'></script></body></html>"
+    assert content.page_markdown(page, "https://example.org/") == "# News"
+
+
 def test_a_list_of_linked_logos_keeps_its_names():
     logos = "".join(f"<li><a href='/{name}'><img src='data:image/png;base64,AAAA' alt='{name}'></a></li>" for name in ("Acme", "Globex", "Initech"))
     text = content.page_markdown(f"<html><body><main><h1>Our partners</h1><ul>{logos}</ul></main></body></html>", "https://example.org/a")
