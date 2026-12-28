@@ -119,7 +119,11 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
     low = (url or "").lower()
     if not low:
         return False
-    host = host_of(low).removeprefix("www.")
+    written = host_of(low).removeprefix("www.")
+    try:
+        host = _scope_host(written)  # engines return either spelling of an international name
+    except UnicodeError:
+        host = written
     if host in SPAM_HOSTS:
         return True
     if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
@@ -136,7 +140,7 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
         qs = urlsplit(low).query
     except ValueError:
         qs = ""
-    if not (site_ok or (host and host in (query or "").lower())):
+    if not (site_ok or any(h and h in (query or "").lower() for h in (host, written))):
         if SPAM_PATH_RE.search(low):
             return True
         # Catalogs also use s/q for item IDs. Match decoded words, not just a key.

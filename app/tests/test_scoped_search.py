@@ -37,9 +37,10 @@ def test_scope_boundaries(target, url, expected):
     assert SiteScope.parse(f"one SITE:{target} two").matches(url) is expected
 
 
+@pytest.mark.parametrize("host", ["xn--bcher-kva.example", "bücher.example", "shop.bücher.example"])
 @pytest.mark.parametrize(("site", "spam"), [("bücher.example", False), ("xn--bcher-kva.example", False), ("other.example", True)])
-def test_a_search_page_on_the_requested_site_is_not_spam(site, spam):
-    assert is_query_echo_spam("https://xn--bcher-kva.example/search/roman", "Roman", f"site:{site} roman") is spam
+def test_a_search_page_on_the_requested_site_is_not_spam(host, site, spam):
+    assert is_query_echo_spam(f"https://{host}/search/roman", "Roman", f"site:{site} roman") is spam
 
 
 @pytest.mark.parametrize("query", [

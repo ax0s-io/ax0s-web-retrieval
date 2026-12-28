@@ -16,6 +16,8 @@ TRACKING = re.compile(
     r"^(utm_[a-z_]+|gclid|dclid|fbclid|msclkid|yclid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref_src|si)$",
     re.I,
 )
+# Never part of a host name. Wide forms such as ＼ turn into these, and "a.com\.b.org" is a.com to some clients.
+NOT_IN_HOST = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
 BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
@@ -27,8 +29,10 @@ def ascii_host(host: str) -> str:
     """The name to look up, as browsers derive it (UTS #46, nontransitional). Python's own codec is IDNA 2003,
     which turns straße.de into strasse.de, a different site. Raises UnicodeError."""
     if not host.isascii():
-        labels = idna.uts46_remap(host, std3_rules=False, transitional=False).split(".")
-        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in labels)
+        host = idna.uts46_remap(host, std3_rules=False, transitional=False)
+        if NOT_IN_HOST.search(host):
+            raise UnicodeError("character not allowed in a host name")
+        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in host.split("."))
     return host.encode("idna").decode()  # checks the length of each label
 
 

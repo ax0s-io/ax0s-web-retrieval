@@ -13,7 +13,7 @@ from retrieval.response_budget import bounded
 from retrieval.search import SearXNG, result
 from retrieval.service import BadRequest, Service, _excluded_source
 from retrieval.service_common import SourcePolicy
-from retrieval.urls import normalize
+from retrieval.urls import URLRejected, normalize
 
 
 def make(tmp_path, keyed=False):
@@ -357,6 +357,10 @@ def test_sharp_s_is_its_own_host_as_in_browsers():
     assert normalize("https://straße.example.org/a") == "https://xn--strae-oqa.example.org/a"
     assert normalize("https://münchen.example.org/a") == "https://xn--mnchen-3ya.example.org/a"
     assert normalize("https://my_shop.i❤.example/a") == "https://my_shop.xn--i-7iq.example/a"
+    for wide in "＼％\u3000":  # these become a backslash, % and a space
+        with pytest.raises(URLRejected):
+            normalize(f"https://other.example{wide}.example.org/a")
+        assert _excluded_source({"url": f"https://other.example{wide}.example.org/a"}, SourcePolicy(allow=("example.org",)))
 
 
 def test_multiple_domains_use_the_operator_every_site_engine_accepts():
