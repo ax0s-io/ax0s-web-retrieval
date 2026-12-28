@@ -2,6 +2,7 @@
 
 import json
 import re
+from contextlib import suppress
 from datetime import datetime, timezone
 
 import html_to_markdown
@@ -61,9 +62,12 @@ def _drop_forbidden(tree: lxml.html.HtmlElement) -> None:
             el.text = NOT_XML.sub("", el.text)
         if el.tail and NOT_XML.search(el.tail):
             el.tail = NOT_XML.sub("", el.tail)
+        if len(el.attrib) > 1000:  # only hostile markup has this many, and items() takes quadratic time
+            el.attrib.clear()
         for name, value in el.items():
             if NOT_XML.search(value):
-                el.set(name, NOT_XML.sub("", value))
+                with suppress(ValueError):  # a name lxml can't write is never one we rewrite
+                    el.set(name, NOT_XML.sub("", value))
 
 
 def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from retrieval import content, sources
+from retrieval import content, content_page, sources
 from retrieval.config import Settings
 from retrieval.net import Response
 from retrieval.service import Service
@@ -167,6 +167,16 @@ def test_dropping_forbidden_characters_changes_nothing_around_them():
     text = content.page_markdown(page, "https://example.org/")
     assert "](https://example.org/x.png)" in text and "](https://example.org/y.png)" in text
     assert "foo&#2&view" in content.parse_tree(page).find(".//script").text
+
+
+def test_strange_attributes_neither_stall_nor_fail_the_page():
+    tree = content.parse_tree("<div><p>one</p></div>")
+    for i in range(30_000):
+        tree.attrib[f"a{i}"] = "x"
+    started = time.perf_counter()
+    content_page._drop_forbidden(tree)
+    assert time.perf_counter() - started < 0.5
+    assert "two" in content.page_markdown("<html><body><main><div {foo}='&#1;'>two</div></main></body></html>", "https://example.org/")
 
 
 def test_a_list_of_linked_logos_keeps_its_names():
