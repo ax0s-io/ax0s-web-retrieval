@@ -362,7 +362,7 @@ def test_sharp_s_is_its_own_host_as_in_browsers():
     for private in ("localhost.\u200b", "127.0.0.1\u3002", "a.ts.net\uff0e", "xn--ü.example.org"):
         with pytest.raises(URLRejected):
             normalize(f"http://{private}/")
-    for bad in "＼％\u3000\\% ":
+    for bad in "＼％\u3000\\% ／？＃＠：":
         with pytest.raises(URLRejected):
             normalize(f"https://other.example{bad}.example.org/a")
         assert _excluded_source({"url": f"https://other.example{bad}.example.org/a"}, SourcePolicy(allow=("example.org",)))

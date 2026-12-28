@@ -17,7 +17,7 @@ TRACKING = re.compile(
     re.I,
 )
 # Never part of a host name, though urlsplit lets them through. Browsers read "a.com\.b.org" as a.com, and wide
-# forms such as ＼ map to these.
+# forms such as ＼ map to these. urlsplit already refuses the wide forms of / ? # @ and :
 NOT_IN_HOST = re.compile(r"[\x00-\x20\x7f%<>\[\\\]^|]")
 BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
