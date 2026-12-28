@@ -44,7 +44,7 @@ def test_site_query_skips_ddg_web_and_hedges_on_empty_primary():
             seen.append((q, tuple(engines)))
             if q in ("python asyncio semaphore", "kubernetes pod disruption budget"):
                 return httpx.Response(200, json={
-                    "results": [r for e in engines for r in _rows(e, [f"https://{e}.example/{i}" for i in range(3)], q, q)],
+                    "results": [r for e in engines for r in _rows(e, [f"https://{e.replace(' ', '-')}.example/{i}" for i in range(3)], q, q)],
                     "unresponsive_engines": [],
                 })
             # Primary pair returns empty for the site: query; hedge pair answers.
@@ -186,7 +186,7 @@ def test_soft_error_tolerates_single_glitch_before_benching():
             q = request.url.params["q"]
             if q in ("python asyncio semaphore", "kubernetes pod disruption budget"):
                 return httpx.Response(200, json={
-                    "results": [r for e in engines for r in _rows(e, [f"https://{e}.example/{i}" for i in range(3)], q, q)],
+                    "results": [r for e in engines for r in _rows(e, [f"https://{e.replace(' ', '-')}.example/{i}" for i in range(3)], q, q)],
                     "unresponsive_engines": [],
                 })
             n += 1
@@ -220,7 +220,7 @@ def test_background_canary_refresh_does_not_block_live_search():
             elif q not in ("python asyncio semaphore", "kubernetes pod disruption budget"):
                 real_calls.append(q)
             return httpx.Response(200, json={
-                "results": [r for e in engines for r in _rows(e, [f"https://{e}.example/{i}" for i in range(3)], q, q)],
+                "results": [r for e in engines for r in _rows(e, [f"https://{e.replace(' ', '-')}.example/{i}" for i in range(3)], q, q)],
                 "unresponsive_engines": [],
             })
 

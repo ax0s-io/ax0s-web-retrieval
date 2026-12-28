@@ -358,13 +358,14 @@ def test_sharp_s_is_its_own_host_as_in_browsers():
     assert normalize("https://münchen.example.org/a") == "https://xn--mnchen-3ya.example.org/a"
     assert normalize("https://my_shop.i❤.example/a") == "https://my_shop.xn--i-7iq.example/a"
     assert normalize("http://example.org\u3002/") == "http://example.org/"
+    assert normalize("http://[2606:4700::1]/") == "http://[2606:4700::1]/"
     for private in ("localhost.\u200b", "127.0.0.1\u3002", "a.ts.net\uff0e", "xn--ü.example.org"):
         with pytest.raises(URLRejected):
             normalize(f"http://{private}/")
-    for wide in "＼％\u3000":  # these become a backslash, % and a space
+    for bad in "＼％\u3000\\% ":
         with pytest.raises(URLRejected):
-            normalize(f"https://other.example{wide}.example.org/a")
-        assert _excluded_source({"url": f"https://other.example{wide}.example.org/a"}, SourcePolicy(allow=("example.org",)))
+            normalize(f"https://other.example{bad}.example.org/a")
+        assert _excluded_source({"url": f"https://other.example{bad}.example.org/a"}, SourcePolicy(allow=("example.org",)))
 
 
 def test_multiple_domains_use_the_operator_every_site_engine_accepts():

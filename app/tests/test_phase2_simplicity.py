@@ -344,7 +344,7 @@ def test_a_burst_shares_the_engines_and_drops_what_it_did_not_send():
         for engine in client.engines:
             client._judge(engine, {"ok": True})
         client._run_engines = lambda q, engines, **kw: asyncio.sleep(0, (
-            [search.result(f"https://{engines[0]}.example/{i}", q, "", "searxng", engines, None) for i in range(8)], []))
+            [search.result(f"https://{engines[0].replace(' ', '-')}.example/{i}", q, "", "searxng", engines, None) for i in range(8)], []))
         opts = {"news": False, "time_range": None, "language": None}
 
         def engines(found):

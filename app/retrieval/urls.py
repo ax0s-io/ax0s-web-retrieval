@@ -16,8 +16,9 @@ TRACKING = re.compile(
     r"^(utm_[a-z_]+|gclid|dclid|fbclid|msclkid|yclid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref_src|si)$",
     re.I,
 )
-# Never part of a host name. Wide forms such as ＼ turn into these, and "a.com\.b.org" is a.com to some clients.
-NOT_IN_HOST = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+# Never part of a host name, though urlsplit lets them through. Browsers read "a.com\.b.org" as a.com, and wide
+# forms such as ＼ map to these.
+NOT_IN_HOST = re.compile(r"[\x00-\x20\x7f%<>\[\\\]^|]")
 BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
@@ -29,13 +30,12 @@ def ascii_host(host: str) -> str:
     """The name to look up, as browsers derive it (UTS #46, nontransitional). Python's own codec is IDNA 2003,
     which turns straße.de into strasse.de, a different site. Raises UnicodeError."""
     if not host.isascii():
-        host = idna.uts46_remap(host, std3_rules=False, transitional=False)
-        if NOT_IN_HOST.search(host):
-            raise UnicodeError("character not allowed in a host name")
-        labels = host.split(".")
+        labels = idna.uts46_remap(host, std3_rules=False, transitional=False).split(".")
         if any(x.startswith("xn--") and not x.isascii() for x in labels):
             raise UnicodeError("half-encoded label")
         host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in labels)
+    if NOT_IN_HOST.search(host):
+        raise UnicodeError("character not allowed in a host name")
     # The codec checks the length of each label. Mapping can leave a final dot, which check_host would not expect.
     return host.encode("idna").decode().rstrip(".")
 
