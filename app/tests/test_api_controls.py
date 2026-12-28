@@ -13,6 +13,7 @@ from retrieval.response_budget import bounded
 from retrieval.search import SearXNG, result
 from retrieval.service import BadRequest, Service, _excluded_source
 from retrieval.service_common import SourcePolicy
+from retrieval.urls import normalize
 
 
 def make(tmp_path, keyed=False):
@@ -346,6 +347,16 @@ def test_exclusion_overrides_inclusion_for_international_hosts(spelling):
         assert _excluded_source({"url": f"https://{host}/a"}, policy.domains)
         assert _excluded_source({"url": f"https://{host}/a"}, policy.deny)
     assert not _excluded_source({"url": "https://xn--mnchen-3ya.de/a"}, policy.domains)
+
+
+def test_sharp_s_is_its_own_host_as_in_browsers():
+    policy = SourcePolicy.parse(["straße.example.org"], None, None, None, None)
+    for host, dropped in (("xn--strae-oqa", False), ("straße", False), ("strasse", True)):
+        assert _excluded_source({"url": f"https://{host}.example.org/a"}, policy.domains) is dropped
+    assert policy.hint("books") == "books site:xn--strae-oqa.example.org"
+    assert normalize("https://straße.example.org/a") == "https://xn--strae-oqa.example.org/a"
+    assert normalize("https://münchen.example.org/a") == "https://xn--mnchen-3ya.example.org/a"
+    assert normalize("https://my_shop.i❤.example/a") == "https://my_shop.xn--i-7iq.example/a"
 
 
 def test_multiple_domains_use_the_operator_every_site_engine_accepts():

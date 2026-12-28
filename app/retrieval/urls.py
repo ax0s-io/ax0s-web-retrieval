@@ -10,6 +10,8 @@ import ipaddress
 import re
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
+import idna
+
 TRACKING = re.compile(
     r"^(utm_[a-z_]+|gclid|dclid|fbclid|msclkid|yclid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref_src|si)$",
     re.I,
@@ -19,6 +21,15 @@ BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", "
 
 class URLRejected(ValueError):
     pass
+
+
+def ascii_host(host: str) -> str:
+    """The name to look up, as browsers derive it (UTS #46, nontransitional). Python's own codec is IDNA 2003,
+    which turns straße.de into strasse.de, a different site. Raises UnicodeError."""
+    if not host.isascii():
+        labels = idna.uts46_remap(host, std3_rules=False, transitional=False).split(".")
+        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in labels)
+    return host.encode("idna").decode()  # checks the length of each label
 
 
 def normalize(url: str, *, redirect: bool = False) -> str:
@@ -42,7 +53,7 @@ def normalize(url: str, *, redirect: bool = False) -> str:
     if not host:
         raise URLRejected("URL has no host")
     try:
-        host = host.encode("idna").decode("ascii")
+        host = ascii_host(host)
     except UnicodeError:
         raise URLRejected("invalid international host name") from None
     check_host(host)

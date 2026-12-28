@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from . import content
 from .net import FetchError
-from .urls import host_of
+from .urls import ascii_host, host_of
 
 log = logging.getLogger("retrieval")
 
@@ -113,7 +113,7 @@ def _normalize_exclude_domains(domains: list[str] | None) -> tuple[str, ...]:
 
 def _ascii_host(host: str) -> str:
     """Compare Unicode and punycode spellings of a host as one. UnicodeError is a ValueError."""
-    return host.encode("idna").decode().removeprefix("www.").rstrip(".")
+    return ascii_host(host).removeprefix("www.").rstrip(".")
 
 
 _EMBEDDED_HTTP_RE = re.compile(r"https?:/+[^\s\"'<>]+", re.I)
@@ -215,7 +215,7 @@ class SourcePolicy(NamedTuple):
         allow = set()
         for value in include or ():
             try:
-                host = value.strip().lower().rstrip(".").removeprefix("www.").encode("idna").decode()
+                host = _ascii_host(value.strip().lower().rstrip("."))
             except UnicodeError:
                 host = ""
             if (len(host) > 253 or "." not in host or SECRET.search(value)

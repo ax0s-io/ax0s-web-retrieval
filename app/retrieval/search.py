@@ -17,7 +17,7 @@ from ddgs.exceptions import RatelimitException, TimeoutException
 from . import content
 from .config import Settings
 from .service_common import encodable
-from .urls import URLRejected, host_of, normalize
+from .urls import URLRejected, ascii_host, host_of, normalize
 
 TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 # Upstream families: pairing engines from distinct families gives independent indices per query.
@@ -69,7 +69,7 @@ def site_query(query: str) -> tuple[str | None, str]:
 
 
 def _scope_host(host: str) -> str:
-    return host.encode("idna").decode("ascii").lower().rstrip(".").removeprefix("www.")
+    return ascii_host(host).lower().rstrip(".").removeprefix("www.")
 
 
 def _scope_path(path: str) -> str:
@@ -124,10 +124,13 @@ def is_query_echo_spam(url: str, title: str, query: str) -> bool:
         return True
     if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
         return True
-    site_hosts = [
-        h for m in SITE_EXTRACT_RE.finditer(query or "")
-        if (h := m.group(1).split("/", 1)[0].strip(")\"'.,;").lower().removeprefix("www."))
-    ]
+    site_hosts = []
+    for m in SITE_EXTRACT_RE.finditer(query or ""):
+        try:
+            site_hosts.append(_scope_host(m.group(1).split("/", 1)[0].strip(")\"'.,;").lower()))
+        except UnicodeError:
+            continue
+    site_hosts = [h for h in site_hosts if h]
     site_ok = any(host == sh or host.endswith("." + sh) for sh in site_hosts)
     try:
         qs = urlsplit(low).query

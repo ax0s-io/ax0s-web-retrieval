@@ -7,7 +7,7 @@ import pytest
 
 from retrieval import search
 from retrieval.config import Settings
-from retrieval.search import SiteScope, merge_rrf, result
+from retrieval.search import SiteScope, is_query_echo_spam, merge_rrf, result
 from retrieval.service import Service
 
 
@@ -35,6 +35,11 @@ from retrieval.service import Service
 ])
 def test_scope_boundaries(target, url, expected):
     assert SiteScope.parse(f"one SITE:{target} two").matches(url) is expected
+
+
+@pytest.mark.parametrize(("site", "spam"), [("bücher.example", False), ("xn--bcher-kva.example", False), ("other.example", True)])
+def test_a_search_page_on_the_requested_site_is_not_spam(site, spam):
+    assert is_query_echo_spam("https://xn--bcher-kva.example/search/roman", "Roman", f"site:{site} roman") is spam
 
 
 @pytest.mark.parametrize("query", [
