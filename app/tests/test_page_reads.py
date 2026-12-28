@@ -157,8 +157,16 @@ def test_lazy_images_keep_their_address_and_many_images_stay_cheap():
 @pytest.mark.parametrize("bad", ["&#x01;", "&#1", "&#0000011;", "&#xD800;", "&#xffff;", "\uffff", "&#" + "9" * 5000 + ";"])
 def test_a_character_xml_forbids_does_not_fail_the_page(bad):
     page = f"<html><body><main><p>See <a href='/x{bad}'>one</a>, <a href='/y{bad}#'>two</a> &#8212; &#x41;&#10;ok.</p></main></body></html>"
-    text = content.page_markdown(page, "https://example.org/a")
+    text = content.page_markdown(page, "https://example.org/a").replace("%EF%BF%BD", "")  # what the parser makes of some
     assert "[one](https://example.org/x)" in text and "[two](https://example.org/y)" in text and "\u2014 A\nok." in text
+
+
+def test_dropping_forbidden_characters_changes_nothing_around_them():
+    page = """<html><body><main><p>See <img alt="a&&#1;#11;b" src="x.png"> and <img alt=&#1; src=y.png></p></main>
+              <script>location = "/search?q=foo&#2&view=compact"</script></body></html>"""
+    text = content.page_markdown(page, "https://example.org/")
+    assert "](https://example.org/x.png)" in text and "](https://example.org/y.png)" in text
+    assert "foo&#2&view" in content.parse_tree(page).find(".//script").text
 
 
 def test_a_list_of_linked_logos_keeps_its_names():

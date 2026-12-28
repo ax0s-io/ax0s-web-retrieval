@@ -12,7 +12,7 @@ from .content_formats import BLANKS, _is_prose_block, decode_html
 XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 _CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
 XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
-CHAR_REF = re.compile(r"&#(?:x([0-9a-f]+)|([0-9]+));?", re.I)
+NOT_XML = re.compile(f"[{''.join(_CONTROLS)}\ud800-\udfff\ufffe\uffff]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
@@ -53,11 +53,17 @@ CHROME_TOKEN_RE = re.compile(
 )
 
 
-def _xml_safe_ref(ref: re.Match) -> str:
-    """lxml refuses to write these characters back, so one "&#1;" in a link would fail the whole page."""
-    digits = (ref[1] or ref[2]).lstrip("0")
-    code = int(digits or "0", 16 if ref[1] else 10) if len(digits) < 8 else 0
-    return "" if code < 32 and code not in (9, 10, 13) or 0xD800 <= code < 0xE000 or code in (0xFFFE, 0xFFFF) else ref[0]
+def _drop_forbidden(tree: lxml.html.HtmlElement) -> None:
+    """lxml refuses to write some characters back, so one "&#1;" in a link would fail the whole page.
+    Works on the parsed tree: editing the source instead can join its neighbors into new markup."""
+    for el in tree.iter():
+        if el.text and NOT_XML.search(el.text):
+            el.text = NOT_XML.sub("", el.text)
+        if el.tail and NOT_XML.search(el.tail):
+            el.tail = NOT_XML.sub("", el.tail)
+        for name, value in el.items():
+            if NOT_XML.search(value):
+                el.set(name, NOT_XML.sub("", value))
 
 
 def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
@@ -65,16 +71,16 @@ def parse_tree(html: bytes | str) -> lxml.html.HtmlElement | None:
     # str membership uses native character searches, faster than a regex scan on clean HTML.
     if any(ch in cleaned for ch in _CONTROLS):
         cleaned = XML_CTRL.sub("", cleaned)
-    cleaned = cleaned.replace("\ufffe", "").replace("\uffff", "")
-    if "&#" in cleaned:
-        cleaned = CHAR_REF.sub(_xml_safe_ref, cleaned)
     try:
-        return lxml.html.fromstring(
+        tree = lxml.html.fromstring(
             cleaned,
             parser=lxml.html.HTMLParser(remove_comments=True, collect_ids=False, huge_tree=True),
         )
     except (lxml.etree.ParserError, ValueError):
         return None
+    if "&#" in cleaned or "\ufffe" in cleaned or "\uffff" in cleaned:
+        _drop_forbidden(tree)
+    return tree
 
 
 def _script_json(raw: str):
