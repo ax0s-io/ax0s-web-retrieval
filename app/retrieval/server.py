@@ -182,10 +182,11 @@ async def lifespan(_app):
     finally:
         purge_task.cancel()
         warm_task.cancel()
+        await asyncio.gather(purge_task, warm_task, return_exceptions=True)
         await svc.close()
 
 
-app = FastAPI(title="web-retrieval", version="0.2.1", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
+app = FastAPI(title="web-retrieval", version="0.3.0", lifespan=combine_lifespans(lifespan, mcp_app.lifespan))
 
 
 @app.middleware("http")

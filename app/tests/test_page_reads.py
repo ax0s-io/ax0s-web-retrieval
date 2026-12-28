@@ -1,5 +1,6 @@
 """What a direct read has to get right: no silent bot checks, no facts lost between the page and the caller."""
 
+import time
 import asyncio
 from unittest.mock import AsyncMock
 
@@ -120,6 +121,22 @@ def test_a_footnote_mark_does_not_join_the_figure_before_it(svc):
                                    f"everybody, as <a href='#terms'>the terms</a> say.</p></article></body></html>")})
     text = read(svc, format="article")["content"]
     assert "$20[1] per month" in text and "as the terms say" in text
+
+
+def test_same_page_links_go_even_with_parentheses_and_brackets_stay_cheap():
+    url = "https://example.org/wiki/Python_(language)"
+    page = f"<html><body><article><h1>Python</h1>{PROSE}<p>Read the <a href='#History_(old)'>history</a> and {'[' * 60_000} # end.</p></article></body></html>"
+    started = time.perf_counter()
+    text = content._trafilatura_text(page, url)
+    assert "Read the history and" in text and time.perf_counter() - started < 5
+
+
+def test_images_without_an_address_leave_their_description_and_code_alone():
+    code = "if (![x](){ return x.valid(); }()) return;"
+    assert code in sources._md(f"<pre><code>{code}</code></pre>")
+    page = content.page_markdown(f"<html><body><main><p>By <img alt='the [old] logo' title='Logo'>us, see <a href='/lang#C#'>C</a> or "
+                                 f"<a href='#'>top</a>.</p><pre><code>{code}</code></pre></main></body></html>", "https://example.org/a")
+    assert "By the [old] logous, see [C](https://example.org/lang#C#) or [top](https://example.org/a)." in page and code in page
 
 
 def test_offset_never_hides_text_from_an_objective(svc):

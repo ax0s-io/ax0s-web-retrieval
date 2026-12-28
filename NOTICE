@@ -5,8 +5,7 @@ The gateway application in `app/` and supporting scripts in this repository are
 licensed under the MIT License (see `LICENSE`).
 
 When deployed via `compose.yaml`, the stack runs separate, unmodified third-party
-container images and builds Stripe Smokescreen from source. Those components keep
-their own upstream licenses:
+container images. Those components keep their own upstream licenses:
 
 Container images and sidecars
 -----------------------------
@@ -18,7 +17,7 @@ Container images and sidecars
   gateway communicates with it strictly over HTTP (`/search`, `/healthz`).
 
 - Stripe Smokescreen (`stripe/smokescreen`)
-  License: Apache License 2.0
+  License: MIT
   Source: https://github.com/stripe/smokescreen
   Role: Unmodified upstream container (`ghcr.io/stripe/smokescreen`) used as an SSRF-safe
   egress proxy.

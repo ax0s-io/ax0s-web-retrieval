@@ -13,7 +13,6 @@ XML_DECLARATION = re.compile(r"^\ufeff?\s*<\?xml\b[^>]*\?>", re.I)
 _CONTROLS = tuple(chr(i) for i in range(32) if i not in (9, 10, 13))
 XML_CTRL = re.compile(f"[{''.join(_CONTROLS)}]")
 TITLE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
-NO_ADDRESS_IMAGE = re.compile(r"!\[((?:\\.|[^\[\]\\\n])*)\]\(<?>?\)")
 HTML_SPACE = re.compile(r"\s+")
 DATE_ISO = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)", re.I)
@@ -359,9 +358,8 @@ def _page_markdown_tree(tree: lxml.html.HtmlElement, url: str) -> str:
 
 
 def html_markdown(page: str) -> str:
-    # The gateway reads titles itself. An image that lost its address keeps only its description.
-    text = html_to_markdown.convert(page, html_to_markdown.ConversionOptions(extract_metadata=False)).content
-    return NO_ADDRESS_IMAGE.sub(r"\1", text)
+    # The gateway reads titles itself.
+    return html_to_markdown.convert(page, html_to_markdown.ConversionOptions(extract_metadata=False)).content
 
 
 def _html_markdown(page: str) -> str:
@@ -398,7 +396,7 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     if len(mains) > 1:
         mains = tree.xpath("//main|//*[@role='main']")
     tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
-    for a in tree.xpath("//a[substring(@href, string-length(@href)) = '#']"):
+    for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
         a.set("href", a.get("href")[:-1])
     root = mains[0] if len(mains) == 1 else tree.find("body")
     if root is None:
@@ -408,6 +406,9 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
     # written into an address as data: is only thousands of characters of base64.
     for value in root.xpath(".//@*[contains(., '<!--') or starts-with(normalize-space(.), 'data:')]"):
         del value.getparent().attrib[value.attrname]
+    for img in root.xpath(".//img[not(normalize-space(@src))]"):  # only its description says anything
+        img.tail = (img.get("alt") or "") + (img.tail or "")
+        img.drop_tree()
     return lxml.html.tostring(root, encoding="unicode")
 
 

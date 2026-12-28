@@ -3,7 +3,7 @@
 Validation notes for the `ax0s-web-retrieval` Docker Compose stack.
 
 **Verification status:**
-- **v0.3.0 (Dec 27, 2026):** All offline tests passed, plus 10 with real Chrome. A fresh stack passed 38 of 38 live checks (4 skipped because the browser was on and the robots and pacing checks were off) and 7/7 jail checks. Against the previous dependencies, Scrapinghub F1 was 0.9717 (0.9718 before) and WCXB test F1 0.8636 (0.8610 before).
+- **v0.3.0 (Dec 27, 2026):** All offline tests passed, plus 10 with real Chrome. A fresh stack passed 38 of 38 live checks (4 skipped because the browser was on and the robots and pacing checks were off) and 7/7 jail checks. Against the previous dependencies, Scrapinghub F1 was 0.9717 (0.9718 before) and WCXB test F1 0.8639 (0.8610 before).
 - **Offline (Dec 21, 2026):** 1,330 app tests and 21 Track 3 harness tests passed (1,644 app tests on Dec 23). All 10 frozen pages retained their expected evidence and passed cold and cached reads. [Extraction benchmarks](benchmarks/README.md) reproduced Scrapinghub plain-text F1 of 0.9715, WebMainBench overall of 0.4513 and WCXB test-exclusive F1 of 0.8711.
 - **Live (Dec 21, 2026):** The running stack passed 42/42 checks in `scripts/validate.py` and 7/7 in `scripts/check-jail.sh`. These checks predate the extraction and search fixes above.
 - **Initial stack baseline (Dec 10, 2026):** 42/42 live end-to-end checks passed (`scripts/validate.py`), 7/7 network-jail checks passed (no direct internet, RFC 1918, CGNAT, metadata, or `docker0` reach, and no host address on the jail bridge via `scripts/check-jail.sh`), and 19 of 20 representative agent tasks answered correctly from the local stack (on the 20th, a PNG URL, the service correctly returned `unsupported_content` while the agent guessed from prior knowledge).
@@ -17,7 +17,7 @@ Earlier validation runs found six bugs in the initial build. All were fixed; see
 | SearXNG 2026.11.21 (pinned digest) | active, default primary | Later images break DuckDuckGo: 11 of 20 searches failed, against 1 of 20 here ([searxng #7028](https://github.com/searxng/searxng/issues/7028)). All search cases pass. Default general engines in `SEARXNG_TEXT_ENGINES` are `duckduckgo web,yandex,yahoo` (`brave` remains enabled in `searxng/settings.yml` and available via `SEARXNG_TEXT_ENGINES`), each relevance-checked by canary and benched with backoff on refusal. |
 | App: FastAPI + FastMCP | active | One gateway, one shared cache (`page_ttl = 900`, `search_ttl = 900`, `search_concurrency = 24`, `fetch_concurrency = 24`, `max_pending = 128`), three tools. |
 | Smokescreen v1.0.1 | active | Every SSRF case below is refused at the proxy, including after redirects and DNS rebinding. |
-| Trafilatura 2.4.0 | active | The gateway selected it on 180 of 181 Scrapinghub articles. Trafilatura alone scored 0.9598 F1 with comments disabled. |
+| Trafilatura 2.4.0 | active | The gateway selected it on 180 of 181 Scrapinghub articles. Trafilatura 2.3.1 alone scored 0.9598 F1 with comments disabled. |
 | html-to-markdown 3.24.0 | active | 4.x puts a backslash before every bracket in page text, which spoils quotes. Fills the gaps article extraction drops on hub pages, code blocks, and pricing cards (see "Article vs page"). |
 | pdfium | active | arXiv 1706.03762 yields 39,739 chars with `[page N]` markers. Scanned PDFs go through local OCR. |
 | Scrapling (base parser) | active | Fields and tables come from cached HTML with no refetch. A miss stays empty, with a warning. |

@@ -210,7 +210,7 @@ def _prose_article(tree: lxml.html.HtmlElement, url: str, strict: bool,
                    body: lxml.html.HtmlElement | None, prose_chars: int) -> str:
     """Narrow the first pass only if the primary body alone meets the prose floor.
 
-    Trafilatura 2.3.1 looks for descendants, not the root itself. Wrap a copy of
+    Trafilatura looks for descendants, not the root itself. Wrap a copy of
     the candidate and keep the full normalized tree for the low-recall retry.
     """
     minimum = max(400, int(prose_chars * 0.35))
@@ -260,8 +260,13 @@ def _trafilatura_text(
         ) or "").strip()
     out = INLINE_HTML_TAG.sub("", out) if "<" in out else out
     # A link to another part of the same page tells an agent nothing its text doesn't.
-    page = re.escape(url.split("#", 1)[0])
-    return re.sub(rf"\[((?:\\.|[^\[\]\\\n])*)\]\({page}#[^()\s]*\)", _unlinked, out) if "#" in out else out
+    # It writes an address with parentheses as <address>. An escaped "\[" must not start a match, or
+    # a line of brackets takes quadratic time.
+    base = url.split("#", 1)[0]
+    page = re.escape(base)
+    angle = re.escape(re.sub(r"[\\<>]", r"\\\g<0>", base))
+    same_page = rf"(?<!\\)\[((?:\\.|[^\[\]\\\n])*)\]\((?:{page}#[^()\s]*|<{angle}#(?:\\.|[^<>\\\n])*>)\)"
+    return re.sub(same_page, _unlinked, out) if "#" in out else out
 
 
 def _unlinked(link: re.Match) -> str:

@@ -273,7 +273,7 @@ def test_native_markdown_frozen_parity():
         keys = sorted(paths, key=lambda k: hashlib.sha256(k.encode()).digest())[:36]
         assert len(keys) == 36
         pages = [(paths[k].read_bytes(), json.loads(paths[k].with_suffix(".json").read_text())["url"]) for k in keys]
-        assert fingerprint(pages) == "6c958696f859b8a1141acafe645e323b9ac38ff5d177d20dd05db055540d60b0"
+        assert fingerprint(pages) == "6383f720bcace14020f90cba506a16aa82483f22e777c2616ca44dcd1d953ece"
 
 
 def test_mcp_compact_keeps_native_quota_and_source(svc, monkeypatch):

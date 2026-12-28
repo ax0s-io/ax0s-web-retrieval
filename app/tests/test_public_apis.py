@@ -61,9 +61,9 @@ def test_api_calls_use_our_name_and_pace_and_take_no_for_an_answer(status):
 
 
 @pytest.mark.parametrize("url, target", [
-    ("https://dblp.org/search/publ/api?q=a%26b&format=json", "https://api.dblp.org/v1/search/publ/api?q=a%26b&format=json&app=ax0s-web-retrieval_0.2.1"),
-    ("https://dblp.org/rec/conf/semweb/AuerBKLCI07.bib", "https://api.dblp.org/v1/rec/conf/semweb/AuerBKLCI07.bib?app=ax0s-web-retrieval_0.2.1"),
-    ("https://api.dblp.org/v1/pid/g/JimGray.xml", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=ax0s-web-retrieval_0.2.1"),
+    ("https://dblp.org/search/publ/api?q=a%26b&format=json", "https://api.dblp.org/v1/search/publ/api?q=a%26b&format=json&app=ax0s-web-retrieval_0.3.0"),
+    ("https://dblp.org/rec/conf/semweb/AuerBKLCI07.bib", "https://api.dblp.org/v1/rec/conf/semweb/AuerBKLCI07.bib?app=ax0s-web-retrieval_0.3.0"),
+    ("https://api.dblp.org/v1/pid/g/JimGray.xml", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=ax0s-web-retrieval_0.3.0"),
     ("https://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1", None),
     ("https://dblp.org/search/publ/api?q=a&app=mine_1", "https://api.dblp.org/v1/search/publ/api?q=a&app=mine_1"),
     ("http://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1", "https://api.dblp.org/v1/pid/g/JimGray.xml?app=mine_1"),
