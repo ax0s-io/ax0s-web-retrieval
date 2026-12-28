@@ -23,7 +23,7 @@ WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_APIS = {"en": WIKI_API, "simple": "https://simple.wikipedia.org/w/api.php"}
 VISIBLE_TITLES = 6
 WIKI_HEADERS = {
-    "User-Agent": "ax0s-web-retrieval/0.3.4 (https://github.com/chrisblaschke/ax0s-web-retrieval)",
+    "User-Agent": "ax0s-web-retrieval/0.3.5 (https://github.com/chrisblaschke/ax0s-web-retrieval)",
     "Accept": "application/json",
 }
 

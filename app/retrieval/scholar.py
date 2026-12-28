@@ -29,7 +29,7 @@ CROSSREF_API = "https://api.crossref.org/works"
 PMC_ESEARCH_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 PMC_ESUMMARY_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 HEADERS = {
-    "User-Agent": "ax0s-web-retrieval/0.3.4 (mailto:open@ax0s.io)",
+    "User-Agent": "ax0s-web-retrieval/0.3.5 (mailto:open@ax0s.io)",
     "Accept": "application/json",
 }
 

@@ -238,8 +238,10 @@ def _trim_edge_nav(root: lxml.html.HtmlElement, scripted: bool = True) -> None:
     # Without scripts, links around almost nothing else are the page: a short directory. A scripted page
     # has to come out thin instead, so that its content is recovered from its data or a browser.
     if doomed and not scripted:
-        gone, left = set(doomed), len("".join(root.text_content().split()))
-        walk = lxml.etree.iterwalk(root, events=("start",))
+        page = root.getroottree().find("body")  # an article can sit outside the chosen region
+        page = root if page is None else page
+        gone, left = set(doomed), len("".join(page.text_content().split()))
+        walk = lxml.etree.iterwalk(page, events=("start",))
         for _, el in walk:
             if el in gone:
                 left -= len("".join(el.text_content().split()))

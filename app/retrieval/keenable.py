@@ -36,7 +36,7 @@ from .net import retry_after_seconds
 KEENABLE_BASE = "https://api.keenable.ai"
 NO_CREDITS_SECONDS = 3600  # try the key again hourly, in case someone added credits
 CREDIT_CHECK_SECONDS = 60  # while one request tries, and before the next if that one got no answer
-KEENABLE_TITLE = "ax0s-web-retrieval/0.3.4"
+KEENABLE_TITLE = "ax0s-web-retrieval/0.3.5"
 LOW_CREDITS = 20_000  # a fifth of the free monthly allowance: say so in /health while there is time to act
 # Public pool first: spend a credit rather than queue this much longer. With few credits left, wait more.
 SPILL_AFTER_S, SPILL_LOW_S = 0.15, 1.0

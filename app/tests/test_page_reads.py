@@ -187,6 +187,14 @@ def test_a_short_directory_keeps_its_links(heading, pixel):
         assert content.page_markdown(f"<html><body>{body}</body></html>", "https://example.org/").count("example.org/r") == 5
 
 
+def test_a_menu_in_main_does_not_replace_an_article_outside_it():
+    story = "The council approved the new budget on Tuesday after a long debate about roads and schools. " * 4
+    links = "".join(f"<li><a href='/c{i}'>Category number {i}</a></li>" for i in range(12))
+    page = f"<html><body><main><h1>News</h1><ul>{links}</ul></main><div>{story}</div></body></html>"
+    text = content.extract_html(page.encode(), "https://example.org/")[0]["content"]
+    assert "The council approved" in text and "example.org/c1" not in text
+
+
 def test_an_app_shell_still_reads_as_thin():
     links = "".join(f"<li><a href='/r{i}'>Report number {i}</a></li>" for i in range(5))
     page = f"<html><body><ul>{links}</ul><h1>News</h1><div id='app'></div><script src='/app.js'></script></body></html>"
