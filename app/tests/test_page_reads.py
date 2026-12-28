@@ -144,7 +144,7 @@ def test_lazy_images_keep_their_address_and_many_images_stay_cheap():
         return content.page_markdown(f"<html><body><main><p>See {images} here</p></main></body></html>", "https://example.org/a")
 
     for address in ("data-src='x.png'", "src='' data-src='x.png'", "srcset='w.png 1x,x.png 2x'", "src='DATA:image/gif;base64,AA' data-original='x.png'",
-                    "srcset='x.png 1x, data:image/png;base64,AAAA 2x'", "srcset='data:image/png;base64,AAAA 1x, x.png 2x'"):
+                    "srcset='x.png 1x, data:image/png;base64,AAAA 2x'", "srcset='data:image/png;base64,AAAA 1x, x.png 2x'", "srcset='placeholder.gif 1x' data-srcset='x.png 2x'"):
         assert "![chart](https://cdn.example.org/i/x.png)" in page(f"<base href='https://cdn.example.org/i/'><img {address} alt='chart'>")
     assert "![chart](https://example.org/x.png)" in page("<img src='&#x01;' data-src='&#xffff;x&#x0b;.png' alt='chart'>")
     assert "See chart here" in page("<img srcset='' data-original-width='200' alt='chart'>")
@@ -159,6 +159,12 @@ def test_a_character_xml_forbids_does_not_fail_the_page(bad):
     page = f"<html><body><main><p>See <a href='/x{bad}'>one</a>, <a href='/y{bad}#'>two</a> &#8212; &#x41;&#10;ok.</p></main></body></html>"
     text = content.page_markdown(page, "https://example.org/a")
     assert "[one](https://example.org/x)" in text and "[two](https://example.org/y)" in text and "\u2014 A\nok." in text
+
+
+def test_a_list_of_linked_logos_keeps_its_names():
+    logos = "".join(f"<li><a href='/{name}'><img src='data:image/png;base64,AAAA' alt='{name}'></a></li>" for name in ("Acme", "Globex", "Initech"))
+    text = content.page_markdown(f"<html><body><main><h1>Our partners</h1><ul>{logos}</ul></main></body></html>", "https://example.org/a")
+    assert all(f"[{name}](https://example.org/{name})" in text for name in ("Acme", "Globex", "Initech"))
 
 
 def test_offset_never_hides_text_from_an_objective(svc):

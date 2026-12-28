@@ -377,7 +377,7 @@ def _html_markdown(page: str) -> str:
     return _trim_leading_link_bars(BLANKS.sub("\n\n", html_markdown(page)).strip())
 
 
-IMAGE_ADDRESSES = ("src", "data-src", "data-lazy-src", "data-original", "srcset", "data-srcset")
+IMAGE_ADDRESSES = ("src", "data-src", "data-lazy-src", "data-original", "data-srcset", "srcset")
 SRCSET_SIZE = re.compile(r"^[\d.]+[wxh](?:,+|$)")
 
 
@@ -431,14 +431,14 @@ def _page_html(tree: lxml.html.HtmlElement, url: str) -> str:
         hdr.drop_tree()
     if len(mains) > 1:
         mains = tree.xpath("//main|//*[@role='main']")
-    _settle_images(tree)
-    tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
-    for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
-        a.set("href", a.get("href")[:-1])
     root = mains[0] if len(mains) == 1 else tree.find("body")
     if root is None:
         root = tree
     _trim_edge_nav(root)
+    _settle_images(tree)  # after the trim, which spares blocks that hold images
+    tree.make_links_absolute(url, resolve_base_href=True, handle_failures="discard")
+    for a in tree.xpath("//a[contains(@href, '#') and substring-after(@href, '#') = '']"):
+        a.set("href", a.get("href")[:-1])
     # libxml2 looks for "-->" again after every "<!--" in an attribute, which is quadratic. A file
     # written into an address as data: is only thousands of characters of base64.
     for value in root.xpath(".//@*[contains(., '<!--') or starts-with(normalize-space(.), 'data:')]"):
