@@ -17,7 +17,7 @@ from ddgs.exceptions import RatelimitException, TimeoutException
 from . import content
 from .config import Settings
 from .service_common import encodable
-from .urls import URLRejected, host_of, normalize
+from .urls import URLRejected, ascii_host, host_of, normalize
 
 TIME_RANGES = {"day": "d", "week": "w", "month": "m", "year": "y"}
 # Upstream families: pairing engines from distinct families gives independent indices per query.
@@ -69,7 +69,7 @@ def site_query(query: str) -> tuple[str | None, str]:
 
 
 def _scope_host(host: str) -> str:
-    return host.encode("idna").decode("ascii").lower().rstrip(".").removeprefix("www.")
+    return ascii_host(host).lower().rstrip(".").removeprefix("www.")
 
 
 def _scope_path(path: str) -> str:
@@ -113,27 +113,39 @@ def scoped(rows: list[dict], scope: SiteScope | None) -> list[dict]:
     return [r for r in rows if scope.matches(r.get("url") or r.get("canonical_url") or "")]
 
 
+def _site_hosts(query: str) -> list[str]:
+    """Every host after a site: in the query, as result addresses spell it."""
+    hosts = []
+    for m in SITE_EXTRACT_RE.finditer(query or ""):
+        try:
+            hosts.append(_scope_host(m.group(1).split("/", 1)[0].strip(")\"'.,;").lower()))
+        except UnicodeError:
+            continue
+    return [h for h in hosts if h]
+
+
 def is_query_echo_spam(url: str, title: str, query: str) -> bool:
     """Detect SEO query-echo and synthetic search-result pages that parrot search queries
     in their URLs/titles without holding primary content."""
     low = (url or "").lower()
     if not low:
         return False
-    host = host_of(low).removeprefix("www.")
+    written = host_of(low).removeprefix("www.")
+    try:
+        host = _scope_host(written)  # engines return either spelling of an international name
+    except UnicodeError:
+        host = written
     if host in SPAM_HOSTS:
         return True
     if host == "linkedin.com" and "/jobs/" in low and not JOB_QUERY_RE.search(query or ""):
         return True
-    site_hosts = [
-        h for m in SITE_EXTRACT_RE.finditer(query or "")
-        if (h := m.group(1).split("/", 1)[0].strip(")\"'.,;").lower().removeprefix("www."))
-    ]
+    site_hosts = _site_hosts(query)
     site_ok = any(host == sh or host.endswith("." + sh) for sh in site_hosts)
     try:
         qs = urlsplit(low).query
     except ValueError:
         qs = ""
-    if not (site_ok or (host and host in (query or "").lower())):
+    if not (site_ok or any(h and h in (query or "").lower() for h in (host, written))):
         if SPAM_PATH_RE.search(low):
             return True
         # Catalogs also use s/q for item IDs. Match decoded words, not just a key.
@@ -368,7 +380,7 @@ def merge_rrf(rows: list[dict], k: int = 60, query: str | None = None, objective
             q_is_latin = bool(alpha_q) and sum(1 for ch in alpha_q if ord(ch) < 0x0250) / len(alpha_q) >= 0.85
             want_recent = bool(RECENCY_QUERY.search(rank_text))
             quoted_phrases = [p.lower().strip() for p in QUOTED_PHRASE_RE.findall(query or rank_text) if len(p.strip()) >= 3]
-            site_hosts = [m.group(1).lower().split("/", 1)[0].removeprefix("www.") for m in SITE_EXTRACT_RE.finditer(query or "")]
+            site_hosts = _site_hosts(query)
             for canon, row in merged.items():
                 title_raw = row.get("title") or ""
                 title_l = title_raw.lower()

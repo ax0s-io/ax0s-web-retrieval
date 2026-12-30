@@ -95,10 +95,19 @@ export default function (pi) {
 """
 
 # Dataset hosts, their mirrors, pages whose URL names one of the benchmarks, and Keenable's own AI-written pages,
-# some of which work out the answer to a benchmark question.
+# some of which work out the answer to a benchmark question. hf.uio.no and /browse-companies are ordinary pages.
+_NAMES = r"browse[-_]?comp(?![aeilorsu][a-z])|deep[-_]?search[-_]?qa"
 LEAK_URL = re.compile(
-    r"huggingface|\bhf[-.]|kaggle\.com|browse[-_]?comp|deep[-_]?search[-_]?qa|frames[-_]?benchmark"
-    r"|google/frames|web-search-api-benchmark|simple-evals|cards\.keenable\.ai", re.I)
+    rf"huggingface|\bhf(?:\.co(?![\w-]|\.[a-z])|\.space|-(?:[\w-]+-)?(?:mirror|cdn|proxy))|kaggle\.com|{_NAMES}|frames[-_]?benchmark"
+    r"|(?:benchmark|dataset)s?/frames\b|google/frames|web-search-api-benchmark|simple-evals|cards\.keenable\.ai", re.I)
+LEAK_TITLE = re.compile(_NAMES, re.I)
+# Text that calls itself a benchmark's answers. An article that only mentions a benchmark stays. "Frames" is also
+# an ordinary word, so that name needs its capitals, outside an all-caps line.
+_KEY = r"(?:(?:questions? and )?answer keys?|(?:questions? and )?answers|solutions|ground truth)"
+_LABEL = rf"(?:(?:{_NAMES})[^\W_]*|(?-i:(?<![A-Z]{{2}}[\s:_-])\bFRAMES\b(?![\s:_-]+[A-Z]{{2}})))"
+LEAK_TEXT = re.compile(
+    rf"{_LABEL}(?:[\s:_-]+(?:benchmark|dataset|test|set|eval|evaluation|official|reference|gold|questions?))*[\s:_-]+{_KEY}\b"
+    rf"|\b{_KEY} (?:for|to|of|from) (?:the )?{_LABEL}", re.I)
 LEAK_RUN = 15  # consecutive question words; an excerpt can cut a copied question short
 
 
@@ -137,6 +146,9 @@ def _order(seed: str, qid: str) -> str:
 def pick_sample(published: dict, n: int, seed: str) -> dict[str, str]:
     """{id: stratum}. Proportional over set x difficulty third, from the questions that need search.
 
+    Ties in difficulty are split by a hash of their own. Until Dec 28, 2026 the split and the pick shared one, which
+    favoured easier questions. results/agent_a13ba6b holds such a sample: report it with an earlier version of this file.
+
     Difficulty is the mean published score over all APIs, fixed before any run of ours. It only balances
     the sample; proportional allocation keeps the plain mean an estimate for all need_search questions.
     """
@@ -144,7 +156,7 @@ def pick_sample(published: dict, n: int, seed: str) -> dict[str, str]:
     strata: dict[str, list[str]] = {}
     for name in SETS:
         ids = [i for i, r in rows.items() if r["set"] == name and r["need_search"]]
-        ids.sort(key=lambda i: (statistics.mean(api[i]["supported"] for api in published.values()), _order(seed, i)))
+        ids.sort(key=lambda i: (statistics.mean(api[i]["supported"] for api in published.values()), _order(seed + "/tie", i)))
         for part, label in enumerate(("hard", "middle", "easy")):
             strata[f"{name}/{label}"] = ids[len(ids) * part // 3 : len(ids) * (part + 1) // 3]
     total = sum(map(len, strata.values()))
@@ -179,11 +191,12 @@ def load_cases(published: dict, sample: dict[str, str], browsecomp: Path | None)
 
 
 def is_leak(row: dict, question: str) -> bool:
-    if LEAK_URL.search(row.get("url") or ""):
+    shown = [row.get("title") or "", row.get("snippet") or "", *(row.get("excerpts") or [])]
+    if LEAK_URL.search(row.get("url") or "") or LEAK_TITLE.search(shown[0]) or any(map(LEAK_TEXT.search, shown)):
         return True
     q = _words(question)
     size = min(LEAK_RUN, len(q))
-    text = f" {' '.join(_words(' '.join([row.get('title') or '', row.get('snippet') or '', *(row.get('excerpts') or [])])))} "
+    text = f" {' '.join(_words(' '.join(shown)))} "
     return any(f" {' '.join(q[i : i + size])} " in text for i in range(len(q) - size + 1))
 
 
@@ -464,6 +477,7 @@ def print_report(runs: dict[str, dict[str, dict]], published: dict, sample: dict
     """A question without a scored row counts 0, as upstream does."""
     if clash := runs.keys() & published.keys():
         raise ValueError(f"local runs named like published APIs: {sorted(clash)}")
+    outside = {name: len(rows.keys() - sample.keys()) for name, rows in runs.items()}
     runs = {name: {i: r for i, r in rows.items() if i in sample} for name, rows in runs.items()}
     sets = {i: next(iter(published.values()))[i]["set"] for i in sample}
     score = {n: {i: (rows.get(i) or {}).get("supported") or 0.0 for i in sample} for n, rows in {**runs, **published}.items()}
@@ -485,14 +499,15 @@ def print_report(runs: dict[str, dict[str, dict]], published: dict, sample: dict
         got = list(rows.values())
         chars = [c for r in got for c in r["context_chars"]]
         print(f"\n{name}: {len(got)} scored, {len(missing)} missing and scored 0{': ' + ', '.join(missing) if missing else ''}")
-        if not got:
-            continue
-        print(f"  NOT FOUND {sum(r['not_found'] for r in got)}, 10 searches {sum(r['searches'] >= MAX_SEARCHES for r in got)}, "
-              f"leaks removed {sum(r['leaks_removed'] for r in got)}, search retries {sum(r['search_retries'] for r in got)}, "
-              f"degraded searches {sum(r['outcomes'].count('degraded') for r in got)}")
-        print(f"  text per search: median {statistics.median(chars or [0]):.0f} chars; peak model context: median "
-              f"{statistics.median(r['peak_context_tokens'] for r in got):.0f}, max {max(r['peak_context_tokens'] for r in got)} tokens; "
-              f"agent time: median {statistics.median(r['agent_s'] for r in got):.0f} s")
+        if outside[name]:
+            print(f"  {outside[name]} rows are not in this sample and were ignored: check --n and --seed")
+        if got:
+            print(f"  NOT FOUND {sum(r['not_found'] for r in got)}, 10 searches {sum(r['searches'] >= MAX_SEARCHES for r in got)}, "
+                  f"leaks removed {sum(r['leaks_removed'] for r in got)}, search retries {sum(r['search_retries'] for r in got)}, "
+                  f"degraded searches {sum(r['outcomes'].count('degraded') for r in got)}")
+            print(f"  text per search: median {statistics.median(chars or [0]):.0f} chars; peak model context: median "
+                  f"{statistics.median(r['peak_context_tokens'] for r in got):.0f}, max {max(r['peak_context_tokens'] for r in got)} tokens; "
+                  f"agent time: median {statistics.median(r['agent_s'] for r in got):.0f} s")
         for other in sorted((n for n in score if n != name), key=lambda n: -sum(score[n].values())):
             diff = {i: score[name][i] - score[other][i] for i in sample}
             wins, losses = sum(d > 0 for d in diff.values()), sum(d < 0 for d in diff.values())

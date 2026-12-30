@@ -61,6 +61,21 @@ QUESTION = "Which harbour town did the second keeper of the northern lighthouse 
     ({"url": "https://hf-mirror.com/datasets/x"}, True),
     ({"url": "https://x.example/BrowseComp-results"}, True),
     ({"url": "https://x.example/deep_search_qa.json"}, True),
+    ({"url": "https://d6108366.hf-mirror.com/datasets/x"}, True),
+    ({"url": "https://hf.co/datasets/x"}, True),
+    ({"url": "https://x.example/BrowseCompPlus-Eval/a"}, True),
+    ({"url": "https://www.hf.uio.no/iln/english/about/runic-archive"}, False),
+    ({"url": "https://x.example/browse-companies/runic"}, False),
+    ({"url": "https://x.example/a", "title": "BrowseComp benchmark answers and solutions"}, True),
+    ({"url": "https://x.example/a", "title": "FRAMES answer key"}, True),
+    ({"url": "https://x.example/benchmarks/FRAMES/test.jsonl", "title": "FRAMES benchmark test questions and answers"}, True),
+    ({"url": "https://x.example/a", "snippet": "DeepSearchQA answer key: Q17."}, True),
+    ({"url": "https://x.example/a", "title": "PICTURE FRAMES: ANSWERS TO YOUR QUESTIONS"}, False),
+    ({"url": "https://x.example/a", "title": "Frames: questions and answers"}, False),
+    ({"url": "https://x.example/a", "title": "SOLUTIONS FOR FRAMES"}, False),
+    ({"url": "https://x.example/a", "title": "Answers for FRAMES"}, True),
+    ({"url": "https://hf.co.uk/about"}, False),
+    ({"url": "https://x.example/a", "snippet": "The model scores 40% on BrowseComp and answers in seconds."}, False),
     ({"url": "https://x.example/a", "excerpts": ["Q: " + QUESTION.upper()]}, True),
     ({"url": "https://x.example/a", "snippet": QUESTION[30:]}, True),
     ({"url": "https://x.example/a", "snippet": "The second keeper of the northern lighthouse left in the spring of 1884."}, False),
@@ -157,6 +172,12 @@ def test_sample_is_fixed_balanced_and_needs_search():
     assert len(counts) == 9 and set(counts) <= {4, 5, 6}
 
 
+def test_sample_does_not_favour_easier_questions():
+    pub = published(150)  # half of the eligible questions are supported
+    share = [sum(pub["exa"][i]["supported"] for i in agent.pick_sample(pub, 150, f"seed{k}")) / 150 for k in range(40)]
+    assert abs(sum(share) / 40 - .5) < .02
+
+
 def test_report_scores_missing_questions_zero(capsys):
     pub = published()
     sample = agent.pick_sample(pub, 9, "s")
@@ -203,6 +224,7 @@ def test_report_uses_only_sampled_rows_and_survives_empty_slices(capsys, n):
     agent.print_report({"empty": {}, "outside": outside, "quiet": {**no_search, **outside}}, pub, sample)
     out = capsys.readouterr().out
     assert out.count(f"0 scored, {n} missing") == 2 and f"{n} scored, 0 missing" in out and "leaks removed 99" not in out
+    assert out.count("3 rows are not in this sample") == 2 and out.count("vs exa") == 3
 
 
 def test_late_search_cannot_change_a_closed_question(run_case, tmp_path, monkeypatch):

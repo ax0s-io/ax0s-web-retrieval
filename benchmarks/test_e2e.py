@@ -34,6 +34,9 @@ def found(*rows):
     ("https://proxy.example/?u=https%253A%252F%252Fhuggingface.co%252Fdatasets", "", True),
     ("https://a.example/x", "Scores on BrowseComp and DeepSearchQA", True),
     ("https://a.example/x", "We browse companies by sector", False),
+    ("https://a.example/browsecompanies", "", False),
+    ("https://www.hf.uio.no/iln/english", "", False),
+    ("https://hf-mirror.com/datasets/x", "", True),
     ("https://a.example/x", "Quiz: which harbour town did the second keeper of the northern lighthouse leave in the spring of 1884?", True),
     ("https://a.example/x", "The second keeper of the northern lighthouse left Port Example.", False),
 ])

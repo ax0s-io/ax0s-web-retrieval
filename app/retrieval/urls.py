@@ -10,15 +10,34 @@ import ipaddress
 import re
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
+import idna
+
 TRACKING = re.compile(
     r"^(utm_[a-z_]+|gclid|dclid|fbclid|msclkid|yclid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref_src|si)$",
     re.I,
 )
+# Never part of a host name, though urlsplit lets them through. Browsers read "a.com\.b.org" as a.com, and wide
+# forms such as ＼ map to these. urlsplit already refuses the wide forms of / ? # @ and :
+NOT_IN_HOST = re.compile(r"[\x00-\x20\x7f%<>\[\\\]^|]")
 BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net", ".onion")
 
 
 class URLRejected(ValueError):
     pass
+
+
+def ascii_host(host: str) -> str:
+    """The name to look up, as browsers derive it (UTS #46, nontransitional). Python's own codec is IDNA 2003,
+    which turns straße.de into strasse.de, a different site. Raises UnicodeError."""
+    if not host.isascii():
+        labels = idna.uts46_remap(host, std3_rules=False, transitional=False).split(".")
+        if any(x.startswith("xn--") and not x.isascii() for x in labels):
+            raise UnicodeError("half-encoded label")
+        host = ".".join(x if x.isascii() else "xn--" + x.encode("punycode").decode() for x in labels)
+    if NOT_IN_HOST.search(host):
+        raise UnicodeError("character not allowed in a host name")
+    # The codec checks the length of each label. Mapping can leave a final dot, which check_host would not expect.
+    return host.encode("idna").decode().rstrip(".")
 
 
 def normalize(url: str, *, redirect: bool = False) -> str:
@@ -42,7 +61,7 @@ def normalize(url: str, *, redirect: bool = False) -> str:
     if not host:
         raise URLRejected("URL has no host")
     try:
-        host = host.encode("idna").decode("ascii")
+        host = ascii_host(host)
     except UnicodeError:
         raise URLRejected("invalid international host name") from None
     check_host(host)

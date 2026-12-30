@@ -7,7 +7,7 @@ import pytest
 
 from retrieval import search
 from retrieval.config import Settings
-from retrieval.search import SiteScope, merge_rrf, result
+from retrieval.search import SiteScope, is_query_echo_spam, merge_rrf, result
 from retrieval.service import Service
 
 
@@ -35,6 +35,18 @@ from retrieval.service import Service
 ])
 def test_scope_boundaries(target, url, expected):
     assert SiteScope.parse(f"one SITE:{target} two").matches(url) is expected
+
+
+@pytest.mark.parametrize("host", ["xn--bcher-kva.example", "bücher.example", "shop.bücher.example"])
+@pytest.mark.parametrize(("site", "spam"), [("bücher.example", False), ("xn--bcher-kva.example", False), ("other.example", True)])
+def test_a_search_page_on_the_requested_site_is_not_spam(host, site, spam):
+    assert is_query_echo_spam(f"https://{host}/search/roman", "Roman", f"site:{site} roman") is spam
+
+
+@pytest.mark.parametrize("site", ["bücher.example", "xn--bcher-kva.example"])
+def test_international_site_ranks_first_among_several(site):
+    rows = [result(f"https://{h}/page", "Roman", "Roman", "searxng", ["yandex"], None) for h in ("other.example", "bücher.example")]
+    assert merge_rrf(rows, query=f"site:{site} OR site:third.example roman")[0]["source"] == "xn--bcher-kva.example"
 
 
 @pytest.mark.parametrize("query", [
